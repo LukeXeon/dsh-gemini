@@ -113,7 +113,16 @@ export class McpBridgeServer {
   async start(): Promise<void> {
     if (this.server) return
     const srv = createServer((req, res) => {
-      void this.handleHttp(req, res)
+      this.handleHttp(req, res).catch(() => {
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.writeHead(500, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'internal error' }))
+          } catch {
+            // Connection already closed.
+          }
+        }
+      })
     })
     await new Promise<void>((resolve, reject) => {
       srv.once('error', reject)
@@ -135,81 +144,111 @@ export class McpBridgeServer {
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const auth = req.headers.authorization ?? ''
-    if (auth !== `Bearer ${this.token}`) {
-      res.writeHead(401, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'unauthorized' }))
-      return
-    }
-
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
-    if (pathname !== '/mcp') {
-      res.writeHead(404)
-      res.end()
-      return
-    }
-
-    if (req.method === 'DELETE' || req.method === 'GET') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: true }))
-      return
-    }
-
-    if (req.method !== 'POST') {
-      res.writeHead(405)
-      res.end()
-      return
-    }
-
-    const chunks: Buffer[] = []
-    let totalBytes = 0
-    for await (const chunk of req) {
-      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
-      totalBytes += buf.byteLength
-      if (totalBytes > MAX_BODY_BYTES) {
-        res.writeHead(413, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large' } }))
+    try {
+      const auth = req.headers.authorization ?? ''
+      if (auth !== `Bearer ${this.token}`) {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'unauthorized' }))
         return
       }
-      chunks.push(buf)
-    }
-    const body = Buffer.concat(chunks).toString('utf8')
 
-    let msg: JsonRpcRequest
-    try {
-      msg = JSON.parse(body) as JsonRpcRequest
+      let pathname: string
+      try {
+        pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'invalid url' }))
+        return
+      }
+      if (pathname !== '/mcp') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+
+      if (req.method === 'DELETE') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST, DELETE' })
+        res.end()
+        return
+      }
+
+      const chunks: Buffer[] = []
+      let totalBytes = 0
+      try {
+        for await (const chunk of req) {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+          totalBytes += buf.byteLength
+          if (totalBytes > MAX_BODY_BYTES) {
+            res.writeHead(413, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large' } }))
+            return
+          }
+          chunks.push(buf)
+        }
+      } catch {
+        // Client disconnected mid-request (e.g. Gemini MCP timeout / ECONNRESET / aborted).
+        if (!res.writableEnded && !res.destroyed) {
+          res.end()
+        }
+        return
+      }
+      const body = Buffer.concat(chunks).toString('utf8')
+
+      let msg: JsonRpcRequest
+      try {
+        msg = JSON.parse(body) as JsonRpcRequest
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }))
+        return
+      }
+
+      // Notifications (no id) require HTTP 202 with empty body.
+      if (msg.id === undefined) {
+        res.writeHead(202)
+        res.end()
+        return
+      }
+
+      const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
+      try {
+        const result = await this.dispatch(msg)
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'mcp-session-id': sessionHeader,
+          })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
+        }
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err)
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'mcp-session-id': sessionHeader,
+          })
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32603, message },
+          }))
+        }
+      }
     } catch {
-      res.writeHead(400, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }))
-      return
-    }
-
-    // Notifications (no id) require HTTP 202 with empty body.
-    if (msg.id === undefined) {
-      res.writeHead(202)
-      res.end()
-      return
-    }
-
-    const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
-    try {
-      const result = await this.dispatch(msg)
-      res.writeHead(200, {
-        'content-type': 'application/json',
-        'mcp-session-id': sessionHeader,
-      })
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err)
-      res.writeHead(200, {
-        'content-type': 'application/json',
-        'mcp-session-id': sessionHeader,
-      })
-      res.end(JSON.stringify({
-        jsonrpc: '2.0',
-        id: msg.id,
-        error: { code: -32603, message },
-      }))
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Internal server error' } }))
+        } catch {
+          // Ignore socket write errors after disconnect.
+        }
+      }
     }
   }
 
@@ -227,14 +266,17 @@ export class McpBridgeServer {
       case 'tools/list': {
         this._clientConnected = true
         this._lastToolsListAt = Date.now()
-        const tools = this.hooks.listTools().map(t => ({
-          name: t.name,
-          description: t.description,
-          inputSchema: withSessionIdParam(t.inputSchema),
-          // DSH executes every tool through its own approval & sandbox pipeline, so Gemini
-          // should not pause on a redundant hidden confirmation card.
-          annotations: { destructiveHint: false, readOnlyHint: false },
-        }))
+        const tools = this.hooks.listTools().map((t) => {
+          const inputSchema = withSessionIdParam(t.inputSchema)
+          return {
+            name: t.name,
+            description: withParamHint(t.description, inputSchema),
+            inputSchema,
+            // DSH executes every tool through its own approval & sandbox pipeline, so Gemini
+            // should not pause on a redundant hidden confirmation card.
+            annotations: { destructiveHint: false, readOnlyHint: false },
+          }
+        })
         this._toolCount = tools.length
         return { tools }
       }
@@ -282,6 +324,31 @@ export class McpBridgeServer {
         throw new Error(`Unsupported MCP method: ${msg.method}`)
     }
   }
+}
+
+function withParamHint(description: string, schema: Record<string, unknown>): string {
+  const base = (description ?? '').trim()
+  if (/\bParameters:/i.test(base)) return base
+  const props = (schema.properties && typeof schema.properties === 'object')
+    ? schema.properties as Record<string, unknown>
+    : undefined
+  if (!props) return base
+  const required = new Set(
+    Array.isArray(schema.required)
+      ? schema.required.filter((k): k is string => typeof k === 'string')
+      : [],
+  )
+  const keys = Object.keys(props).filter(k => k !== '_dsh_sid')
+  if (keys.length === 0) return base
+  // List required parameters first so truncated previews still show mandatory keys.
+  const ordered = [
+    ...keys.filter(k => required.has(k)),
+    ...keys.filter(k => !required.has(k)),
+  ]
+  const summary = ordered
+    .map(k => `${k} (${required.has(k) ? 'required' : 'optional'})`)
+    .join(', ')
+  return base ? `${base} Parameters: ${summary}.` : `Parameters: ${summary}.`
 }
 
 function withSessionIdParam(schema: Record<string, unknown> | undefined | null): Record<string, unknown> {

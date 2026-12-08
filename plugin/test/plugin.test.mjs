@@ -891,3 +891,217 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
     await new Promise(resolve => mockDaemon.close(resolve))
   }
 })
+
+test('McpBridgeServer returns 405 on GET /mcp, appends param hints, and survives client disconnect', async () => {
+  const srv = new McpBridgeServer('tok-hardening', {
+    listTools: () => [{
+      name: 'read',
+      description: 'Read a UTF-8 text file.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          offset: { type: 'number' },
+          file_path: { type: 'string' },
+        },
+        required: ['file_path'],
+      },
+    }],
+    executeTool: async () => ({ content: [{ type: 'text', text: 'ok' }], isError: false }),
+  }, 0)
+
+  await srv.start()
+  try {
+    // 1. GET /mcp must return 405 Method Not Allowed; DELETE returns 200.
+    const getRes = await fetch(srv.serverUrl, {
+      method: 'GET',
+      headers: { authorization: 'Bearer tok-hardening' },
+    })
+    assert.equal(getRes.status, 405)
+    assert.match(getRes.headers.get('allow') ?? '', /POST/)
+
+    const delRes = await fetch(srv.serverUrl, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer tok-hardening' },
+    })
+    assert.equal(delRes.status, 200)
+
+    // 2. tools/list appends required-first parameter hint to description.
+    const listRes = await fetch(srv.serverUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-hardening', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    const listJson = await listRes.json()
+    assert.equal(
+      listJson.result.tools[0].description,
+      'Read a UTF-8 text file. Parameters: file_path (required), offset (optional).',
+    )
+
+    // 3. Abrupt TCP disconnect mid-body must NOT crash process or break subsequent requests.
+    const url = new URL(srv.serverUrl)
+    await new Promise((resolve) => {
+      const sock = createConnection({ host: url.hostname, port: Number(url.port) }, () => {
+        sock.write([
+          'POST /mcp HTTP/1.1',
+          `Host: ${url.host}`,
+          'Authorization: Bearer tok-hardening',
+          'Content-Type: application/json',
+          'Content-Length: 500',
+          '',
+          '{"jsonrpc":"2.0","id":2,"method":"ping"',
+        ].join('\r\n'))
+        setTimeout(() => {
+          sock.destroy()
+          resolve()
+        }, 15)
+      })
+      sock.on('error', () => resolve())
+    })
+    await new Promise(r => setTimeout(r, 30))
+
+    const pingRes = await fetch(srv.serverUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok-hardening', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }),
+    })
+    assert.equal(pingRes.status, 200)
+    assert.deepEqual((await pingRes.json()).result, {})
+  } finally {
+    await srv.stop()
+  }
+})
+
+test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms window, and stops Gemini on early consumer break', async () => {
+  const stoppedChats = []
+  const requests = []
+  const sseHolders = []
+
+  const mockDaemon = createServer(async (req, res) => {
+    let body = ''
+    for await (const c of req) body += c.toString('utf8')
+    if (req.url?.endsWith('/stop') && req.method === 'POST') {
+      const cid = decodeURIComponent(req.url.slice('/chats/'.length, -'/stop'.length))
+      stoppedChats.push(cid)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/turns' && req.method === 'POST') {
+      const payload = JSON.parse(body)
+      requests.push(payload)
+      const cid = `chat_tb_${requests.length}`
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: cid, turnId: requests.length })}\n\n`)
+      sseHolders.push(res)
+      req.on('close', () => res.end())
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const registry = new TurnBridgeRegistry()
+    const adapter = new GeminiDesktopAdapter(client, registry, () => undefined, 'dsh')
+
+    // 1. Partial tool result delivery resolves unmatched call with error instead of hanging.
+    const step1Chunks = []
+    const step1Promise = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Neon',
+        sessionId: 'sess_partial',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'run two tools' }] }],
+      })) {
+        step1Chunks.push(ch)
+      }
+    })()
+    await new Promise(r => setTimeout(r, 30))
+    // Verify first-turn prompt instructs using dsh MCP for git as well.
+    assert.ok(requests[0].text.includes('不要调用 Gemini 内置的 git MCP'))
+
+    const p1 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'a.ts' })
+    const p2 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'b.ts' })
+    await step1Promise
+
+    const toolCalls = step1Chunks.filter(c => c.type === 'block-end' && c.block.type === 'tool-call').map(c => c.block)
+    assert.equal(toolCalls.length, 2)
+    assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
+
+    // Step 2 delivers ONLY the first tool result; the second call must resolve with isError=true immediately.
+    const step2Done = (async () => {
+      for await (const _ of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Neon',
+        sessionId: 'sess_partial',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'run two tools' }] },
+          { role: 'tool', toolCallId: toolCalls[0].id, content: [{ type: 'text', text: 'ok-a' }] },
+        ],
+      })) {
+        // drain
+      }
+    })()
+    const [res1, res2] = await Promise.all([p1, p2])
+    assert.equal(res1.isError, false)
+    assert.equal(res1.content[0].text, 'ok-a')
+    assert.equal(res2.isError, true)
+    assert.match(res2.content[0].text, /did not receive a result/i)
+    sseHolders[0].write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_tb_1', turnId: 1, reason: 'completed', markdown: 'done' })}\n\n`)
+    sseHolders[0].end()
+    await step2Done
+
+    // 2. Abort during 35ms coalescing window must NOT yield tool-calls and must stop Gemini.
+    const ac = new AbortController()
+    const abortChunks = []
+    const abortPromise = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Neon',
+        sessionId: 'sess_abort_window',
+        signal: ac.signal,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'abort in window' }] }],
+      })) {
+        abortChunks.push(ch)
+      }
+    })()
+    await new Promise(r => setTimeout(r, 30))
+    const pAbort = registry.dispatchMcpToolCall('sess_abort_window', 'bash', { command: 'echo hi' })
+    setTimeout(() => ac.abort(), 10)
+    await abortPromise
+    const abortRes = await pAbort
+    assert.equal(abortRes.isError, true)
+    assert.equal(abortChunks.at(-1).reason.kind, 'aborted')
+    assert.ok(!abortChunks.some(c => c.type === 'block-start' && c.blockType === 'tool-call'))
+    await new Promise(r => setTimeout(r, 30))
+    assert.ok(stoppedChats.includes('chat_tb_2'))
+
+    // 3. Early consumer break() on stream must also call stopChat() on Gemini.
+    const gen = adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Neon',
+      sessionId: 'sess_early_break',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'early break' }] }],
+    })
+    const firstStep = gen.next()
+    await new Promise(r => setTimeout(r, 30))
+    sseHolders[2].write(`data: ${JSON.stringify({
+      type: 'observation', chatId: 'chat_tb_3', turnId: 3, running: true, userSeen: true,
+      heading: null, summary: null, steps: [], markdown: 'streaming...',
+      finished: false, waitingInput: false, stopped: false, card: null,
+    })}\n\n`)
+    await firstStep
+    await gen.return(undefined)
+    await new Promise(r => setTimeout(r, 30))
+    assert.ok(stoppedChats.includes('chat_tb_3'))
+  } finally {
+    for (const r of sseHolders) {
+      try { r.end() } catch {}
+    }
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})

@@ -24,6 +24,13 @@ use crate::types::{
     RegisterMcpResponse, SendTurnRequest, StreamEvent, WindowRequest,
 };
 
+/// Fallback idle timeout (when Gemini has not emitted an explicit `finished` marker yet).
+/// Kept well above transient UI redraw / MCP approval gaps so multi-step tool loops are not cut short.
+const IDLE_FALLBACK_WITH_ROW: Duration = Duration::from_secs(12);
+const IDLE_FALLBACK_WITHOUT_ROW: Duration = Duration::from_secs(20);
+const MIN_TURN_AGE_WITH_ROW: Duration = Duration::from_secs(5);
+const MIN_TURN_AGE_WITHOUT_ROW: Duration = Duration::from_secs(8);
+
 struct ActiveTurn {
     tx: mpsc::UnboundedSender<StreamEvent>,
     chat_id: String,
@@ -31,6 +38,37 @@ struct ActiveTurn {
     idle_since: Option<Instant>,
     user_seen: bool,
     started_at: Instant,
+}
+
+struct IdleCheck {
+    running: bool,
+    user_seen: bool,
+    waiting_input: bool,
+    has_card: bool,
+    has_row: bool,
+    has_markdown: bool,
+    started_elapsed: Duration,
+    idle_elapsed: Option<Duration>,
+}
+
+/// Determines whether an active turn without an explicit `finished` marker should
+/// be closed by the idle fallback. Never triggers while Gemini is running, waiting for
+/// user/MCP input, or showing a confirmation card.
+fn should_complete_on_idle(c: IdleCheck) -> bool {
+    if c.running || !c.user_seen || c.waiting_input || c.has_card {
+        return false;
+    }
+    let Some(idle) = c.idle_elapsed else {
+        return false;
+    };
+    if c.has_row {
+        c.has_markdown
+            && c.started_elapsed > MIN_TURN_AGE_WITH_ROW
+            && idle > IDLE_FALLBACK_WITH_ROW
+    } else {
+        c.started_elapsed > MIN_TURN_AGE_WITHOUT_ROW
+            && idle > IDLE_FALLBACK_WITHOUT_ROW
+    }
 }
 
 pub struct AppState {
@@ -105,6 +143,8 @@ impl AppState {
                                     })
                                     .collect(),
                             });
+                            let waiting_input = r.waiting_input;
+                            let has_card = card.is_some();
                             if active
                                 .tx
                                 .send(StreamEvent::Observation {
@@ -117,7 +157,7 @@ impl AppState {
                                     steps: r.steps,
                                     markdown: md,
                                     finished: r.finished,
-                                    waiting_input: r.waiting_input,
+                                    waiting_input,
                                     stopped: r.stopped,
                                     card,
                                 })
@@ -140,9 +180,23 @@ impl AppState {
                                     markdown: active.last_markdown.clone(),
                                 });
                                 done_chat = Some(chat_id.clone());
-                            } else if !running && active.user_seen && active.started_at.elapsed() > Duration::from_secs(3) {
+                            } else if !running
+                                && active.user_seen
+                                && !waiting_input
+                                && !has_card
+                                && active.started_at.elapsed() > MIN_TURN_AGE_WITH_ROW
+                            {
                                 let idle = active.idle_since.get_or_insert_with(Instant::now);
-                                if idle.elapsed() > Duration::from_secs(3) && !active.last_markdown.is_empty() {
+                                if should_complete_on_idle(IdleCheck {
+                                    running,
+                                    user_seen: active.user_seen,
+                                    waiting_input,
+                                    has_card,
+                                    has_row: true,
+                                    has_markdown: !active.last_markdown.is_empty(),
+                                    started_elapsed: active.started_at.elapsed(),
+                                    idle_elapsed: Some(idle.elapsed()),
+                                }) {
                                     let _ = active.tx.send(StreamEvent::Done {
                                         chat_id: chat_id.clone(),
                                         turn_id,
@@ -154,9 +208,21 @@ impl AppState {
                             } else {
                                 active.idle_since = None;
                             }
-                        } else if !running && active.user_seen && active.started_at.elapsed() > Duration::from_secs(5) {
+                        } else if !running
+                            && active.user_seen
+                            && active.started_at.elapsed() > MIN_TURN_AGE_WITHOUT_ROW
+                        {
                             let idle = active.idle_since.get_or_insert_with(Instant::now);
-                            if idle.elapsed() > Duration::from_secs(4) {
+                            if should_complete_on_idle(IdleCheck {
+                                running,
+                                user_seen: active.user_seen,
+                                waiting_input: false,
+                                has_card: false,
+                                has_row: false,
+                                has_markdown: !active.last_markdown.is_empty(),
+                                started_elapsed: active.started_at.elapsed(),
+                                idle_elapsed: Some(idle.elapsed()),
+                            }) {
                                 let _ = active.tx.send(StreamEvent::Done {
                                     chat_id: chat_id.clone(),
                                     turn_id,
@@ -415,5 +481,60 @@ async fn register_mcp(
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_fallback_does_not_fire_while_waiting_input_or_showing_card() {
+        assert!(!should_complete_on_idle(IdleCheck {
+            running: false,
+            user_seen: true,
+            waiting_input: true,
+            has_card: false,
+            has_row: true,
+            has_markdown: true,
+            started_elapsed: Duration::from_secs(30),
+            idle_elapsed: Some(Duration::from_secs(30)),
+        }));
+        assert!(!should_complete_on_idle(IdleCheck {
+            running: false,
+            user_seen: true,
+            waiting_input: false,
+            has_card: true,
+            has_row: true,
+            has_markdown: true,
+            started_elapsed: Duration::from_secs(30),
+            idle_elapsed: Some(Duration::from_secs(30)),
+        }));
+    }
+
+    #[test]
+    fn idle_fallback_tolerates_transient_mcp_gaps_and_fires_after_threshold() {
+        // 4s gap during MCP tool call / UI redraw must NOT cut off the stream.
+        assert!(!should_complete_on_idle(IdleCheck {
+            running: false,
+            user_seen: true,
+            waiting_input: false,
+            has_card: false,
+            has_row: true,
+            has_markdown: true,
+            started_elapsed: Duration::from_secs(10),
+            idle_elapsed: Some(Duration::from_secs(4)),
+        }));
+        // Sustained idle past threshold with markdown closes cleanly.
+        assert!(should_complete_on_idle(IdleCheck {
+            running: false,
+            user_seen: true,
+            waiting_input: false,
+            has_card: false,
+            has_row: true,
+            has_markdown: true,
+            started_elapsed: Duration::from_secs(20),
+            idle_elapsed: Some(Duration::from_secs(13)),
+        }));
     }
 }

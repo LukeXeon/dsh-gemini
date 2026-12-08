@@ -211,6 +211,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     })
   } else {
     attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
+    agentPresetsRef = (ctx.get?.('agentPresets') as AgentPresetRegistryLike | undefined) ?? ctx.agentPresets
   }
   const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
 

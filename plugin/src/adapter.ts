@@ -152,6 +152,16 @@ class ActiveTurnController {
       })
       delivered++
     }
+    // Resolve any unmatched calls in this batch so Gemini's HTTP MCP request never hangs.
+    if (delivered > 0 && this.awaitingResults.size > 0) {
+      for (const pending of this.awaitingResults.values()) {
+        pending.resolve({
+          content: [{ type: 'text', text: 'Tool call did not receive a result from DSH (rejected, skipped, or failed)' }],
+          isError: true,
+        })
+      }
+      this.awaitingResults.clear()
+    }
     return delivered
   }
 
@@ -398,7 +408,8 @@ function buildDeltaPrompt(
   if (!canReuse) {
     headerLines.push(
       `你正在通过 DeepSeek Harness (DSH) 的本地 MCP 服务器 "${mcpServerName}" 为用户执行本地编码任务。` +
-      `调用 "${mcpServerName}" 工具时请传入 _dsh_sid="${sid}"。所有本地文件读写、搜索和终端命令都必须通过该 MCP 工具执行，不要凭空猜测文件内容。`,
+      `调用 "${mcpServerName}" 工具时请传入 _dsh_sid="${sid}"。` +
+      `所有本地文件读写、搜索、终端命令及 git 操作都必须通过 "${mcpServerName}" MCP 工具执行（不要调用 Gemini 内置的 git MCP 或其他本地工具），不要凭空猜测文件内容。`,
     )
   }
 
@@ -571,6 +582,7 @@ export class GeminiDesktopAdapter {
     let stepText = ''
     let nextBlockIndex = 0
     let finishedReason: 'stop' | 'tool-calls' | 'aborted' | 'error' = 'stop'
+    let completedNormally = false
     let errorMessage: string | undefined
 
     const computeDelta = (prev: string, next: string): string => {
@@ -609,6 +621,7 @@ export class GeminiDesktopAdapter {
           break
         }
         if (item.kind === 'sse-end') {
+          completedNormally = true
           break
         }
         if (item.kind === 'sse-error') {
@@ -617,8 +630,18 @@ export class GeminiDesktopAdapter {
           break
         }
         if (item.kind === 'tool-call') {
+          if (options.signal?.aborted) {
+            turn.awaitingResults.set(item.call.callId, item.call)
+            finishedReason = 'aborted'
+            break
+          }
           // Give parallel MCP calls from Gemini a brief 35ms window to coalesce into one DSH batch.
           await new Promise(r => setTimeout(r, 35))
+          if (options.signal?.aborted) {
+            turn.awaitingResults.set(item.call.callId, item.call)
+            finishedReason = 'aborted'
+            break
+          }
           const batch: PendingToolCall[] = [item.call, ...turn.drainQueuedToolCalls()]
 
           for (const chunk of closeOpenBlocks()) yield chunk
@@ -754,6 +777,8 @@ export class GeminiDesktopAdapter {
           }
           if (ev.reason === 'stopped') {
             finishedReason = 'aborted'
+          } else {
+            completedNormally = true
           }
           break
         }
@@ -765,7 +790,8 @@ export class GeminiDesktopAdapter {
         if (!isAuxiliary && sid) {
           this.activeRegistry.deleteTurn?.(sid, turn)
         }
-        turn.dispose(finishedReason === 'aborted')
+        const shouldAbortGemini = finishedReason === 'aborted' || !completedNormally
+        turn.dispose(shouldAbortGemini)
         if (chatToDelete) {
           void this.daemon.deleteChat(chatToDelete)
         }

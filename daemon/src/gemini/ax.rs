@@ -462,7 +462,14 @@ pub struct AppObserver {
     pid: i32,
     stop_flag: Arc<AtomicBool>,
     runloop: Option<usize>, // CFRunLoopRef stored as usize for Send
+    handle: Option<std::thread::JoinHandle<()>>,
 }
+
+const OBSERVER_NOTIFICATIONS: &[&str] = &[
+    "AXApplicationShown",
+    "AXApplicationActivated",
+    "AXWindowCreated",
+];
 
 struct ObserverCtx {
     on_event: Box<dyn Fn() + Send + Sync>,
@@ -486,7 +493,7 @@ impl AppObserver {
         let stop_clone = stop_flag.clone();
         let (tx, rx) = std::sync::mpsc::channel::<Option<usize>>();
 
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(format!("gemini-ax-observer-{pid}"))
             .spawn(move || unsafe {
                 let mut obs: AXObserverRef = ptr::null_mut();
@@ -496,7 +503,7 @@ impl AppObserver {
                 }
                 let app_el = AXUIElementCreateApplication(pid);
                 let ctx = Box::into_raw(Box::new(ObserverCtx { on_event: Box::new(on_event) }));
-                for notif in ["AXApplicationShown", "AXApplicationActivated", "AXWindowCreated"] {
+                for notif in OBSERVER_NOTIFICATIONS {
                     let n = cfstr(notif);
                     let _ = AXObserverAddNotification(obs, app_el, n.as_concrete_TypeRef(), ctx as *mut c_void);
                 }
@@ -516,6 +523,10 @@ impl AppObserver {
                     core_foundation_sys::runloop::CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0);
                 }
 
+                for notif in OBSERVER_NOTIFICATIONS {
+                    let n = cfstr(notif);
+                    let _ = AXObserverRemoveNotification(obs, app_el, n.as_concrete_TypeRef());
+                }
                 core_foundation_sys::runloop::CFRunLoopRemoveSource(
                     rl.as_concrete_TypeRef(),
                     src,
@@ -527,8 +538,16 @@ impl AppObserver {
             })
             .ok()?;
 
-        let runloop = rx.recv().ok().flatten()?;
-        Some(AppObserver { pid, stop_flag, runloop: Some(runloop) })
+        let Some(runloop) = rx.recv().ok().flatten() else {
+            let _ = handle.join();
+            return None;
+        };
+        Some(AppObserver {
+            pid,
+            stop_flag,
+            runloop: Some(runloop),
+            handle: Some(handle),
+        })
     }
 
     pub fn pid(&self) -> i32 {
@@ -543,6 +562,11 @@ impl Drop for AppObserver {
             unsafe {
                 core_foundation_sys::runloop::CFRunLoopStop(rl as CFRunLoopRef);
                 CFRelease(rl as CFTypeRef);
+            }
+        }
+        if let Some(handle) = self.handle.take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
             }
         }
     }
