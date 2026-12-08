@@ -51,6 +51,7 @@ pub struct GeminiStatus {
     pub hidden: bool,
     pub show_window: bool,
     pub keep_hidden: bool,
+    pub virtual_display: bool,
     pub ax_trusted: bool,
     pub version: Option<String>,
     pub ui_language: Option<String>,

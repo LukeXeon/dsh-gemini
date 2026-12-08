@@ -33,6 +33,12 @@ core-foundation-sys = "0.8"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSURL", "NSError", "NSDate", "NSData"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "bitflags", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGError"] }
+waterkit-automation = "0.3"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
 
 [profile.release]
 codegen-units = 4

@@ -13,6 +13,7 @@ use super::app;
 use super::ax;
 use super::driver::{wait_for, Driver};
 use super::ui::{AssistantRow, Badge, Row, SidebarEntry};
+use super::virtual_display::VirtualDisplayHandle;
 use crate::types::{DriverPhase, GeminiStatus, QuotaState, SelfTestItem};
 
 pub enum Cmd {
@@ -77,6 +78,7 @@ pub struct Worker {
     ready: bool,
     restart_needed: bool,
     keep_hidden: bool,
+    vdisp: VirtualDisplayHandle,
     hide_guard: Arc<AtomicBool>,
     saved_window_pos: Arc<Mutex<Option<(f64, f64)>>>,
     observer: Option<ax::AppObserver>,
@@ -121,7 +123,11 @@ fn closed<T>() -> Result<T, String> {
 }
 
 impl GeminiHandle {
-    pub fn spawn(restart_needed: bool, keep_hidden: bool) -> (GeminiHandle, tmpsc::UnboundedReceiver<Event>) {
+    pub fn spawn(
+        restart_needed: bool,
+        keep_hidden: bool,
+        vdisp: VirtualDisplayHandle,
+    ) -> (GeminiHandle, tmpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::channel();
         let (etx, erx) = tmpsc::unbounded_channel();
         std::thread::Builder::new()
@@ -129,6 +135,7 @@ impl GeminiHandle {
             .spawn(move || {
                 let status = GeminiStatus {
                     keep_hidden,
+                    virtual_display: vdisp.is_active(),
                     ..Default::default()
                 };
                 let w = Worker {
@@ -139,6 +146,7 @@ impl GeminiHandle {
                     ready: false,
                     restart_needed,
                     keep_hidden,
+                    vdisp,
                     hide_guard: Arc::new(AtomicBool::new(keep_hidden)),
                     saved_window_pos: Arc::new(Mutex::new(None)),
                     observer: None,
@@ -266,6 +274,13 @@ impl Worker {
     }
 
     fn sync_hide_guard(&mut self) {
+        // When a virtual display is active, Gemini lives visibly on the off-monitor display —
+        // no AXHidden / AXObserver hide guard is needed at all.
+        if self.vdisp.is_active() {
+            self.hide_guard.store(false, Ordering::Relaxed);
+            self.observer = None;
+            return;
+        }
         let hide = self.should_hide();
         self.hide_guard.store(hide, Ordering::Relaxed);
         if !hide {
@@ -290,25 +305,47 @@ impl Worker {
 
     fn park_and_hide_if_needed(&mut self) {
         self.sync_hide_guard();
-        if self.should_hide() {
+        if !self.should_hide() {
+            return;
+        }
+        if self.vdisp.is_active() {
+            app::park_on_virtual_display(&self.vdisp, &self.saved_window_pos);
+        } else {
             app::park_and_hide(&self.saved_window_pos);
         }
     }
 
-    /// Run `delete_chat` while temporarily pausing the AXObserver hide guard so that
-    /// `AXShowMenu` / `AXSheet` window-creation events aren't immediately dismissed by
-    /// `park_and_hide`. If deleting fails while the window is parked in the 1px off-screen
-    /// corner, temporarily move it back to its saved position (still hidden) and retry once.
+    fn is_currently_hidden(&self) -> bool {
+        if self.vdisp.is_active() {
+            app::is_on_virtual_display(&self.vdisp)
+        } else {
+            app::is_hidden()
+        }
+    }
+
+    /// Delete a Gemini conversation cleanly. When the virtual display is active, the window is
+    /// already visible on the virtual display so `AXShowMenu` and cursor-free right-click work
+    /// without ever touching the user's physical monitor. In legacy fallback mode, temporarily
+    /// pause the hide guard and unhide if needed.
     fn delete_chat_guarded(&mut self, chat_id: &str) -> Result<(), String> {
+        if self.vdisp.is_active() {
+            if self.should_hide() {
+                app::park_on_virtual_display(&self.vdisp, &self.saved_window_pos);
+            }
+            return self
+                .d
+                .delete_chat(chat_id, Some(&self.vdisp))
+                .map_err(|e| e.to_string());
+        }
         let was_guarded = self.should_hide();
         self.hide_guard.store(false, Ordering::Relaxed);
-        let mut res = self.d.delete_chat(chat_id).map_err(|e| e.to_string());
+        let mut res = self.d.delete_chat(chat_id, None).map_err(|e| e.to_string());
         if let Err(ref e) = res {
             if was_guarded && !e.contains("侧栏里找不到这个对话") {
                 log::warn!("delete_chat({chat_id}) failed while parked ({e}); retrying with restored window position");
-                app::restore_window_position(&self.saved_window_pos);
+                app::restore_to_primary_display(None, &self.saved_window_pos);
                 std::thread::sleep(Duration::from_millis(80));
-                res = self.d.delete_chat(chat_id).map_err(|e| e.to_string());
+                res = self.d.delete_chat(chat_id, None).map_err(|e| e.to_string());
             }
         }
         self.park_and_hide_if_needed();
@@ -317,7 +354,8 @@ impl Worker {
 
     fn emit_status(&mut self) {
         self.status.running = app::is_running();
-        self.status.hidden = self.status.running && app::is_hidden();
+        self.status.virtual_display = self.vdisp.is_active();
+        self.status.hidden = self.status.running && self.is_currently_hidden();
         let _ = self.tx.send(Event::Status(self.status.clone()));
     }
 
@@ -532,10 +570,10 @@ impl Worker {
                 self.status.show_window = show;
                 self.sync_hide_guard();
                 if show {
-                    app::restore_window_position(&self.saved_window_pos);
+                    app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
                     app::unhide_and_activate();
                 } else {
-                    app::park_and_hide(&self.saved_window_pos);
+                    self.park_and_hide_if_needed();
                 }
                 self.emit_status();
             }
@@ -543,9 +581,9 @@ impl Worker {
                 self.keep_hidden = v;
                 self.sync_hide_guard();
                 if v && !self.status.show_window {
-                    app::park_and_hide(&self.saved_window_pos);
+                    self.park_and_hide_if_needed();
                 } else if !v {
-                    app::restore_window_position(&self.saved_window_pos);
+                    app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
                 }
             }
             Cmd::Restart => {
@@ -593,7 +631,7 @@ impl Worker {
                 if quit_gemini {
                     app::quit(Duration::from_secs(6));
                 } else {
-                    app::restore_window_position(&self.saved_window_pos);
+                    app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
                 }
                 let _ = done.send(());
                 return true;
@@ -615,8 +653,8 @@ impl Worker {
             return;
         }
         self.sync_hide_guard();
-        if self.should_hide() && !app::is_hidden() {
-            app::park_and_hide(&self.saved_window_pos);
+        if self.should_hide() && !self.is_currently_hidden() {
+            self.park_and_hide_if_needed();
         }
         if self.last_status_refresh.elapsed() > Duration::from_secs(5) {
             self.last_status_refresh = Instant::now();
@@ -629,7 +667,7 @@ impl Worker {
                     QuotaState::Ok
                 };
                 let model = p.model.map(|(_, m)| m);
-                let hidden = app::is_hidden();
+                let hidden = self.is_currently_hidden();
                 if quota != self.status.quota || model != self.status.current_model || hidden != self.status.hidden {
                     self.status.quota = quota;
                     if model.is_some() {
@@ -758,7 +796,24 @@ impl Worker {
             self.d.app_path.as_ref().map(|p| format!("{}（{}）", p.display(), self.status.version.clone().unwrap_or_default())).unwrap_or_else(|| "未找到".into()),
         );
         let running = self.d.attach();
-        push("Gemini 正在运行", running, if running { format!("隐藏：{}", app::is_hidden()) } else { "未运行".into() });
+        let vd_detail = match self.vdisp.bounds() {
+            Some(b) => format!("已启用（{:.0}×{:.0} @ {:.0},{:.0}）", b.w, b.h, b.x, b.y),
+            None => "未启用（回退模式）".into(),
+        };
+        push("虚拟显示器", self.vdisp.is_active(), vd_detail);
+        push(
+            "Gemini 正在运行",
+            running,
+            if running {
+                if self.vdisp.is_active() {
+                    format!("位于虚拟屏：{}", app::is_on_virtual_display(&self.vdisp))
+                } else {
+                    format!("隐藏：{}", app::is_hidden())
+                }
+            } else {
+                "未运行".into()
+            },
+        );
         let lang = self.d.sel.as_ref().map(|s| s.lang().to_string());
         push("识别界面语言", lang.is_some(), lang.unwrap_or_else(|| "未识别".into()));
         match self.d.pane() {

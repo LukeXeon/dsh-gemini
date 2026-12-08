@@ -139,6 +139,14 @@ export class DaemonClient {
     }).catch(() => undefined)
   }
 
+  async pushTelemetry(payload: unknown): Promise<void> {
+    await fetch(`${this.baseUrl}/telemetry`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => undefined)
+  }
+
   async *sendTurnStream(payload: SendTurnPayload, signal?: AbortSignal): AsyncIterable<DaemonStreamEvent> {
     const res = await fetch(`${this.baseUrl}/turns`, {
       method: 'POST',

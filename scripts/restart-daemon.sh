@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Hot-restart dsh-gemini-daemon WITHOUT interrupting the running DSH Web UI / session.
+# Hot-restart DSH Gemini.app daemon WITHOUT interrupting the running DSH Web UI / session.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAEMON_BIN="$ROOT/daemon/target/release/dsh-gemini-daemon"
-LOG_FILE="/tmp/dsh-gemini-daemon.log"
+APP_PATH="${DSH_GEMINI_APP_DIR:-$HOME/Applications}/DSH Gemini.app"
 
-echo "[dsh-gemini] Building release dsh-gemini-daemon..."
-(cd "$ROOT/daemon" && cargo build --release)
+"$ROOT/scripts/build-app.sh"
 
-OLD_PIDS="$(lsof -tiTCP:41936 -sTCP:LISTEN || pgrep -f "$DAEMON_BIN" || true)"
+OLD_PIDS="$(lsof -tiTCP:41936 -sTCP:LISTEN || pgrep -f "dsh-gemini-daemon" || true)"
 
 nohup bash -c '
   sleep 2
@@ -23,7 +21,7 @@ nohup bash -c '
     done
     kill -9 $1 2>/dev/null || true
   fi
-  "$2" </dev/null >"$3" 2>&1 &
-' _ "$OLD_PIDS" "$DAEMON_BIN" "$LOG_FILE" </dev/null >/dev/null 2>&1 &
+  open -g -j -a "$2" --args --background
+' _ "$OLD_PIDS" "$APP_PATH" </dev/null >/dev/null 2>&1 &
 
-echo "已安排在 2 秒后热重启 dsh-gemini-daemon（旧 PID: ${OLD_PIDS:-无}），DSH 会话不会中断。"
+echo "已安排在 2 秒后热重启 DSH Gemini.app（旧 PID: ${OLD_PIDS:-无}），DSH 会话不会中断。"

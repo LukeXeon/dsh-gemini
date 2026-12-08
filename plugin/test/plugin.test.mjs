@@ -5,7 +5,8 @@ import { createConnection } from 'node:net'
 import { readFile, readdir } from 'node:fs/promises'
 import { apply } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
-import { GeminiDesktopAdapter } from '../dist/adapter.js'
+import { ensureDaemonRunning } from '../dist/daemon-launcher.js'
+import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 
 test('dist output only imports node builtins, relative modules, or declared dependencies', async () => {
@@ -282,7 +283,7 @@ test('apply() registers adapter without slash commands, starts MCP bridge, and c
     emit() {},
   }
 
-  apply(mockCtx, { mcpPort: 0, autoRegisterMcp: false })
+  apply(mockCtx, { mcpPort: 0, autoRegisterMcp: false, autoStartDaemon: false })
   assert.deepEqual(registered.providers, ['gemini-desktop'])
   assert.equal(registered.adapter.providerInfo('gemini-desktop').name, 'Gemini Desktop')
   assert.equal(registeredCmd, null)
@@ -496,7 +497,7 @@ test('apply() omits orphan session log on MCP tools/call to keep Session Log v4 
     emit() {},
   }
 
-  apply(mockCtx, { mcpPort: 0, mcpToken: 'test-tok', autoRegisterMcp: false })
+  apply(mockCtx, { mcpPort: 0, mcpToken: 'test-tok', autoRegisterMcp: false, autoStartDaemon: false })
   for (let i = 0; i < 30 && !registeredMcpUrl; i++) {
     await new Promise(r => setTimeout(r, 15))
   }
@@ -520,83 +521,185 @@ test('apply() omits orphan session log on MCP tools/call to keep Session Log v4 
   }
 })
 
-test('apply() registers web permission routes (/api/dsh-gemini.*) and client.js registers shell.overlay gate', async () => {
-  const routes = new Map()
-  const cleanups = []
-  let openedAccessibility = false
-  let windowShown = null
-  let restarted = false
-  let daemonStatus = {
-    phase: 'needsAccessibility',
-    message: '需要辅助功能权限',
-    installed: true,
-    running: false,
-    hidden: false,
-    showWindow: false,
-    axTrusted: false,
-    version: null,
-    uiLanguage: null,
-    taskModeAvailable: null,
-    models: [],
-    currentModel: null,
-    quota: 'unknown',
-  }
+test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call blocks and resumes across steps', async () => {
+  let sendSse = null
+  let endSse = null
+  let turnRequests = 0
 
-  const mockDaemon = createServer(async (req, res) => {
-    let body = ''
-    for await (const c of req) body += c.toString('utf8')
-    if (req.url === '/health' && req.method === 'GET') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(daemonStatus))
+  const mockDaemon = createServer((req, res) => {
+    if (req.url === '/turns' && req.method === 'POST') {
+      turnRequests++
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      sendSse = (ev) => res.write(`data: ${JSON.stringify(ev)}\n\n`)
+      endSse = () => res.end()
+      sendSse({ type: 'started', chatId: 'chat_bridge', turnId: 1 })
+      sendSse({
+        type: 'observation', chatId: 'chat_bridge', turnId: 1, running: true, userSeen: true,
+        heading: 'Thinking', summary: 'Reading file', steps: ['准备读取文件'], markdown: '',
+        finished: false, waitingInput: false, stopped: false, card: null,
+      })
       return
     }
-    if (req.url === '/accessibility/open' && req.method === 'POST') {
-      openedAccessibility = true
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: true }))
-      return
-    }
-    if (req.url === '/window' && req.method === 'POST') {
-      windowShown = JSON.parse(body).show
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: true }))
-      return
-    }
-    if (req.url === '/restart' && req.method === 'POST') {
-      restarted = true
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: true }))
-      return
-    }
-    if (req.url === '/models/refresh' && req.method === 'POST') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ models: ['Neon', 'Carbon'] }))
-      return
-    }
-    if (req.url === '/selftest' && req.method === 'POST') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ items: [{ name: '辅助功能权限', ok: true, detail: '已授权' }] }))
-      return
-    }
-    res.writeHead(404)
-    res.end()
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
   })
 
   await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
   const port = mockDaemon.address().port
 
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const bridge = new TurnBridgeRegistry()
+    const adapter = new GeminiDesktopAdapter(client, bridge, () => undefined, 'dsh')
+
+    // Step 1: start DSH stream
+    const step1Chunks = []
+    const step1Done = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_bridge',
+        messages: [{ role: 'user', content: '读取 README.md' }],
+      })) {
+        step1Chunks.push(ch)
+      }
+    })()
+
+    // Wait for SSE to connect, then simulate Gemini invoking an MCP tool call mid-turn
+    for (let i = 0; i < 30 && !sendSse; i++) await new Promise(r => setTimeout(r, 15))
+    assert.ok(sendSse)
+    const mcpResultPromise = bridge.dispatchMcpToolCall('sess_bridge', 'read', { path: 'README.md' })
+    assert.ok(mcpResultPromise, 'active turn should intercept MCP tool call')
+
+    await step1Done
+
+    // Step 1 must emit a native tool-call block and finish with kind: 'tool-calls'
+    const tcEnd = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call')
+    assert.ok(tcEnd, 'Step 1 should yield a native tool-call block')
+    assert.equal(tcEnd.block.name, 'read')
+    assert.deepEqual(JSON.parse(tcEnd.block.arguments), { path: 'README.md' })
+    assert.deepEqual(step1Chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+
+    // Step 2: DSH executes the tool natively and calls adapter.stream() with role:'tool' result
+    const step2Chunks = []
+    const step2Done = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_bridge',
+        messages: [
+          { role: 'user', content: '读取 README.md' },
+          { role: 'assistant', content: [tcEnd.block] },
+          {
+            role: 'tool',
+            toolCallId: tcEnd.block.id,
+            content: [{ type: 'text', text: '# Hello from README' }],
+            isError: false,
+          },
+        ],
+      })) {
+        step2Chunks.push(ch)
+      }
+    })()
+
+    // Pending MCP Promise must resolve with the DSH tool result
+    const mcpResult = await mcpResultPromise
+    assert.equal(mcpResult.isError, false)
+    assert.equal(mcpResult.content[0].text, '# Hello from README')
+
+    // Now Gemini finishes on the SAME daemon SSE stream (no second /turns request!)
+    sendSse({
+      type: 'done', chatId: 'chat_bridge', turnId: 1, reason: 'completed',
+      markdown: 'README 内容是 Hello from README。',
+    })
+    endSse()
+    await step2Done
+
+    assert.equal(turnRequests, 1, 'Must reuse the single live daemon SSE stream across steps')
+    const finalText = step2Chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+    assert.equal(finalText, 'README 内容是 Hello from README。')
+    const finish2 = step2Chunks.at(-1)
+    assert.equal(finish2.type, 'finish')
+    assert.equal(finish2.reason.kind, 'stop')
+    assert.deepEqual(finish2.replayState.response, { geminiChatId: 'chat_bridge', syncedCount: 4 })
+  } finally {
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('ensureDaemonRunning returns immediately when daemon /health is already online', async () => {
+  const mockDaemon = createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ phase: 'ready' }))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+  try {
+    const res = await ensureDaemonRunning({ daemonUrl: `http://127.0.0.1:${port}` })
+    assert.equal(res.online, true)
+    assert.equal(res.started, false)
+  } finally {
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('apply() exposes scoped Agent Preset tools, active Agent tools, and global tools via MCP tools/list', async () => {
+  const presetKey = Symbol('default-preset-scope')
+  const activeAgent = { session: { id: 'sess_active' } }
+  let leaseDisposed = false
+  let registeredMcpUrl = ''
+  const cleanups = []
+
   const mockCtx = {
-    logger: { info() {}, warn() {}, error() {}, debug() {} },
-    llm: { registerAdapter: () => () => {} },
-    agents: { get: () => undefined, turnBoundaryOf: () => ({ lastTurn: 0 }) },
-    tools: { getAll: () => [], execute: async () => ({ results: [] }) },
-    connection: {
-      fetch: {
-        register(route) {
-          routes.set(route.path, route)
-          return () => { routes.delete(route.path) }
-        },
+    logger: {
+      info(msg) {
+        const m = msg.match(/listening on (http:\/\/[^\s]+)/)
+        if (m) registeredMcpUrl = m[1]
       },
+      warn() {},
+      error() {},
+      debug() {},
+    },
+    llm: { registerAdapter: () => () => {} },
+    agents: {
+      get: () => undefined,
+      list: () => [activeAgent],
+      turnBoundaryOf: () => ({ lastTurn: 1 }),
+    },
+    agentPresets: {
+      async acquireScope() {
+        return {
+          key: presetKey,
+          async [Symbol.asyncDispose]() {
+            leaseDisposed = true
+          },
+        }
+      },
+    },
+    tools: {
+      getAll(scope) {
+        if (scope === presetKey) {
+          return [
+            { name: 'read', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+            { name: 'bash', description: 'Run shell', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
+          ]
+        }
+        if (scope === activeAgent) {
+          return [
+            { name: 'read', description: 'Duplicate read', parameters: { type: 'object', properties: {} } },
+            { name: 'grep', description: 'Search files', parameters: { type: 'object', properties: {} } },
+          ]
+        }
+        return [
+          { name: 'team_task_list', description: 'List tasks', parameters: { type: 'object', properties: {} } },
+        ]
+      },
+      execute: async () => ({ results: [] }),
     },
     effect(fn) {
       const c = fn()
@@ -606,78 +709,185 @@ test('apply() registers web permission routes (/api/dsh-gemini.*) and client.js 
     emit() {},
   }
 
+  apply(mockCtx, { mcpPort: 0, mcpToken: 'preset-tok', autoRegisterMcp: false, autoStartDaemon: false })
+  for (let i = 0; i < 40 && !registeredMcpUrl; i++) {
+    await new Promise(r => setTimeout(r, 15))
+  }
+  assert.ok(registeredMcpUrl, 'MCP bridge should start after acquiring preset scope')
+
   try {
-    apply(mockCtx, { daemonUrl: `http://127.0.0.1:${port}`, mcpPort: 0, autoRegisterMcp: false })
-    assert.ok(routes.has('/api/dsh-gemini.status'))
-    assert.ok(routes.has('/api/dsh-gemini.accessibility.open'))
-    assert.ok(routes.has('/api/dsh-gemini.window'))
-    assert.ok(routes.has('/api/dsh-gemini.restart'))
-    assert.ok(routes.has('/api/dsh-gemini.models.refresh'))
-    assert.ok(routes.has('/api/dsh-gemini.selftest'))
-
-    const stRes = await routes.get('/api/dsh-gemini.status').fetch(new Request('http://127.0.0.1/api/dsh-gemini.status'))
-    assert.equal(stRes.status, 200)
-    const stJson = await stRes.json()
-    assert.equal(stJson.phase, 'needsAccessibility')
-    assert.equal(typeof stJson.mcp.clientConnected, 'boolean')
-    assert.match(stJson.tokenUsage.tokenizer, /ai-tokenizer/)
-
-    const refRes = await routes.get('/api/dsh-gemini.models.refresh').fetch(
-      new Request('http://127.0.0.1/api/dsh-gemini.models.refresh', { method: 'POST' }),
-    )
-    assert.deepEqual((await refRes.json()).models, ['Neon', 'Carbon'])
-
-    const selfRes = await routes.get('/api/dsh-gemini.selftest').fetch(
-      new Request('http://127.0.0.1/api/dsh-gemini.selftest', { method: 'POST' }),
-    )
-    assert.equal((await selfRes.json()).items[0].ok, true)
-
-    const openRes = await routes.get('/api/dsh-gemini.accessibility.open').fetch(
-      new Request('http://127.0.0.1/api/dsh-gemini.accessibility.open', { method: 'POST' }),
-    )
-    assert.equal(openRes.status, 200)
-    assert.equal(openedAccessibility, true)
-
-    await routes.get('/api/dsh-gemini.window').fetch(
-      new Request('http://127.0.0.1/api/dsh-gemini.window', { method: 'POST', body: JSON.stringify({ show: true }) }),
-    )
-    assert.equal(windowShown, true)
-
-    await routes.get('/api/dsh-gemini.restart').fetch(
-      new Request('http://127.0.0.1/api/dsh-gemini.restart', { method: 'POST' }),
-    )
-    assert.equal(restarted, true)
-
-    // Verify client.js syntax and shell.overlay registration via mock __ModuleLoader__
-    const clientCode = await readFile(new URL('../client.js', import.meta.url), 'utf8')
-    let loadedModule = null
-    const fakeWindow = {
-      __ModuleLoader__: {
-        load(mod) { loadedModule = mod },
-      },
-    }
-    new Function('window', clientCode)(fakeWindow)
-    assert.equal(loadedModule.id, '@dsh-gemini/plugin')
-    const pluginDef = loadedModule.factory(() => ({
-      useEffect() {},
-      useState: (v) => [v, () => {}],
-      useCallback: (fn) => fn,
-      useRef: (v) => ({ current: v }),
-      createElement: () => null,
-    }))
-    assert.deepEqual(pluginDef.inject, ['slots'])
-    let registeredSlot = null
-    pluginDef.apply({
-      slots: {
-        inject(name, cb) { if (name === 'shell.overlay') cb() },
-        register(opts, comp) { registeredSlot = { opts, comp } },
-      },
+    const res = await fetch(registeredMcpUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer preset-tok', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     })
-    assert.equal(registeredSlot.opts.name, 'shell.overlay')
-    assert.equal(registeredSlot.opts.id, 'dsh-gemini-gate')
-    assert.equal(typeof registeredSlot.comp, 'function')
+    assert.equal(res.status, 200)
+    const json = await res.json()
+    const names = json.result.tools.map(t => t.name)
+    assert.deepEqual(names, ['read', 'bash', 'grep', 'team_task_list'])
   } finally {
     for (const c of cleanups) c()
+    await new Promise(r => setTimeout(r, 20))
+  }
+  assert.equal(leaseDisposed, true, 'preset scope lease must be disposed on plugin teardown')
+})
+
+test('Aborted turn after daemon started reuses chatId and does not re-concatenate the aborted message', async () => {
+  const requests = []
+  let mode = 'hang-after-started'
+
+  const mockDaemon = createServer(async (req, res) => {
+    let body = ''
+    for await (const c of req) body += c.toString('utf8')
+
+    if (req.url === '/turns' && req.method === 'POST') {
+      const payload = JSON.parse(body)
+      requests.push(payload)
+      const cid = payload.chatId ?? `chat_abort_${requests.length}`
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (mode === 'hang-after-started') {
+        res.write(`data: ${JSON.stringify({ type: 'started', chatId: cid, turnId: requests.length })}\n\n`)
+        req.on('close', () => res.end())
+        return
+      }
+      if (mode === 'hang-before-started') {
+        req.on('close', () => res.end())
+        return
+      }
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: cid, turnId: requests.length })}\n\n`)
+      res.write(`data: ${JSON.stringify({
+        type: 'done', chatId: cid, turnId: requests.length, reason: 'completed', markdown: `reply_${requests.length}`,
+      })}\n\n`)
+      res.end()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const adapter = new GeminiDesktopAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
+
+    // Case 1: First turn delivered to Gemini (`started` received), then aborted before any output.
+    const ac1 = new AbortController()
+    const chunks1 = []
+    setTimeout(() => ac1.abort(), 50)
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Hydrogen',
+      sessionId: 'sess_abort',
+      signal: ac1.signal,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '第一条被中断的消息A' }] }],
+    })) {
+      chunks1.push(ch)
+    }
+    assert.equal(chunks1.at(-1).reason.kind, 'aborted')
+    assert.deepEqual(chunks1.at(-1).replayState?.response, { geminiChatId: 'chat_abort_1', syncedCount: 1 })
+
+    // Turn 2: DSH history has [user(A), user(B)] with NO persisted replayState.
+    // Must reuse chat_abort_1 and send ONLY B (never concatenate A).
+    mode = 'complete'
+    const chunks2 = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Hydrogen',
+      sessionId: 'sess_abort',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '第一条被中断的消息A' }] },
+        { role: 'user', content: [{ type: 'text', text: '第二条新消息B' }] },
+      ],
+    })) {
+      chunks2.push(ch)
+    }
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].chatId, 'chat_abort_1')
+    assert.ok(requests[1].text.includes('第二条新消息B'))
+    assert.ok(!requests[1].text.includes('第一条被中断的消息A'), 'Must not re-concatenate aborted message A')
+
+    const finish2 = chunks2.at(-1)
+    assert.equal(finish2.reason.kind, 'stop')
+
+    // Case 2: Subsequent turn delivered message C to chat_abort_1 and aborted mid-thinking.
+    mode = 'hang-after-started'
+    const ac3 = new AbortController()
+    setTimeout(() => ac3.abort(), 50)
+    for await (const _ of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Hydrogen',
+      sessionId: 'sess_abort',
+      signal: ac3.signal,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '第一条被中断的消息A' }] },
+        { role: 'user', content: [{ type: 'text', text: '第二条新消息B' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'reply_2' }],
+          source: { provider: 'gemini-desktop', model: 'Hydrogen', replayState: finish2.replayState },
+        },
+        { role: 'user', content: [{ type: 'text', text: '第三条被中断的消息C' }] },
+      ],
+    })) {
+      // drain
+    }
+
+    // Turn 4: Even though persisted replayState is still from Turn 2, must NOT re-send C.
+    mode = 'complete'
+    for await (const _ of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Hydrogen',
+      sessionId: 'sess_abort',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '第一条被中断的消息A' }] },
+        { role: 'user', content: [{ type: 'text', text: '第二条新消息B' }] },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'reply_2' }],
+          source: { provider: 'gemini-desktop', model: 'Hydrogen', replayState: finish2.replayState },
+        },
+        { role: 'user', content: [{ type: 'text', text: '第三条被中断的消息C' }] },
+        { role: 'user', content: [{ type: 'text', text: '第四条新消息D' }] },
+      ],
+    })) {
+      // drain
+    }
+    assert.equal(requests.length, 4)
+    assert.equal(requests[3].chatId, 'chat_abort_1')
+    assert.ok(requests[3].text.includes('第四条新消息D'))
+    assert.ok(!requests[3].text.includes('第三条被中断的消息C'), 'Must not re-concatenate aborted message C')
+
+    // Case 3: Aborted BEFORE daemon emitted `started` -> message was never delivered, so next turn still sends it.
+    mode = 'hang-before-started'
+    const ac5 = new AbortController()
+    setTimeout(() => ac5.abort(), 50)
+    for await (const _ of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Hydrogen',
+      sessionId: 'sess_never_started',
+      signal: ac5.signal,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '尚未送达的消息X' }] }],
+    })) {
+      // drain
+    }
+    mode = 'complete'
+    for await (const _ of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Hydrogen',
+      sessionId: 'sess_never_started',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '尚未送达的消息X' }] },
+        { role: 'user', content: [{ type: 'text', text: '补充消息Y' }] },
+      ],
+    })) {
+      // drain
+    }
+    assert.equal(requests[5].chatId, undefined)
+    assert.ok(requests[5].text.includes('尚未送达的消息X'))
+    assert.ok(requests[5].text.includes('补充消息Y'))
+  } finally {
     await new Promise(resolve => mockDaemon.close(resolve))
   }
 })

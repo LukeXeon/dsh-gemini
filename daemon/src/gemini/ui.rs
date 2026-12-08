@@ -135,7 +135,7 @@ impl Selectors {
 // ---------------------------------------------------------------------------
 // Sidebar
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Badge {
     InProgress,
     NeedsAttention,
@@ -143,7 +143,7 @@ pub enum Badge {
     Other(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct SidebarEntry {
     pub chat_id: String,
     pub title: String,

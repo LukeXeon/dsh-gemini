@@ -1,16 +1,27 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import type { AttachmentStoreLike, ConnectionServiceLike, DshContext } from './dsh-types.js'
+import type {
+  AgentPresetRegistryLike,
+  AgentPresetScopeLease,
+  AttachmentStoreLike,
+  DshContext,
+  DshToolDefinition,
+} from './dsh-types.js'
 import { DaemonClient } from './daemon-client.js'
+import { ensureDaemonRunning } from './daemon-launcher.js'
 import { McpBridgeServer, type McpToolSchema } from './mcp-bridge.js'
-import { GeminiDesktopAdapter } from './adapter.js'
+import { GeminiDesktopAdapter, TurnBridgeRegistry } from './adapter.js'
 import { TokenUsageTracker } from './tokenizer.js'
 
 export const name = 'dsh-gemini'
 export const inject = ['llm', 'agents', 'tools'] as const
 
 export interface PluginConfig {
-  /** Base URL of the local Rust dsh-gemini-daemon. */
+  /** Base URL of the local Rust/Tauri DSH Gemini daemon. */
   daemonUrl?: string
+  /** Optional path to the standalone `DSH Gemini.app` bundle for auto-start. */
+  daemonAppPath?: string
+  /** Whether to automatically launch `DSH Gemini.app` / daemon when DSH starts. */
+  autoStartDaemon?: boolean
   /** Provider route key exposed to DSH's model selector. */
   provider?: string
   /** Server name written into ~/.gemini/config/mcp_config.json. */
@@ -23,15 +34,11 @@ export interface PluginConfig {
   autoRegisterMcp?: boolean
 }
 
-interface ActiveRun {
-  sessionId: string
-  signal?: AbortSignal
-  toolLogs: string[]
-}
-
 export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const config = {
     daemonUrl: rawConfig.daemonUrl ?? 'http://127.0.0.1:41936',
+    daemonAppPath: rawConfig.daemonAppPath,
+    autoStartDaemon: rawConfig.autoStartDaemon ?? true,
     provider: rawConfig.provider ?? 'gemini-desktop',
     mcpServerName: rawConfig.mcpServerName ?? 'dsh',
     mcpPort: rawConfig.mcpPort ?? 41937,
@@ -41,53 +48,124 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
 
   const daemon = new DaemonClient(config.daemonUrl.replace(/\/+$/, ''))
   const token = config.mcpToken || randomBytes(24).toString('hex')
-  const activeRuns = new Map<string, ActiveRun>()
+  const turnBridge = new TurnBridgeRegistry()
+  const tokenTracker = new TokenUsageTracker()
 
-  const activeRegistry = {
-    enter(sessionId: string, signal?: AbortSignal): () => void {
-      activeRuns.set(sessionId, { sessionId, signal, toolLogs: [] })
-      return () => {
-        activeRuns.delete(sessionId)
+  let mcpRef: McpBridgeServer | null = null
+  let presetLease: AgentPresetScopeLease | undefined
+  let presetAcquirePromise: Promise<void> | null = null
+  let pluginDisposed = false
+  let restartedForPresetTools = false
+  const observedTools = new Map<string, McpToolSchema>()
+
+  const pushTelemetry = () => {
+    if (!mcpRef) return
+    void daemon.pushTelemetry({
+      mcp: mcpRef.getStats(),
+      tokenUsage: tokenTracker.getStats(),
+      updatedAt: Date.now(),
+    })
+  }
+
+  const collectTools = (): McpToolSchema[] => {
+    const byName = new Map<string, McpToolSchema>()
+    const addAll = (defs: readonly DshToolDefinition[] | undefined) => {
+      if (!defs) return
+      for (const def of defs) {
+        if (!def?.name || byName.has(def.name)) continue
+        byName.set(def.name, {
+          name: def.name,
+          description: def.description ?? '',
+          inputSchema: def.parameters ? structuredClone(def.parameters) : { type: 'object', properties: {} },
+        })
       }
-    },
-    drainToolLogs(sessionId: string): string[] {
-      const run = activeRuns.get(sessionId)
-      if (!run || run.toolLogs.length === 0) return []
-      return run.toolLogs.splice(0, run.toolLogs.length)
-    },
+    }
+    const tryGetAll = (scope?: unknown) => {
+      try {
+        addAll(ctx.tools.getAll(scope))
+      } catch {
+        // Ignore unavailable or unloaded scopes.
+      }
+    }
+
+    // 1. Default Agent Preset scope (exposes scoped coding tools: read, write, edit, glob, grep, bash, etc.)
+    if (presetLease?.key !== undefined) {
+      tryGetAll(presetLease.key)
+    }
+    // 2. Active Agent scopes (captures session/preset-specific tools)
+    try {
+      const agents = ctx.agents.list?.() ?? []
+      for (const agent of agents) {
+        tryGetAll(agent)
+      }
+    } catch {
+      // Ignore if agents.list is unavailable.
+    }
+    // 3. Unscoped global tools (e.g. team_task_*)
+    tryGetAll(undefined)
+    // 4. Tools observed directly on live GenerateOptions.tools
+    for (const [toolName, schema] of observedTools) {
+      if (!byName.has(toolName)) {
+        byName.set(toolName, schema)
+      }
+    }
+    return [...byName.values()]
+  }
+
+  const ensurePresetScope = (registry: AgentPresetRegistryLike | undefined): Promise<void> => {
+    if (!registry || presetLease || pluginDisposed) return Promise.resolve()
+    if (presetAcquirePromise) return presetAcquirePromise
+    const beforeCount = collectTools().length
+    presetAcquirePromise = (async () => {
+      try {
+        const lease = await registry.acquireScope()
+        if (pluginDisposed) {
+          await lease[Symbol.asyncDispose]?.().catch(() => undefined)
+          return
+        }
+        presetLease = lease
+        const afterCount = collectTools().length
+        ctx.logger.info(`dsh-gemini acquired default preset tool scope (${beforeCount} -> ${afterCount} tools)`)
+        pushTelemetry()
+        if (
+          !restartedForPresetTools
+          && mcpRef?.hasClientConnected
+          && afterCount > beforeCount
+        ) {
+          restartedForPresetTools = true
+          ctx.logger.info('dsh-gemini tool catalog expanded after Gemini connected; restarting Gemini to reload tools/list')
+          void daemon.restartGemini().catch(() => undefined)
+        }
+      } catch (err: unknown) {
+        ctx.logger.warn(`dsh-gemini could not acquire default preset scope: ${String(err)}`)
+      } finally {
+        presetAcquirePromise = null
+      }
+    })()
+    return presetAcquirePromise
   }
 
   const mcp = new McpBridgeServer(
     token,
     {
       listTools(): McpToolSchema[] {
-        try {
-          const all = ctx.tools.getAll()
-          return all.map((def) => ({
-            name: def.name,
-            description: def.description,
-            inputSchema: def.parameters ? structuredClone(def.parameters) : { type: 'object', properties: {} },
-          }))
-        } catch {
-          return []
-        }
+        return collectTools()
       },
       async executeTool(sid, toolName, args) {
-        // Resolve the target DSH Agent: explicit _dsh_sid first, fallback to sole active Gemini run.
-        let run = sid ? activeRuns.get(sid) : undefined
-        if (!run && activeRuns.size === 1) {
-          run = activeRuns.values().next().value
+        // Preferred path: hand the tool call off to the active Gemini turn so DSH's own
+        // `agent-loop` advertises it in `assistant/message`, executes it with native
+        // `ToolCallTree` UI + approvals + Session Log v4, and returns the result on step N+1.
+        const bridged = turnBridge.dispatchMcpToolCall(sid, toolName, args)
+        if (bridged) {
+          const result = await bridged
+          setTimeout(pushTelemetry, 0)
+          return result
         }
-        const sessionId = run?.sessionId ?? sid
-        const agent = sessionId ? ctx.agents.get(sessionId) : undefined
-        const callId = `gemini-mcp-${randomUUID()}`
-        const signal = run?.signal ?? new AbortController().signal
-        const started = Date.now()
 
-        // Do NOT pass `log: { turn, step }` here: DSH Session Log v4 requires every `tool/call`
-        // to be advertised by a preceding `assistant/message` with a matching `tool-call` block,
-        // otherwise reloading the stored session fails with `has no advertised tool lifecycle`.
-        // Instead, we surface tool activity in the reasoning stream and the Web control panel.
+        // Fallback path (direct MCP call outside an active DSH turn): execute directly
+        // without orphan Session Log v4 `log` metadata.
+        const agent = sid ? ctx.agents.get(sid) : undefined
+        const callId = `gemini-mcp-${randomUUID()}`
         const batch = await ctx.tools.execute({
           calls: [{
             type: 'tool-call',
@@ -95,16 +173,13 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             name: toolName,
             arguments: JSON.stringify(args),
           }],
-          signal,
+          signal: new AbortController().signal,
           ...(agent ? { agent } : {}),
         })
 
         const first = batch.results[0]?.result
-        const durationMs = Date.now() - started
-        const argPreview = JSON.stringify(args)
-        const shortArgs = argPreview.length > 80 ? `${argPreview.slice(0, 80)}…` : argPreview
+        setTimeout(pushTelemetry, 0)
         if (!first) {
-          run?.toolLogs.push(`[工具] ${toolName}(${shortArgs}) → 无返回 (${durationMs}ms)`)
           return { content: [{ type: 'text', text: 'Tool returned no result' }], isError: true }
         }
         const texts = first.content
@@ -113,168 +188,88 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             return JSON.stringify(block)
           })
           .join('\n')
-        const isError = Boolean(first.isError)
-        run?.toolLogs.push(
-          isError
-            ? `[工具] ${toolName}(${shortArgs}) → 失败 (${durationMs}ms): ${texts.slice(0, 100)}`
-            : `[工具] ${toolName}(${shortArgs}) → 完成 (${durationMs}ms)`,
-        )
         return {
           content: [{ type: 'text', text: texts || '(empty output)' }],
-          isError,
+          isError: Boolean(first.isError),
         }
       },
     },
     config.mcpPort,
   )
+  mcpRef = mcp
 
   let attachmentsRef: AttachmentStoreLike | undefined
+  let agentPresetsRef: AgentPresetRegistryLike | undefined
+
   if (ctx.inject) {
     ctx.inject(['attachments'], (attCtx) => {
       attachmentsRef = attCtx.attachments
+    })
+    ctx.inject(['agentPresets'], (presetCtx) => {
+      agentPresetsRef = presetCtx.agentPresets
+      void ensurePresetScope(agentPresetsRef)
     })
   } else {
     attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
   }
   const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
 
-  const tokenTracker = new TokenUsageTracker()
-  const adapter = new GeminiDesktopAdapter(daemon, activeRegistry, getAttachments, config.mcpServerName, tokenTracker)
-
-  const jsonResponse = (data: unknown, status = 200): Response => new Response(JSON.stringify(data), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-  })
-
-  const registerWebRoutes = (targetCtx: DshContext, connection: ConnectionServiceLike) => {
-    targetCtx.effect(() => {
-      const disposers = [
-        connection.fetch.register({
-          path: '/api/dsh-gemini.status',
-          methods: ['GET'],
-          requestBody: 'buffered',
-          fetch: async (request) => {
-            try {
-              const status = await daemon.health(request.signal)
-              return jsonResponse({ ...status, mcp: mcp.getStats(), tokenUsage: tokenTracker.getStats() })
-            } catch (err: unknown) {
-              const message = err instanceof Error ? err.message : String(err)
-              return jsonResponse({
-                phase: 'daemonOffline',
-                message,
-                installed: false,
-                running: false,
-                hidden: false,
-                showWindow: false,
-                axTrusted: false,
-                version: null,
-                uiLanguage: null,
-                taskModeAvailable: null,
-                models: [],
-                currentModel: null,
-                quota: 'unknown',
-                selftest: [],
-                mcp: mcp.getStats(),
-                tokenUsage: tokenTracker.getStats(),
-              })
-            }
-          },
-        }),
-        connection.fetch.register({
-          path: '/api/dsh-gemini.accessibility.open',
-          methods: ['POST'],
-          requestBody: 'buffered',
-          fetch: async () => {
-            try {
-              await daemon.openAccessibility()
-              return jsonResponse({ ok: true })
-            } catch (err: unknown) {
-              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
-            }
-          },
-        }),
-        connection.fetch.register({
-          path: '/api/dsh-gemini.window',
-          methods: ['POST'],
-          requestBody: 'buffered',
-          fetch: async (request) => {
-            try {
-              const body = await request.json().catch(() => ({})) as { show?: unknown }
-              await daemon.setWindow(Boolean(body.show))
-              return jsonResponse({ ok: true })
-            } catch (err: unknown) {
-              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
-            }
-          },
-        }),
-        connection.fetch.register({
-          path: '/api/dsh-gemini.restart',
-          methods: ['POST'],
-          requestBody: 'buffered',
-          fetch: async () => {
-            try {
-              await daemon.restartGemini()
-              return jsonResponse({ ok: true })
-            } catch (err: unknown) {
-              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
-            }
-          },
-        }),
-        connection.fetch.register({
-          path: '/api/dsh-gemini.models.refresh',
-          methods: ['POST'],
-          requestBody: 'buffered',
-          fetch: async () => {
-            try {
-              const models = await daemon.refreshModels()
-              ctx.emit('llm/models-updated', config.provider)
-              return jsonResponse({ ok: true, models })
-            } catch (err: unknown) {
-              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
-            }
-          },
-        }),
-        connection.fetch.register({
-          path: '/api/dsh-gemini.selftest',
-          methods: ['POST'],
-          requestBody: 'buffered',
-          fetch: async () => {
-            try {
-              const items = await daemon.selftest()
-              return jsonResponse({ ok: true, items })
-            } catch (err: unknown) {
-              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
-            }
-          },
-        }),
-      ]
-      return () => {
-        for (const dispose of disposers) void dispose()
+  const adapter = new GeminiDesktopAdapter(
+    daemon,
+    turnBridge,
+    getAttachments,
+    config.mcpServerName,
+    tokenTracker,
+    pushTelemetry,
+    (tools) => {
+      let added = false
+      for (const def of tools) {
+        if (!def?.name || observedTools.has(def.name)) continue
+        observedTools.set(def.name, {
+          name: def.name,
+          description: def.description ?? '',
+          inputSchema: def.parameters ? structuredClone(def.parameters) : { type: 'object', properties: {} },
+        })
+        added = true
       }
-    }, 'dsh-gemini.web-routes()')
-  }
-
-  if (ctx.inject) {
-    ctx.inject(['connection'], (connCtx) => {
-      if (connCtx.connection) registerWebRoutes(connCtx, connCtx.connection)
-    })
-  } else {
-    const connection = ctx.connection ?? (ctx.get?.('connection') as ConnectionServiceLike | undefined)
-    if (connection) registerWebRoutes(ctx, connection)
-  }
+      if (added) pushTelemetry()
+    },
+  )
 
   ctx.effect(() => {
     const disposeAdapter = ctx.llm.registerAdapter([config.provider], adapter)
     let disposed = false
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    let telemetryTimer: ReturnType<typeof setInterval> | null = null
 
     void (async () => {
+      // Acquire default preset scope BEFORE opening MCP so Gemini's initial tools/list
+      // immediately includes all scoped coding tools (read/write/edit/glob/grep/bash).
+      if (agentPresetsRef) {
+        await Promise.race([
+          ensurePresetScope(agentPresetsRef),
+          new Promise<void>(r => setTimeout(r, 3000)),
+        ])
+        if (disposed) return
+      }
+
       await mcp.start()
       if (disposed) {
         await mcp.stop()
         return
       }
-      ctx.logger.info(`dsh-gemini MCP bridge listening on ${mcp.serverUrl}`)
+      ctx.logger.info(`dsh-gemini MCP bridge listening on ${mcp.serverUrl} (${collectTools().length} tools)`)
+
+      // Auto-start the standalone DSH Gemini Tauri daemon if offline.
+      if (config.autoStartDaemon) {
+        await ensureDaemonRunning({
+          daemonUrl: config.daemonUrl,
+          daemonAppPath: config.daemonAppPath,
+          logger: ctx.logger,
+        })
+        if (disposed) return
+      }
+
       let restartedForMcp = false
       if (config.autoRegisterMcp) {
         try {
@@ -292,9 +287,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           ctx.logger.warn(`dsh-gemini failed to register MCP with daemon at ${config.daemonUrl}: ${String(err)}`)
         }
 
-        // If Gemini was already running before the MCP bridge bound its port, mcp_config.json
-        // may be unchanged (restarted=false) while Gemini failed to fetch tools/list on boot.
-        // Wait briefly and trigger one Gemini restart if no MCP client has connected yet.
         if (!restartedForMcp && !disposed) {
           reconnectTimer = setTimeout(() => {
             if (disposed || mcp.hasClientConnected) return
@@ -312,6 +304,11 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           }, 2500)
         }
       }
+
+      pushTelemetry()
+      telemetryTimer = setInterval(pushTelemetry, 5000)
+      telemetryTimer.unref?.()
+
       try {
         await adapter.listModels(config.provider)
         ctx.emit('llm/models-updated', config.provider)
@@ -322,8 +319,17 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
 
     return () => {
       disposed = true
+      pluginDisposed = true
       if (reconnectTimer) clearTimeout(reconnectTimer)
+      if (telemetryTimer) clearInterval(telemetryTimer)
+      turnBridge.disposeAll()
       disposeAdapter()
+      const lease = presetLease
+      presetLease = undefined
+      const disposeLease = lease?.[Symbol.asyncDispose]
+      if (disposeLease) {
+        void disposeLease.call(lease).catch(() => undefined)
+      }
       void mcp.stop()
     }
   }, 'dsh-gemini.lifecycle()')

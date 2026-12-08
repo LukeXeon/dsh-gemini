@@ -25,6 +25,13 @@ struct CGPoint {
     y: f64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CGSize {
+    w: f64,
+    h: f64,
+}
+
 pub struct El(AXUIElementRef);
 
 // AXUIElementRef is a CFType; retain/release are thread-safe. The daemon only uses elements on
@@ -261,6 +268,23 @@ impl El {
         }
     }
 
+    pub fn size_attr(&self, name: &str) -> Option<(f64, f64)> {
+        let v = self.copy_attr(name)?;
+        let r = v.as_CFTypeRef();
+        if unsafe { CFGetTypeID(r) != AXValueGetTypeID() } {
+            return None;
+        }
+        let mut sz = CGSize { w: 0.0, h: 0.0 };
+        let ok = unsafe {
+            AXValueGetValue(r as AXValueRef, kAXValueTypeCGSize, &mut sz as *mut CGSize as *mut c_void)
+        };
+        if ok {
+            Some((sz.w, sz.h))
+        } else {
+            None
+        }
+    }
+
     pub fn el_attr(&self, name: &str) -> Option<El> {
         let v = self.copy_attr(name)?;
         let r = v.as_CFTypeRef();
@@ -412,6 +436,17 @@ impl El {
     pub fn set_point(&self, attr: &str, x: f64, y: f64) -> Result<(), i32> {
         let pt = CGPoint { x, y };
         let val = unsafe { AXValueCreate(kAXValueTypeCGPoint, &pt as *const CGPoint as *const c_void) };
+        if val.is_null() {
+            return Err(kAXErrorFailure);
+        }
+        let res = self.set_raw(attr, val as CFTypeRef);
+        unsafe { CFRelease(val as CFTypeRef) };
+        res
+    }
+
+    pub fn set_size(&self, attr: &str, w: f64, h: f64) -> Result<(), i32> {
+        let sz = CGSize { w, h };
+        let val = unsafe { AXValueCreate(kAXValueTypeCGSize, &sz as *const CGSize as *const c_void) };
         if val.is_null() {
             return Err(kAXErrorFailure);
         }

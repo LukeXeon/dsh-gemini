@@ -1,15 +1,139 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod api;
 mod gemini;
 mod types;
 
+use std::cell::RefCell;
+use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+
+use serde_json::json;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{ActivationPolicy, Manager, RunEvent, State, WindowEvent};
+use waterkit_automation::MainThreadMarker;
 
 use crate::api::AppState;
+use crate::gemini::virtual_display::{VirtualDisplayHandle, VirtualDisplayOwner};
 use crate::gemini::worker::GeminiHandle;
+use crate::types::{DriverPhase, SelfTestItem};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+thread_local! {
+    /// Virtual display owner pinned strictly to the macOS main thread.
+    static VIRTUAL_DISPLAY_OWNER: RefCell<Option<VirtualDisplayOwner>> = const { RefCell::new(None) };
+}
+
+struct ManagedState {
+    app_state: Arc<AppState>,
+    port: u16,
+}
+
+/// Acquire a non-blocking exclusive flock on `~/.dsh-gemini/daemon.lock` so concurrent
+/// auto-starts from DSH never spawn duplicate daemon processes.
+fn acquire_instance_lock() -> anyhow::Result<Option<std::fs::File>> {
+    let dir = types::data_dir();
+    fs::create_dir_all(&dir)?;
+    let lock_path = dir.join("daemon.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+    Ok(Some(file))
+}
+
+fn show_control_panel(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn get_dashboard(state: State<'_, ManagedState>) -> serde_json::Value {
+    let status = state.app_state.status.lock().clone();
+    let telemetry = state.app_state.telemetry.lock().clone();
+    json!({
+        "status": status,
+        "telemetry": telemetry,
+        "port": state.port,
+    })
+}
+
+#[tauri::command]
+fn set_window(state: State<'_, ManagedState>, show: bool) {
+    state.app_state.gemini.show_window(show);
+}
+
+#[tauri::command]
+fn restart_gemini(state: State<'_, ManagedState>) {
+    state.app_state.gemini.restart();
+}
+
+#[tauri::command]
+async fn refresh_models(state: State<'_, ManagedState>) -> Result<Vec<String>, String> {
+    state.app_state.gemini.refresh_models().await
+}
+
+#[tauri::command]
+async fn run_selftest(state: State<'_, ManagedState>) -> Result<Vec<SelfTestItem>, String> {
+    Ok(state.app_state.gemini.selftest().await)
+}
+
+#[tauri::command]
+fn open_accessibility() -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开系统设置：{e}"))
+}
+
+#[tauri::command]
+async fn list_chats(state: State<'_, ManagedState>) -> Result<serde_json::Value, String> {
+    let chats = state.app_state.gemini.list_chats().await?;
+    serde_json::to_value(chats).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_chat(state: State<'_, ManagedState>, chat_id: String) -> Result<(), String> {
+    state.app_state.gemini.unwatch(&chat_id);
+    state.app_state.gemini.delete_chat(&chat_id).await
+}
+
+fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let instance_lock = match acquire_instance_lock() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            log::info!("another dsh-gemini-daemon instance is already running; exiting cleanly");
+            return;
+        }
+        Err(e) => {
+            log::error!("failed to acquire daemon lock: {e}");
+            return;
+        }
+    };
+
+    let background_launch = std::env::args().any(|a| a == "--background")
+        || std::env::var("DSH_GEMINI_BACKGROUND")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
     let port: u16 = std::env::var("DSH_GEMINI_PORT")
         .ok()
@@ -18,28 +142,194 @@ async fn main() -> anyhow::Result<()> {
     let keep_hidden = std::env::var("DSH_GEMINI_KEEP_HIDDEN")
         .map(|v| v != "0" && v.to_lowercase() != "false")
         .unwrap_or(true);
+    let use_virtual_display = std::env::var("DSH_GEMINI_VIRTUAL_DISPLAY")
+        .map(|v| v != "0" && v.to_lowercase() != "false")
+        .unwrap_or(true);
 
-    let (gemini, mut events) = GeminiHandle::spawn(false, keep_hidden);
-    let state = AppState::new(gemini.clone());
-
-    let pump_state = state.clone();
-    tokio::spawn(async move {
-        while let Some(ev) = events.recv().await {
-            pump_state.on_driver_event(ev);
+    // CoreGraphics virtual displays require the macOS main thread + CFRunLoop.
+    // Creating VirtualDisplayOwner right here on the main thread before Tauri takes over the
+    // NSApplication run loop guarantees topology callbacks and clean teardown on exit.
+    let mtm = MainThreadMarker::new().expect("dsh-gemini-daemon must start on the macOS main thread");
+    let vdisp_owner = if keep_hidden && use_virtual_display {
+        match VirtualDisplayOwner::create(mtm) {
+            Ok(owner) => Some(owner),
+            Err(e) => {
+                log::warn!("virtual display unavailable ({e}); falling back to legacy window hiding");
+                None
+            }
         }
+    } else {
+        None
+    };
+    let vdisp_handle = vdisp_owner
+        .as_ref()
+        .map(VirtualDisplayOwner::handle)
+        .unwrap_or_else(VirtualDisplayHandle::inactive);
+
+    VIRTUAL_DISPLAY_OWNER.with(|slot| {
+        *slot.borrow_mut() = vdisp_owner;
     });
 
-    let app = api::router(state);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    log::info!("dsh-gemini-daemon listening on http://{addr}");
+    let (gemini, mut events) = GeminiHandle::spawn(false, keep_hidden, vdisp_handle);
+    let app_state = AppState::new(gemini.clone());
+    let server_state = app_state.clone();
+    let shutdown_gemini = gemini.clone();
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            log::info!("shutting down dsh-gemini-daemon...");
-            gemini.shutdown(false);
+    let app = tauri::Builder::default()
+        .manage(ManagedState {
+            app_state: app_state.clone(),
+            port,
         })
-        .await?;
-    Ok(())
+        .invoke_handler(tauri::generate_handler![
+            get_dashboard,
+            set_window,
+            restart_gemini,
+            refresh_models,
+            run_selftest,
+            open_accessibility,
+            list_chats,
+            delete_chat,
+        ])
+        .setup(move |app| {
+            // Run as a clean macOS menu-bar accessory app (no Dock clutter); users can open
+            // the control panel anytime from the menu bar tray icon or by opening the .app.
+            app.set_activation_policy(ActivationPolicy::Accessory);
+
+            let app_handle = app.handle().clone();
+            let pump_state = server_state.clone();
+
+            // Start the Axum HTTP server + driver event pump on a background Tokio runtime.
+            std::thread::Builder::new()
+                .name("dsh-gemini-http".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            log::error!("failed to build tokio runtime: {e}");
+                            return;
+                        }
+                    };
+                    rt.block_on(async move {
+                        let ev_state = pump_state.clone();
+                        let ev_handle = app_handle.clone();
+                        tokio::spawn(async move {
+                            let mut last_blocking = false;
+                            while let Some(ev) = events.recv().await {
+                                if let crate::gemini::worker::Event::Status(ref st) = ev {
+                                    let is_blocking = matches!(
+                                        st.phase,
+                                        DriverPhase::NeedsAccessibility
+                                            | DriverPhase::NeedsLogin
+                                            | DriverPhase::GeminiMissing
+                                    );
+                                    if is_blocking && !last_blocking {
+                                        let h = ev_handle.clone();
+                                        let _ = ev_handle.run_on_main_thread(move || {
+                                            show_control_panel(&h);
+                                        });
+                                    }
+                                    last_blocking = is_blocking;
+                                }
+                                ev_state.on_driver_event(ev);
+                            }
+                        });
+
+                        let router = api::router(pump_state);
+                        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                        log::info!("dsh-gemini-daemon listening on http://{addr}");
+                        match tokio::net::TcpListener::bind(addr).await {
+                            Ok(listener) => {
+                                if let Err(e) = axum::serve(listener, router).await {
+                                    log::error!("HTTP server exited with error: {e}");
+                                }
+                            }
+                            Err(e) => {
+                                log::error!("failed to bind http://{addr}: {e}");
+                            }
+                        }
+                    });
+                })
+                .expect("spawn http thread");
+
+            // Build macOS menu bar tray icon and menu.
+            let show_panel_item = MenuItem::with_id(app, "show_panel", "打开控制面板", true, None::<&str>)?;
+            let show_gemini_item = MenuItem::with_id(app, "show_gemini", "显示 Gemini 窗口", true, None::<&str>)?;
+            let hide_gemini_item = MenuItem::with_id(app, "hide_gemini", "收回到虚拟显示器", true, None::<&str>)?;
+            let restart_item = MenuItem::with_id(app, "restart_gemini", "重启 Gemini.app", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 DSH Gemini", true, None::<&str>)?;
+
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show_panel_item,
+                    &sep,
+                    &show_gemini_item,
+                    &hide_gemini_item,
+                    &restart_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &quit_item,
+                ],
+            )?;
+
+            let tray_icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+            let tray_state = app_state.clone();
+            let _tray = TrayIconBuilder::with_id("dsh-gemini-tray")
+                .icon_templated(tray_icon)
+                .tooltip("DSH Gemini 守护进程")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "show_panel" => show_control_panel(app),
+                    "show_gemini" => tray_state.gemini.show_window(true),
+                    "hide_gemini" => tray_state.gemini.show_window(false),
+                    "restart_gemini" => tray_state.gemini.restart(),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_control_panel(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            if !background_launch {
+                show_control_panel(app.handle());
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the control panel hides it instead of terminating the daemon.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("failed to build DSH Gemini Tauri application");
+
+    app.run(move |app_handle, event| match event {
+        RunEvent::Reopen { .. } => {
+            show_control_panel(app_handle);
+        }
+        RunEvent::Exit => {
+            log::info!("shutting down DSH Gemini daemon...");
+            shutdown_gemini.shutdown(false);
+            VIRTUAL_DISPLAY_OWNER.with(|slot| {
+                drop(slot.borrow_mut().take());
+            });
+            let _ = &instance_lock;
+        }
+        _ => {}
+    });
 }

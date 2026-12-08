@@ -12,6 +12,7 @@ use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use parking_lot::Mutex;
 
 use super::ax::El;
+use super::virtual_display::VirtualDisplayHandle;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -69,6 +70,84 @@ fn primary_window(pid: i32) -> Option<El> {
         }
     }
     fallback
+}
+
+/// Move Gemini's main window onto the virtual display (keeping the window visible so SwiftUI
+/// rendering, AXShowMenu context menus, and confirmation dialogs all work natively without
+/// ever touching the user's physical displays).
+pub fn park_on_virtual_display(
+    vdisp: &VirtualDisplayHandle,
+    saved_pos: &Mutex<Option<(f64, f64)>>,
+) -> bool {
+    let Some(bounds) = vdisp.bounds() else {
+        return false;
+    };
+    let Some(p) = pid() else {
+        return false;
+    };
+    // Ensure the app is NOT AXHidden when parked on a virtual display — otherwise AppKit
+    // suppresses AXShowMenu / sheets. Do NOT activate it so user focus never changes.
+    let _ = El::app(p).set_bool("AXHidden", false);
+    if let Some(a) = running_app() {
+        a.unhide();
+    }
+    let Some(w) = primary_window(p) else {
+        return false;
+    };
+    let corner = offscreen_corner();
+    if let Some(cur) = w.point_attr("AXPosition") {
+        if !bounds.contains_point(cur.0, cur.1) && !is_near_corner(cur, corner) {
+            *saved_pos.lock() = Some(cur);
+        }
+    }
+    if let Some((tx, ty, tw, th)) = vdisp.target_window_frame(w.size_attr("AXSize")) {
+        let _ = w.set_size("AXSize", tw, th);
+        let _ = w.set_point("AXPosition", tx, ty);
+        return true;
+    }
+    false
+}
+
+/// Returns true if Gemini's main window is currently positioned inside the virtual display.
+pub fn is_on_virtual_display(vdisp: &VirtualDisplayHandle) -> bool {
+    let Some(bounds) = vdisp.bounds() else {
+        return false;
+    };
+    let Some(p) = pid() else {
+        return false;
+    };
+    let Some(w) = primary_window(p) else {
+        return false;
+    };
+    w.point_attr("AXPosition")
+        .map(|(x, y)| bounds.contains_point(x, y))
+        .unwrap_or(false)
+}
+
+/// Restore Gemini's main window from the virtual display or 1px corner back to the user's
+/// primary physical display.
+pub fn restore_to_primary_display(
+    vdisp: Option<&VirtualDisplayHandle>,
+    saved_pos: &Mutex<Option<(f64, f64)>>,
+) {
+    let Some(p) = pid() else { return };
+    let Some(w) = primary_window(p) else { return };
+    let corner = offscreen_corner();
+    let vbounds = vdisp.and_then(|v| v.bounds());
+    let cur = w.point_attr("AXPosition");
+    let is_parked = |pt: (f64, f64)| {
+        is_near_corner(pt, corner)
+            || vbounds.map(|b| b.contains_point(pt.0, pt.1)).unwrap_or(false)
+    };
+    let target = saved_pos.lock().take().filter(|pos| !is_parked(*pos));
+    if let Some((x, y)) = target {
+        let _ = w.set_point("AXPosition", x, y);
+    } else if cur.map(is_parked).unwrap_or(false) {
+        let main = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let fx = (main.x + 120.0).round();
+        let fy = (main.y + 80.0).round();
+        let _ = w.set_point("AXPosition", fx, fy);
+    }
 }
 
 /// Move Gemini's main window to the bottom-right 1px corner (remembering its prior position)

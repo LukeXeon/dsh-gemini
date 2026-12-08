@@ -13,6 +13,7 @@ use super::app;
 use super::ax::{El, Tree};
 use super::strings::GeminiStrings;
 use super::ui::{self, ids, ChatPane, Row, Selectors, SidebarEntry};
+use super::virtual_display::VirtualDisplayHandle;
 
 pub struct Driver {
     pub app_path: Option<PathBuf>,
@@ -513,8 +514,9 @@ impl Driver {
         bail!("确认卡已经不存在（可能已被处理或已超时）")
     }
 
-    pub fn delete_chat(&self, chat_id: &str) -> Result<()> {
+    pub fn delete_chat(&self, chat_id: &str, vdisp: Option<&VirtualDisplayHandle>) -> Result<()> {
         let sel = self.sel()?;
+        let app_el = self.app_el()?.clone();
         let w = self.main_window().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
         let mut budget = 400;
         let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
@@ -523,49 +525,155 @@ impl Driver {
         let full = outline.el.tree(6, &mut b2, &|_| false);
         let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
         let btn = full.by_id(&id).ok_or_else(|| anyhow!("侧栏里找不到这个对话（可能已删除）"))?.el.clone();
-        // AXShowMenu blocks until the menu closes; a short timeout lets us reach the menu.
-        btn.set_timeout(0.3);
-        let _ = btn.perform("AXShowMenu");
-        btn.set_timeout(2.0);
-        let item = wait_for(Duration::from_secs(2), Duration::from_millis(80), || {
-            let mut budget = 60;
-            let t = btn.tree(3, &mut budget, &|_| false);
-            if let Some(m) = t.find(&|n| n.role == "AXMenuItem" && n.title == sel.menu_delete) {
-                return Some(m.el.clone());
+
+        // Walk up to the enclosing AXRow (if any) so we can try AXShowMenu on both the button
+        // and the row itself, and also inspect it for attached AXMenu children.
+        let mut row_el: Option<El> = None;
+        {
+            let mut cur = btn.parent();
+            for _ in 0..4 {
+                let Some(p) = cur else { break };
+                if p.str_attr("AXRole").as_deref() == Some("AXRow") {
+                    row_el = Some(p);
+                    break;
+                }
+                cur = p.parent();
             }
-            // Fallback: some macOS/SwiftUI builds attach the context AXMenu to the outline or window.
-            for root in [&outline.el, &w] {
+        }
+
+        let is_delete_title = |title: &str| -> bool {
+            let clean = title.trim().trim_end_matches('…').trim_end_matches("...").trim();
+            let want = sel.menu_delete.trim().trim_end_matches('…').trim_end_matches("...").trim();
+            !clean.is_empty()
+                && (clean == want || clean.eq_ignore_ascii_case("delete") || clean == "删除")
+        };
+
+        let find_delete_menu_item = || -> Option<El> {
+            // 1. Direct subtree of the button or its enclosing AXRow.
+            for target in std::iter::once(&btn).chain(row_el.iter()) {
+                let mut budget = 60;
+                let t = target.tree(3, &mut budget, &|_| false);
+                if let Some(m) = t.find(&|n| n.role == "AXMenuItem" && is_delete_title(&n.title)) {
+                    return Some(m.el.clone());
+                }
+            }
+            // 2. Context AXMenu attached to outline, main window, or top-level AXApplication.
+            for root in [&outline.el, &w, &app_el] {
                 for child in root.children() {
-                    if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
-                        let mut b = 60;
+                    let role = child.str_attr("AXRole").unwrap_or_default();
+                    if role == "AXMenu" {
+                        let mut b = 80;
                         let mt = child.tree(3, &mut b, &|_| false);
-                        if let Some(m) = mt.find(&|n| n.role == "AXMenuItem" && n.title == sel.menu_delete) {
+                        if let Some(m) = mt.find(&|n| n.role == "AXMenuItem" && is_delete_title(&n.title)) {
                             return Some(m.el.clone());
                         }
                     }
                 }
             }
+            // 3. Floating/popover AXWindow owned by the application (SwiftUI menu window).
+            for win in app_el.windows() {
+                let subrole = win.str_attr("AXSubrole").unwrap_or_default();
+                if subrole == "AXStandardWindow" {
+                    continue;
+                }
+                let mut b = 80;
+                let wt = win.tree(4, &mut b, &|_| false);
+                if let Some(m) = wt.find(&|n| n.role == "AXMenuItem" && is_delete_title(&n.title)) {
+                    return Some(m.el.clone());
+                }
+            }
             None
-        })
-        .ok_or_else(|| {
+        };
+
+        let trigger_ax_menu = |el: &El| {
+            // AXShowMenu blocks until the menu closes; a short timeout lets us reach the menu.
+            el.set_timeout(0.3);
+            let _ = el.perform("AXShowMenu");
+            el.set_timeout(1.5);
+        };
+
+        // Strategy A: AXShowMenu on the sidebar conversation button.
+        trigger_ax_menu(&btn);
+        let mut item = wait_for(Duration::from_millis(900), Duration::from_millis(80), &find_delete_menu_item);
+
+        // Strategy B: AXShowMenu on the enclosing AXRow.
+        if item.is_none() {
+            if let Some(ref row) = row_el {
+                trigger_ax_menu(row);
+                item = wait_for(Duration::from_millis(900), Duration::from_millis(80), &find_delete_menu_item);
+            }
+        }
+
+        // Strategy C: Cursor-free right-click via waterkit-automation on the virtual display.
+        if item.is_none() {
+            if let Some(vd) = vdisp.filter(|v| v.is_active()) {
+                let pos_sz = btn
+                    .point_attr("AXPosition")
+                    .zip(btn.size_attr("AXSize"))
+                    .or_else(|| {
+                        row_el
+                            .as_ref()
+                            .and_then(|r| r.point_attr("AXPosition").zip(r.size_attr("AXSize")))
+                    });
+                if let Some(((x, y), (w_px, h_px))) = pos_sz {
+                    let cx = x + (w_px / 2.0).max(4.0);
+                    let cy = y + (h_px / 2.0).max(4.0);
+                    if let Err(e) = vd.right_click_global(cx, cy) {
+                        log::debug!("virtual display right-click fallback failed: {e}");
+                    } else {
+                        item = wait_for(
+                            Duration::from_millis(1200),
+                            Duration::from_millis(80),
+                            &find_delete_menu_item,
+                        );
+                    }
+                }
+            }
+        }
+
+        let item = item.ok_or_else(|| {
             // Best-effort close any stray menu so it doesn't linger in Gemini.
-            for child in btn.children() {
-                if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
-                    let _ = child.perform("AXCancel");
+            for root in [&btn, &outline.el, &w, &app_el] {
+                for child in root.children() {
+                    if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
+                        let _ = child.perform("AXCancel");
+                    }
                 }
             }
             anyhow!("没有出现对话的右键菜单")
         })?;
         item.press().map_err(|e| anyhow!("点击“删除”失败（AX 错误 {e}）"))?;
+
         let confirm = wait_for(Duration::from_secs(3), Duration::from_millis(100), || {
-            let w = self.main_window()?;
-            let mut budget = 400;
-            let t = w.tree(8, &mut budget, &|n| n.role == "AXRow" || n.role == "AXOutline" || n.role == "AXScrollArea");
-            let sheet = t.find(&|n| n.role == "AXSheet")?;
-            sheet
-                .by_id(ids::SHEET_CONFIRM)
-                .or_else(|| sheet.find(&|n| n.role == "AXButton" && n.title == sel.menu_delete))
-                .map(|b| b.el.clone())
+            // Check AXSheet attached to main window first.
+            if let Some(w) = self.main_window() {
+                let mut budget = 400;
+                let t = w.tree(8, &mut budget, &|n| n.role == "AXRow" || n.role == "AXOutline" || n.role == "AXScrollArea");
+                if let Some(sheet) = t.find(&|n| n.role == "AXSheet") {
+                    if let Some(b) = sheet
+                        .by_id(ids::SHEET_CONFIRM)
+                        .or_else(|| sheet.find(&|n| n.role == "AXButton" && is_delete_title(&n.title)))
+                    {
+                        return Some(b.el.clone());
+                    }
+                }
+            }
+            // Fallback: modal AXDialog / AXSystemDialog window owned by the app.
+            for win in app_el.windows() {
+                let subrole = win.str_attr("AXSubrole").unwrap_or_default();
+                if subrole == "AXStandardWindow" {
+                    continue;
+                }
+                let mut budget = 200;
+                let wt = win.tree(6, &mut budget, &|_| false);
+                if let Some(b) = wt
+                    .by_id(ids::SHEET_CONFIRM)
+                    .or_else(|| wt.find(&|n| n.role == "AXButton" && is_delete_title(&n.title)))
+                {
+                    return Some(b.el.clone());
+                }
+            }
+            None
         })
         .ok_or_else(|| anyhow!("没有出现删除确认框"))?;
         confirm.press().map_err(|e| anyhow!("确认删除失败（AX 错误 {e}）"))?;

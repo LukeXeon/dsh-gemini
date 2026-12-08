@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Build and package the standalone macOS Tauri app bundle (`~/Applications/DSH Gemini.app`)
+# with a stable CFBundleIdentifier and code signature so macOS TCC Accessibility grants persist.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APP_DIR="${DSH_GEMINI_APP_DIR:-$HOME/Applications}"
+APP_NAME="DSH Gemini.app"
+APP_PATH="$APP_DIR/$APP_NAME"
+BUNDLE_ID="io.dsh.gemini-daemon"
+BIN_SRC="$ROOT/daemon/target/release/dsh-gemini-daemon"
+ICON_SRC="$ROOT/daemon/icons/icon.icns"
+
+echo "[dsh-gemini] Building release Tauri daemon..."
+(cd "$ROOT/daemon" && cargo build --release)
+
+mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
+cp -f "$BIN_SRC" "$APP_PATH/Contents/MacOS/dsh-gemini-daemon"
+chmod +x "$APP_PATH/Contents/MacOS/dsh-gemini-daemon"
+
+if [[ -f "$ICON_SRC" ]]; then
+  cp -f "$ICON_SRC" "$APP_PATH/Contents/Resources/icon.icns"
+fi
+
+cat > "$APP_PATH/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>DSH Gemini</string>
+  <key>CFBundleExecutable</key>
+  <string>dsh-gemini-daemon</string>
+  <key>CFBundleIconFile</key>
+  <string>icon.icns</string>
+  <key>CFBundleIdentifier</key>
+  <string>${BUNDLE_ID}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>DSH Gemini</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>DSH Gemini 需要“辅助功能”权限来在虚拟显示器中驱动 Gemini.app 任务模式。</string>
+</dict>
+</plist>
+EOF
+
+# Pick a stable code-signing identity if available in Keychain so TCC Accessibility
+# survives rebuilds without re-toggling. Order: explicit env > "DSH Gemini Local Dev" >
+# first "Apple Development" cert > ad-hoc fallback.
+SIGN_IDENTITY="${DSH_GEMINI_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if echo "$IDENTITIES" | grep -q '"DSH Gemini Local Dev"'; then
+    SIGN_IDENTITY="DSH Gemini Local Dev"
+  else
+    DEV_CERT="$(echo "$IDENTITIES" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1 || true)"
+    if [[ -n "$DEV_CERT" ]]; then
+      SIGN_IDENTITY="$DEV_CERT"
+    fi
+  fi
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "[dsh-gemini] Signing $APP_PATH with stable identity: $SIGN_IDENTITY"
+  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_PATH"
+else
+  echo "[dsh-gemini] Signing $APP_PATH with ad-hoc signature (bundle id: $BUNDLE_ID)"
+  echo "[dsh-gemini] Tip: create a self-signed Code Signing cert named 'DSH Gemini Local Dev' in Keychain Access to keep TCC grants permanently across rebuilds."
+  codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_PATH"
+fi
+
+echo "[dsh-gemini] Built standalone app: $APP_PATH"

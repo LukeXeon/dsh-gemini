@@ -50,6 +50,8 @@ export interface RequestMessage {
   role: 'system' | 'developer' | 'user' | 'assistant' | 'tool'
   content: string | ContentBlock[]
   source?: unknown
+  toolCallId?: string
+  isError?: boolean
 }
 
 export interface LlmProviderInfo {
@@ -75,6 +77,7 @@ export interface GenerateOptions {
   provider: string
   model: string
   messages: RequestMessage[]
+  tools?: readonly DshToolDefinition[]
   system?: string
   stop?: string[]
   signal?: AbortSignal
@@ -95,12 +98,14 @@ export type StreamChunk =
   | { type: 'block-start'; index: number; blockType: 'text' | 'reasoning' | 'tool-call' }
   | { type: 'text-delta'; index: number; text: string }
   | { type: 'reasoning-delta'; index: number; text: string }
+  | { type: 'tool-call-delta'; index: number; id: string; name?: string; argumentsDelta: string }
   | { type: 'block-end'; index: number; block: ContentBlock }
   | { type: 'usage'; usage: TokenUsage }
   | {
     type: 'finish'
     reason:
       | { kind: 'stop' }
+      | { kind: 'tool-calls' }
       | { kind: 'aborted'; failure: { message: string; code: string } }
       | { kind: 'error'; failure: { message: string; code: string } }
     replayState?: { response: unknown; blocks?: readonly unknown[] }
@@ -128,6 +133,15 @@ export interface ConnectionServiceLike {
   }
 }
 
+export interface AgentPresetScopeLease {
+  readonly key: unknown
+  [Symbol.asyncDispose]?: () => Promise<void>
+}
+
+export interface AgentPresetRegistryLike {
+  acquireScope(id?: string): Promise<AgentPresetScopeLease>
+}
+
 export interface DshContext {
   logger: {
     info(message: string): void
@@ -140,6 +154,7 @@ export interface DshContext {
   }
   agents: {
     get(id: string): { session: unknown } | undefined
+    list?(): readonly unknown[]
     turnBoundaryOf(session: unknown): {
       lastTurn: number
       openTurnStartSeq?: number | null
@@ -147,6 +162,7 @@ export interface DshContext {
       lastStepBoundary?: string | null
     }
   }
+  agentPresets?: AgentPresetRegistryLike
   tools: {
     getAll(scope?: unknown): readonly DshToolDefinition[]
     execute(input: {

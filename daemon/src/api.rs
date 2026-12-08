@@ -36,6 +36,7 @@ struct ActiveTurn {
 pub struct AppState {
     pub gemini: GeminiHandle,
     pub status: Mutex<GeminiStatus>,
+    pub telemetry: Mutex<serde_json::Value>,
     active_turns: Mutex<HashMap<i64, ActiveTurn>>,
     next_turn_id: AtomicI64,
 }
@@ -45,6 +46,7 @@ impl AppState {
         Arc::new(Self {
             gemini,
             status: Mutex::new(GeminiStatus::default()),
+            telemetry: Mutex::new(json!({})),
             active_turns: Mutex::new(HashMap::new()),
             next_turn_id: AtomicI64::new(1),
         })
@@ -182,9 +184,12 @@ impl AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/dashboard", get(dashboard))
+        .route("/telemetry", post(update_telemetry))
         .route("/models", get(models))
         .route("/models/refresh", post(refresh_models))
         .route("/turns", post(send_turn_stream))
+        .route("/chats", get(list_chats))
         .route("/chats/{chat_id}/stop", post(stop_chat))
         .route("/chats/{chat_id}/card", post(press_card))
         .route("/chats/{chat_id}", delete(delete_chat))
@@ -198,6 +203,30 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn health(State(st): State<Arc<AppState>>) -> Json<GeminiStatus> {
     Json(st.status.lock().clone())
+}
+
+async fn dashboard(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let status = st.status.lock().clone();
+    let telemetry = st.telemetry.lock().clone();
+    Json(json!({
+        "status": status,
+        "telemetry": telemetry,
+    }))
+}
+
+async fn update_telemetry(
+    State(st): State<Arc<AppState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    *st.telemetry.lock() = payload;
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+async fn list_chats(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    match st.gemini.list_chats().await {
+        Ok(chats) => (StatusCode::OK, Json(json!({ "chats": chats }))).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn models(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
