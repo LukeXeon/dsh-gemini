@@ -523,11 +523,6 @@ impl Worker {
     }
 
     fn sync_hide_guard(&mut self) {
-        if self.vdisp.is_active() {
-            self.hide_guard.store(false, Ordering::Relaxed);
-            self.observer = None;
-            return;
-        }
         let hide = self.should_hide();
         self.hide_guard.store(hide, Ordering::Relaxed);
         if !hide {
@@ -543,9 +538,16 @@ impl Worker {
         }
         let guard = self.hide_guard.clone();
         let saved = self.saved_window_pos.clone();
+        let vd = self.vdisp.clone();
         self.observer = ax::AppObserver::start(pid, move || {
             if guard.load(Ordering::Relaxed) {
-                app::park_and_hide(&saved);
+                let _ = app::restore_focus_if_gemini_active(None);
+                if vd.is_active() {
+                    app::park_on_virtual_display(&vd, &saved);
+                } else {
+                    app::park_and_hide(&saved);
+                }
+                let _ = app::restore_focus_if_gemini_active(None);
             }
         });
     }
@@ -1074,9 +1076,15 @@ impl Worker {
             running,
             if running {
                 if self.vdisp.is_active() {
-                    format!("位于虚拟屏：{}", app::is_on_virtual_display(&self.vdisp))
+                    if app::is_on_virtual_display(&self.vdisp) {
+                        "已隔离在虚拟显示器".into()
+                    } else {
+                        "主屏临时可见".into()
+                    }
+                } else if app::is_hidden() {
+                    "后台已隐藏".into()
                 } else {
-                    format!("隐藏：{}", app::is_hidden())
+                    "主屏可见".into()
                 }
             } else {
                 "未运行".into()
@@ -1375,6 +1383,7 @@ impl Worker {
                 self.status.show_window = show;
                 self.sync_hide_guard();
                 if show {
+                    self.d.close_settings_window();
                     app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
                     app::unhide_and_activate();
                 } else {
@@ -1528,6 +1537,7 @@ impl Worker {
                 if quit_gemini {
                     app::quit(Duration::from_secs(6));
                 } else {
+                    self.d.close_settings_window();
                     app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
                 }
                 let _ = done.send(());
@@ -1539,6 +1549,9 @@ impl Worker {
 
     fn tick(&mut self) {
         self.last_obs_tick = Instant::now();
+        if self.should_hide() {
+            let _ = app::restore_focus_if_gemini_active(None);
+        }
         if !self.d.attach() {
             self.observer = None;
             self.ready = false;
@@ -1604,10 +1617,11 @@ impl Worker {
             return;
         };
 
-        if rotated {
+        let quantum_boundary = rotated || slice_elapsed >= OBSERVE_SLICE_QUANTUM;
+        if quantum_boundary {
             self.slice_started_at = Instant::now();
             // Interleave 1 non-session slice (1 pending chat cleanup OR 1 due quota read) cleanly
-            // at slice-rotation boundaries so neither background tasks nor active sessions starve!
+            // at quantum boundaries (even when only 1 session is active) so neither starves.
             if !self.step_cleanup_slice() && self.is_quota_slice_due(true) {
                 self.run_quota_slice();
             }

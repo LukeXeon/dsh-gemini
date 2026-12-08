@@ -85,20 +85,36 @@ impl Driver {
         self.app_el.as_ref().ok_or_else(|| anyhow!("Gemini 没有运行"))
     }
 
-    pub fn main_window(&self) -> Option<El> {
-        let app = self.app_el.as_ref()?;
+    fn is_settings_win_node(&self, n: &super::ax::Node) -> bool {
+        let t = n.title.trim();
+        let id = n.id.trim();
         let settings_title = self
             .sel
             .as_ref()
             .map(|s| s.settings_window_title.as_str())
             .unwrap_or("Settings");
+        let usage_title = self
+            .sel
+            .as_ref()
+            .map(|s| s.settings_usage_limits.as_str())
+            .unwrap_or("Usage limits");
+        t == settings_title
+            || t == usage_title
+            || t.eq_ignore_ascii_case("settings")
+            || t.eq_ignore_ascii_case("usage limits")
+            || matches!(t, "设置" | "設定" | "用量限额" | "用量限制")
+            || id.contains("Settings")
+            || id.contains("settings")
+    }
+
+    pub fn main_window(&self) -> Option<El> {
+        let app = self.app_el.as_ref()?;
         let wins = app.windows();
         let mut fallback = None;
         for w in wins {
             let n = w.node();
             let t = n.title.trim();
-            let is_settings =
-                t == settings_title || t.eq_ignore_ascii_case("settings") || t == "设置";
+            let is_settings = self.is_settings_win_node(&n);
             if n.subrole == "AXStandardWindow" && t.starts_with("Gemini") && !is_settings {
                 return Some(w);
             }
@@ -175,7 +191,7 @@ impl Driver {
         let mut budget = 400;
         let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
         let Some(outline) = shallow.find(&|n| n.role == "AXOutline") else { return vec![] };
-        let mut budget = 1500;
+        let mut budget = 3200;
         let full = outline.el.tree(6, &mut budget, &|_| false);
         ui::parse_sidebar(sel, &full)
     }
@@ -395,6 +411,7 @@ impl Driver {
 
     /// Put `text` (and optional `images`) in the composer and submit it.
     pub fn type_and_send(&self, text: &str, images: &[PathBuf]) -> Result<()> {
+        let _focus = app::FocusPreserver::capture(true);
         // Allow up to 600ms for SwiftUI to unmount `stop_button` after switching from another active session.
         let pane = wait_for(Duration::from_millis(600), Duration::from_millis(80), || {
             self.pane().ok().filter(|p| p.stop.is_none() && p.input.is_some())
@@ -405,20 +422,29 @@ impl Driver {
         if pane.stop.is_some() {
             bail!("Gemini 正在回答当前会话的上一条消息，无法发送");
         }
-        let _ = input.set_bool("AXFocused", true);
         if !images.is_empty() {
             self.paste_images(&input, images);
         }
-        input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
+        // Avoid setting `AXFocused = true` for plain-text background sends so AppKit/IME never
+        // nudges foreground focus; fall back to `AXFocused` only if direct `AXValue` assignment needs it.
+        if input.set_str("AXValue", text).is_err() {
+            let _ = input.set_bool("AXFocused", true);
+            input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
+        }
         let want = norm(text);
         let min_chars = want.chars().count().saturating_sub(4);
-        wait_for(Duration::from_secs(3), Duration::from_millis(60), || {
+        let matches_want = || -> Option<()> {
             let cur = input.str_attr("AXValue")?;
             let cur_norm = norm(&cur);
             (cur_norm == want || (!want.is_empty() && !cur_norm.is_empty() && cur_norm.chars().count() >= min_chars))
                 .then_some(())
-        })
-        .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
+        };
+        if wait_for(Duration::from_millis(300), Duration::from_millis(50), matches_want).is_none() {
+            let _ = input.set_bool("AXFocused", true);
+            let _ = input.set_str("AXValue", text);
+            wait_for(Duration::from_secs(3), Duration::from_millis(60), matches_want)
+                .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
+        }
         let send_wait = if images.is_empty() { Duration::from_secs(4) } else { Duration::from_secs(15) };
         let send = wait_for(send_wait, Duration::from_millis(100), || {
             self.pane().ok()?.send.filter(|(_, enabled)| *enabled).map(|(e, _)| e)
@@ -464,7 +490,7 @@ impl Driver {
             let mut budget = 400;
             let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
             if let Some(outline) = shallow.find(&|n| n.role == "AXOutline") {
-                let mut b2 = 1500;
+                let mut b2 = 3200;
                 let full = outline.el.tree(6, &mut b2, &|_| false);
                 let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
                 if let Some(btn) = full.by_id(&id) {
@@ -530,28 +556,37 @@ impl Driver {
     }
 
     pub fn delete_chat(&self, chat_id: &str, vdisp: Option<&VirtualDisplayHandle>) -> Result<()> {
+        let focus = app::FocusPreserver::capture(true);
         let sel = self.sel()?;
         let app_el = self.app_el()?.clone();
         let w = self.main_window().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
         let mut budget = 400;
         let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
         let outline = shallow.find(&|n| n.role == "AXOutline").ok_or_else(|| anyhow!("找不到 Gemini 侧栏"))?;
-        let mut b2 = 1500;
+        let mut b2 = 3200;
         let full = outline.el.tree(6, &mut b2, &|_| false);
         let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
         let btn = full.by_id(&id).ok_or_else(|| anyhow!("侧栏里找不到这个对话（可能已删除）"))?.el.clone();
 
-        // Walk up to the enclosing AXRow (if any) so we can try AXShowMenu on both the button
-        // and the row itself, and also inspect it for attached AXMenu children.
+        // Collect the full ancestor chain from `btn` up through intermediate SwiftUI hosting views
+        // (`AXGroup`, `AXCell`) to `AXRow` so we can trigger pure-AX `AXShowMenu` on whichever
+        // node SwiftUI attached `.contextMenu` to — avoiding WindowServer HID clicks that steal focus.
+        let mut chain: Vec<El> = vec![btn.clone()];
         let mut row_el: Option<El> = None;
         {
             let mut cur = btn.parent();
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let Some(p) = cur else { break };
-                if p.str_attr("AXRole").as_deref() == Some("AXRow") {
-                    row_el = Some(p);
+                let role = p.str_attr("AXRole").unwrap_or_default();
+                if role == "AXOutline" || role == "AXWindow" || role == "AXScrollArea" {
                     break;
                 }
+                if role == "AXRow" {
+                    row_el = Some(p.clone());
+                    chain.push(p);
+                    break;
+                }
+                chain.push(p.clone());
                 cur = p.parent();
             }
         }
@@ -564,8 +599,8 @@ impl Driver {
         };
 
         let find_delete_menu_item = || -> Option<El> {
-            // 1. Direct subtree of the button or its enclosing AXRow.
-            for target in std::iter::once(&btn).chain(row_el.iter()) {
+            // 1. Direct subtree of the button or its enclosing ancestors/AXRow.
+            for target in &chain {
                 let mut budget = 60;
                 let t = target.tree(3, &mut budget, &|_| false);
                 if let Some(m) = t.find(&|n| n.role == "AXMenuItem" && is_delete_title(&n.title)) {
@@ -602,24 +637,48 @@ impl Driver {
 
         let trigger_ax_menu = |el: &El| {
             // AXShowMenu blocks until the menu closes; a short timeout lets us reach the menu.
-            el.set_timeout(0.3);
+            el.set_timeout(0.28);
             let _ = el.perform("AXShowMenu");
             el.set_timeout(1.5);
         };
 
-        // Strategy A: AXShowMenu on the sidebar conversation button.
-        trigger_ax_menu(&btn);
-        let mut item = wait_for(Duration::from_millis(900), Duration::from_millis(80), &find_delete_menu_item);
-
-        // Strategy B: AXShowMenu on the enclosing AXRow.
-        if item.is_none() {
-            if let Some(ref row) = row_el {
-                trigger_ax_menu(row);
-                item = wait_for(Duration::from_millis(900), Duration::from_millis(80), &find_delete_menu_item);
+        // Strategy A: Pure-AX `AXShowMenu` on elements in `chain` that explicitly advertise `AXShowMenu`.
+        let mut item: Option<El> = None;
+        let mut tried_indices = Vec::new();
+        for (idx, cand) in chain.iter().enumerate() {
+            if cand.actions().iter().any(|a| a == "AXShowMenu") {
+                tried_indices.push(idx);
+                trigger_ax_menu(cand);
+                item = wait_for(
+                    Duration::from_millis(320),
+                    Duration::from_millis(50),
+                    &find_delete_menu_item,
+                );
+                if item.is_some() {
+                    break;
+                }
             }
         }
 
-        // Strategy C: Cursor-free right-click via waterkit-automation on the virtual display.
+        // Strategy B: Pure-AX `AXShowMenu` on remaining chain elements (`btn`, `AXCell`, `AXRow`).
+        if item.is_none() {
+            for (idx, cand) in chain.iter().enumerate() {
+                if tried_indices.contains(&idx) {
+                    continue;
+                }
+                trigger_ax_menu(cand);
+                item = wait_for(
+                    Duration::from_millis(320),
+                    Duration::from_millis(50),
+                    &find_delete_menu_item,
+                );
+                if item.is_some() {
+                    break;
+                }
+            }
+        }
+
+        // Strategy C: Last-resort virtual-display right-click, immediately restoring user focus if WindowServer activated Gemini.
         if item.is_none() {
             if let Some(vd) = vdisp.filter(|v| v.is_active()) {
                 let pos_sz = btn
@@ -636,9 +695,10 @@ impl Driver {
                     if let Err(e) = vd.right_click_global(cx, cy) {
                         log::debug!("virtual display right-click fallback failed: {e}");
                     } else {
+                        focus.restore_if_stolen();
                         item = wait_for(
-                            Duration::from_millis(1200),
-                            Duration::from_millis(80),
+                            Duration::from_millis(1000),
+                            Duration::from_millis(70),
                             &find_delete_menu_item,
                         );
                     }
@@ -744,21 +804,15 @@ impl Driver {
 
     pub fn settings_window(&self) -> Option<El> {
         let app = self.app_el.as_ref()?;
-        let want_title = self
-            .sel
-            .as_ref()
-            .map(|s| s.settings_window_title.as_str())
-            .unwrap_or("Settings");
         for w in app.windows() {
             let n = w.node();
             if n.subrole != "AXStandardWindow" {
                 continue;
             }
-            let t = n.title.trim();
-            if t == want_title || t.eq_ignore_ascii_case("settings") || t == "设置" || t == "設定"
-            {
+            if self.is_settings_win_node(&n) {
                 return Some(w);
             }
+            let t = n.title.trim();
             if !t.starts_with("Gemini") {
                 let mut budget = 140;
                 let shallow = w.tree(6, &mut budget, &|_| false);
@@ -777,7 +831,7 @@ impl Driver {
         None
     }
 
-    fn close_settings_window(&self) {
+    pub fn close_settings_window(&self) {
         if let Some(sw) = self.settings_window() {
             if let Some(close_btn) = sw.el_attr("AXCloseButton") {
                 let _ = close_btn.press();
@@ -785,13 +839,16 @@ impl Driver {
         }
     }
 
-    /// Silently read 5-hour & weekly quota pools + remaining credits from Gemini's `SettingsWindow`
-    /// while parking `SettingsWindow` offscreen on the virtual display so the user's screen never flashes.
+    /// Silently read 5-hour & weekly quota pools + remaining credits from Gemini's `SettingsWindow`.
+    /// When `park_offscreen` is true, `SettingsWindow` is kept persistently parked on the virtual
+    /// display on the `Usage limits` view so subsequent refreshes only invoke pure-AX `AXPress` on
+    /// the `Reload` button — zero window opens, zero clicks, and zero focus steals.
     pub fn read_usage_limits(
         &self,
         vdisp: Option<&VirtualDisplayHandle>,
         park_offscreen: bool,
     ) -> Result<QuotaDetails> {
+        let focus = app::FocusPreserver::capture(park_offscreen);
         let sel = self.sel()?;
         let already_open = self.settings_window().is_some();
 
@@ -800,11 +857,17 @@ impl Driver {
             if let Ok(p) = self.pane() {
                 if let Some(btn) = p.usage_settings_btn {
                     triggered = btn.press().is_ok();
+                    focus.restore_if_stolen();
                 }
             }
             if triggered {
                 let appeared = wait_for(Duration::from_millis(450), Duration::from_millis(25), || {
-                    self.settings_window()
+                    let win = self.settings_window()?;
+                    if park_offscreen {
+                        app::park_auxiliary_window(&win, vdisp);
+                        focus.restore_if_stolen();
+                    }
+                    Some(win)
                 });
                 if appeared.is_none() {
                     triggered = false;
@@ -816,6 +879,7 @@ impl Driver {
                     .ok_or_else(|| anyhow!("找不到 Gemini 的“设置…”菜单项"))?;
                 item.press()
                     .map_err(|e| anyhow!("打开 Gemini 设置窗口失败（AX 错误 {e}）"))?;
+                focus.restore_if_stolen();
             }
         }
 
@@ -823,6 +887,7 @@ impl Driver {
             let win = self.settings_window()?;
             if park_offscreen {
                 app::park_auxiliary_window(&win, vdisp);
+                focus.restore_if_stolen();
             }
             Some(win)
         })
@@ -864,7 +929,6 @@ impl Driver {
                         cur = p.parent();
                     }
 
-                    // Cursor-free virtual-display click fallback if AXPress/AXSelected did not switch the view.
                     let switched = wait_for(
                         Duration::from_millis(450),
                         Duration::from_millis(60),
@@ -886,6 +950,7 @@ impl Driver {
                                     x + (w_px / 2.0).max(6.0),
                                     y + (h_px / 2.0).max(6.0),
                                 );
+                                focus.restore_if_stolen();
                             }
                         }
                     }
@@ -907,14 +972,17 @@ impl Driver {
                 },
             );
 
-            // If Gemini rendered minutes-old cached RPC data, trigger its Reload button once for fresh figures.
+            // When reusing the persistently parked SettingsWindow (or if cached RPC data is minutes old),
+            // press the pure-AX `Reload` button so figures refresh without closing/reopening the window.
             if let Some((ref tree, ref q)) = snapshot {
-                let is_stale = q
-                    .source_updated_text
-                    .as_deref()
-                    .map(|s| sel.usage_updated_min_ago.is_match(s))
-                    .unwrap_or(false);
-                if is_stale {
+                let is_just_now = q.source_updated_text.as_deref()
+                    == Some(sel.usage_updated_just_now.as_str());
+                let should_reload = (already_open && !is_just_now)
+                    || q.source_updated_text
+                        .as_deref()
+                        .map(|s| sel.usage_updated_min_ago.is_match(s))
+                        .unwrap_or(false);
+                if should_reload {
                     if let Some(reload_btn) = tree.find(&|n| {
                         n.role == "AXButton"
                             && (n.help == sel.usage_reload
@@ -923,8 +991,8 @@ impl Driver {
                     }) {
                         if reload_btn.el.press().is_ok() {
                             if let Some(fresh) = wait_for(
-                                Duration::from_millis(1500),
-                                Duration::from_millis(120),
+                                Duration::from_millis(1400),
+                                Duration::from_millis(110),
                                 || {
                                     let mut b = 1500;
                                     let t = sw.tree(24, &mut b, &|_| false);
@@ -947,7 +1015,12 @@ impl Driver {
             }
         })();
 
-        if !already_open || park_offscreen {
+        if park_offscreen && result.is_ok() {
+            // Keep SettingsWindow parked on the virtual display so future quota slices never
+            // re-trigger Gemini's window-open foreground activation.
+            app::park_auxiliary_window(&sw, vdisp);
+            focus.restore_if_stolen();
+        } else if !already_open || result.is_err() {
             self.close_settings_window();
         }
         result

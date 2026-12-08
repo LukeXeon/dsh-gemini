@@ -345,6 +345,16 @@ impl El {
         t
     }
 
+    pub fn actions(&self) -> Vec<String> {
+        let mut out: CFArrayRef = ptr::null();
+        let err = unsafe { AXUIElementCopyActionNames(self.0, &mut out) };
+        if err != kAXErrorSuccess || out.is_null() {
+            return vec![];
+        }
+        let arr: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out) };
+        arr.iter().filter_map(|v| cf_to_string(&v)).collect()
+    }
+
     pub fn perform(&self, action: &str) -> Result<(), i32> {
         let a = cfstr(action);
         let err = unsafe { AXUIElementPerformAction(self.0, a.as_concrete_TypeRef()) };

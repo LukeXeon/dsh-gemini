@@ -675,6 +675,14 @@ fn extract_digits_i64(raw: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
+fn normalize_reset_text(raw: &str) -> String {
+    // Gemini's zh_CN `重置时间：%1$@%2$@` concatenates e.g. `"12月 15"` + `"20:02"` into `"重置时间：12月 1520:02"`.
+    let glued_zh = Regex::new(r"(\d{1,2})月\s*(\d{1,2})(\d{2}:\d{2})").unwrap();
+    glued_zh
+        .replace(raw.trim(), "${1}月${2}日 ${3}")
+        .into_owned()
+}
+
 pub fn parse_usage_limits_lines(sel: &Selectors, lines: &[String]) -> QuotaDetails {
     let fallback_pct = Regex::new(r"(?i)^(?:已使用\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*used)$").unwrap();
     let mut details = QuotaDetails {
@@ -741,7 +749,7 @@ pub fn parse_usage_limits_lines(sel: &Selectors, lines: &[String]) -> QuotaDetai
             if cur.reset_text.is_some() && cur.percent_used.is_some() {
                 flush(&mut cur, &mut partials);
             }
-            cur.reset_text = Some(line.to_string());
+            cur.reset_text = Some(normalize_reset_text(line));
             cur.is_datetime_reset = is_dt_reset;
             continue;
         }
@@ -840,7 +848,7 @@ mod tests {
                 "重置时间：上午7:15".to_string(),
                 "每周限额".to_string(),
                 "已使用 42%".to_string(),
-                "重置时间：12月14日 上午8:00".to_string(),
+                "重置时间：12月 1520:02".to_string(),
                 "剩余点数：320".to_string(),
             ];
             let q = parse_usage_limits_lines(&s, &lines);
@@ -852,6 +860,7 @@ mod tests {
             assert_eq!(q.pools[1].kind, QuotaPoolKind::Weekly);
             assert_eq!(q.pools[1].percent_used, 42);
             assert_eq!(q.pools[1].percent_remaining, 58);
+            assert_eq!(q.pools[1].reset_text.as_deref(), Some("重置时间：12月15日 20:02"));
             assert_eq!(q.credits_remaining, Some(320));
             assert_eq!(q.source_updated_text.as_deref(), Some("更新时间：刚刚"));
         }
