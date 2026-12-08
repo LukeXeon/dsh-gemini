@@ -191,8 +191,8 @@ mod tests {
     #[test]
     fn format_regex() {
         let r = Regex::new(&format_to_regex("“%1$@”，%2$@")).unwrap();
-        let c = r.captures("“Gcodeprobe 连接测试”，进行中").unwrap();
-        assert_eq!(&c[1], "Gcodeprobe 连接测试");
+        let c = r.captures("“DSH 连接测试”，进行中").unwrap();
+        assert_eq!(&c[1], "DSH 连接测试");
         assert_eq!(&c[2], "进行中");
         let r2 = Regex::new(&format_to_regex("要运行“%@”吗？")).unwrap();
         assert_eq!(&r2.captures("要运行“Probe Edit”吗？").unwrap()[1], "Probe Edit");

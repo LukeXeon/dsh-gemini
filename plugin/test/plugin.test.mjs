@@ -524,3 +524,141 @@ test('apply() logs tool calls with boundary.lastTurn and binds /gemini command o
     for (const c of cleanups) c()
   }
 })
+
+test('apply() registers web permission routes (/api/dsh-gemini.*) and client.js registers shell.overlay gate', async () => {
+  const routes = new Map()
+  const cleanups = []
+  let openedAccessibility = false
+  let windowShown = null
+  let restarted = false
+  let daemonStatus = {
+    phase: 'needsAccessibility',
+    message: '需要辅助功能权限',
+    installed: true,
+    running: false,
+    hidden: false,
+    showWindow: false,
+    axTrusted: false,
+    version: null,
+    uiLanguage: null,
+    taskModeAvailable: null,
+    models: [],
+    currentModel: null,
+    quota: 'unknown',
+  }
+
+  const mockDaemon = createServer(async (req, res) => {
+    let body = ''
+    for await (const c of req) body += c.toString('utf8')
+    if (req.url === '/health' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(daemonStatus))
+      return
+    }
+    if (req.url === '/accessibility/open' && req.method === 'POST') {
+      openedAccessibility = true
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/window' && req.method === 'POST') {
+      windowShown = JSON.parse(body).show
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/restart' && req.method === 'POST') {
+      restarted = true
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  const mockCtx = {
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    llm: { registerAdapter: () => () => {} },
+    agents: { get: () => undefined, turnBoundaryOf: () => ({ lastTurn: 0 }) },
+    tools: { getAll: () => [], execute: async () => ({ results: [] }) },
+    connection: {
+      fetch: {
+        register(route) {
+          routes.set(route.path, route)
+          return () => { routes.delete(route.path) }
+        },
+      },
+    },
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') cleanups.push(c)
+      return () => c?.()
+    },
+    emit() {},
+  }
+
+  try {
+    apply(mockCtx, { daemonUrl: `http://127.0.0.1:${port}`, mcpPort: 0, autoRegisterMcp: false })
+    assert.ok(routes.has('/api/dsh-gemini.status'))
+    assert.ok(routes.has('/api/dsh-gemini.accessibility.open'))
+    assert.ok(routes.has('/api/dsh-gemini.window'))
+    assert.ok(routes.has('/api/dsh-gemini.restart'))
+
+    const stRes = await routes.get('/api/dsh-gemini.status').fetch(new Request('http://127.0.0.1/api/dsh-gemini.status'))
+    assert.equal(stRes.status, 200)
+    const stJson = await stRes.json()
+    assert.equal(stJson.phase, 'needsAccessibility')
+
+    const openRes = await routes.get('/api/dsh-gemini.accessibility.open').fetch(
+      new Request('http://127.0.0.1/api/dsh-gemini.accessibility.open', { method: 'POST' }),
+    )
+    assert.equal(openRes.status, 200)
+    assert.equal(openedAccessibility, true)
+
+    await routes.get('/api/dsh-gemini.window').fetch(
+      new Request('http://127.0.0.1/api/dsh-gemini.window', { method: 'POST', body: JSON.stringify({ show: true }) }),
+    )
+    assert.equal(windowShown, true)
+
+    await routes.get('/api/dsh-gemini.restart').fetch(
+      new Request('http://127.0.0.1/api/dsh-gemini.restart', { method: 'POST' }),
+    )
+    assert.equal(restarted, true)
+
+    // Verify client.js syntax and shell.overlay registration via mock __ModuleLoader__
+    const clientCode = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+    let loadedModule = null
+    const fakeWindow = {
+      __ModuleLoader__: {
+        load(mod) { loadedModule = mod },
+      },
+    }
+    new Function('window', clientCode)(fakeWindow)
+    assert.equal(loadedModule.id, '@dsh-gemini/plugin')
+    const pluginDef = loadedModule.factory(() => ({
+      useEffect() {},
+      useState: (v) => [v, () => {}],
+      useCallback: (fn) => fn,
+      useRef: (v) => ({ current: v }),
+      createElement: () => null,
+    }))
+    assert.deepEqual(pluginDef.inject, ['slots'])
+    let registeredSlot = null
+    pluginDef.apply({
+      slots: {
+        inject(name, cb) { if (name === 'shell.overlay') cb() },
+        register(opts, comp) { registeredSlot = { opts, comp } },
+      },
+    })
+    assert.equal(registeredSlot.opts.name, 'shell.overlay')
+    assert.equal(registeredSlot.opts.id, 'dsh-gemini-gate')
+    assert.equal(typeof registeredSlot.comp, 'function')
+  } finally {
+    for (const c of cleanups) c()
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})

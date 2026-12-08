@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import type { AttachmentStoreLike, CommandServiceLike, DshContext } from './dsh-types.js'
+import type { AttachmentStoreLike, CommandServiceLike, ConnectionServiceLike, DshContext } from './dsh-types.js'
 import { DaemonClient } from './daemon-client.js'
 import { McpBridgeServer, type McpToolSchema } from './mcp-bridge.js'
 import { GeminiDesktopAdapter } from './adapter.js'
@@ -12,7 +12,7 @@ export interface PluginConfig {
   daemonUrl?: string
   /** Provider route key exposed to DSH's model selector. */
   provider?: string
-  /** Server name written into ~/.gemini/config/mcp_config.json (separate from gcode). */
+  /** Server name written into ~/.gemini/config/mcp_config.json. */
   mcpServerName?: string
   /** Fixed port for the local MCP bridge (0 = ephemeral, fixed avoids unnecessary Gemini restarts). */
   mcpPort?: number
@@ -125,8 +125,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const registerGeminiCommand = (targetCtx: DshContext, commands: CommandServiceLike) => {
     targetCtx.effect(() => commands.register({
       name: 'gemini',
-      description: '显示/隐藏 Gemini.app 窗口，查看状态或重启（show | hide | toggle | status | restart）',
-      input: { hint: '[show|hide|toggle|status|restart]' },
+      description: '显示/隐藏 Gemini.app 窗口，查看状态、打开辅助功能授权或重启（show | hide | toggle | status | permission | restart）',
+      input: { hint: '[show|hide|toggle|status|permission|restart]' },
       async handler({ rawInput, signal }) {
         const sub = rawInput.trim().toLowerCase() || 'toggle'
         try {
@@ -151,17 +151,25 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             const st = await daemon.health(signal)
             const lines = [
               `阶段: ${st.phase}${st.message ? `（${st.message}）` : ''}`,
+              `辅助功能权限: ${st.axTrusted ? '已授权' : '未授权（可运行 /gemini permission 打开系统设置）'}`,
               `窗口: ${st.showWindow ? '已显示' : '已隐藏（1px 防闪烁停放）'}`,
               `当前模型: ${st.currentModel ?? '未知'}`,
               `可用模型: ${st.models.length ? st.models.join(', ') : '暂无'}`,
             ]
             return { kind: 'success', text: lines.join('\n') }
           }
+          if (sub === 'permission' || sub === 'accessibility' || sub === 'open-accessibility') {
+            await daemon.openAccessibility()
+            return {
+              kind: 'success',
+              text: '已打开「系统设置 › 隐私与安全性 › 辅助功能」。勾选授权后会自动生效，无需重启。',
+            }
+          }
           if (sub === 'restart') {
             await daemon.restartGemini()
             return { kind: 'success', text: '已触发 Gemini.app 重启（重新加载 MCP 工具列表）。' }
           }
-          return { kind: 'error', text: `未知子命令 "${sub}"，可用：show | hide | toggle | status | restart` }
+          return { kind: 'error', text: `未知子命令 "${sub}"，可用：show | hide | toggle | status | permission | restart` }
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err)
           return { kind: 'error', text: `操作 Gemini 失败：${msg}` }
@@ -177,6 +185,98 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   } else {
     const commands = ctx.commands ?? (ctx.get?.('commands') as CommandServiceLike | undefined)
     if (commands) registerGeminiCommand(ctx, commands)
+  }
+
+  const jsonResponse = (data: unknown, status = 200): Response => new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
+
+  const registerWebRoutes = (targetCtx: DshContext, connection: ConnectionServiceLike) => {
+    targetCtx.effect(() => {
+      const disposers = [
+        connection.fetch.register({
+          path: '/api/dsh-gemini.status',
+          methods: ['GET'],
+          requestBody: 'buffered',
+          fetch: async (request) => {
+            try {
+              const status = await daemon.health(request.signal)
+              return jsonResponse(status)
+            } catch (err: unknown) {
+              const message = err instanceof Error ? err.message : String(err)
+              return jsonResponse({
+                phase: 'daemonOffline',
+                message,
+                installed: false,
+                running: false,
+                hidden: false,
+                showWindow: false,
+                axTrusted: false,
+                version: null,
+                uiLanguage: null,
+                taskModeAvailable: null,
+                models: [],
+                currentModel: null,
+                quota: 'unknown',
+              })
+            }
+          },
+        }),
+        connection.fetch.register({
+          path: '/api/dsh-gemini.accessibility.open',
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: async () => {
+            try {
+              await daemon.openAccessibility()
+              return jsonResponse({ ok: true })
+            } catch (err: unknown) {
+              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
+            }
+          },
+        }),
+        connection.fetch.register({
+          path: '/api/dsh-gemini.window',
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: async (request) => {
+            try {
+              const body = await request.json().catch(() => ({})) as { show?: unknown }
+              await daemon.setWindow(Boolean(body.show))
+              return jsonResponse({ ok: true })
+            } catch (err: unknown) {
+              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
+            }
+          },
+        }),
+        connection.fetch.register({
+          path: '/api/dsh-gemini.restart',
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: async () => {
+            try {
+              await daemon.restartGemini()
+              return jsonResponse({ ok: true })
+            } catch (err: unknown) {
+              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
+            }
+          },
+        }),
+      ]
+      return () => {
+        for (const dispose of disposers) void dispose()
+      }
+    }, 'dsh-gemini.web-routes()')
+  }
+
+  if (ctx.inject) {
+    ctx.inject(['connection'], (connCtx) => {
+      if (connCtx.connection) registerWebRoutes(connCtx, connCtx.connection)
+    })
+  } else {
+    const connection = ctx.connection ?? (ctx.get?.('connection') as ConnectionServiceLike | undefined)
+    if (connection) registerWebRoutes(ctx, connection)
   }
 
   ctx.effect(() => {

@@ -123,6 +123,17 @@ export interface CommandServiceLike {
   register(def: CommandDefinitionLike): () => void
 }
 
+export interface ConnectionServiceLike {
+  readonly fetch: {
+    register(route: {
+      readonly path: string
+      readonly methods: readonly ('GET' | 'HEAD' | 'POST')[]
+      readonly requestBody: 'buffered'
+      readonly fetch: (request: Request) => Promise<Response>
+    }): () => void | Promise<void>
+  }
+}
+
 export interface DshContext {
   logger: {
     info(message: string): void
@@ -161,6 +172,7 @@ export interface DshContext {
   }
   attachments?: AttachmentStoreLike
   commands?: CommandServiceLike
+  connection?: ConnectionServiceLike
   get?(key: string): unknown
   inject?(deps: readonly string[], callback: (ctx: DshContext) => void): unknown
   effect(fn: () => (() => void) | void, label?: string): () => void

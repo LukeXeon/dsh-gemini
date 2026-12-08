@@ -2,14 +2,15 @@
 
 在 **DeepSeek Harness (`dsh`)** 中直接驱动 **macOS Gemini 桌面版的任务模式（Task Mode + 原生 MCP）**，无需自建编码 IDE，也无需将 Gemini 降级为 prompt 拼接的伪工具调用。
 
-## 背景与由来
+## 背景与定位
 
-本项目脱胎于前作 **GCode**（一个基于 Tauri 2 + React、在后台通过 macOS 辅助功能驱动 Gemini 桌面版任务模式的独立编码 IDE）。实践证明，单独维护一整套 IDE 前端（会话管理、沙箱、权限审批、Diff 视图、终端、附件存储、命令面板等）成本很高；而 **DeepSeek Harness (`dsh`)** 已经把这些基础设施做得很完善，并且通过 Cordis 插件机制开放了 `llm` Adapter 和 `tools` 注册能力。
+**DeepSeek Harness (`dsh`)** 已经具备完善的编码 Agent 基础设施（Web/Desktop UI、会话日志、沙箱、权限审批、Diff 视图、终端、附件管理与插件体系），而 macOS 上的 **Gemini 桌面版** 提供了强大的任务模式（Task Mode）与原生 MCP 支持。
 
-因此 `dsh-gemini` 将 GCode 的核心驱动能力剥离为一个轻量的本地 Rust 守护进程（`dsh-gemini-daemon`），配合一个**零第三方运行时依赖**的 DSH Cordis 插件（`@dsh-gemini/plugin`），让 Gemini 桌面版直接成为 `dsh` 里的一个原生模型提供方（`Gemini Desktop`）：
+`dsh-gemini` 通过一个轻量的本地 Rust 守护进程（`dsh-gemini-daemon`）配合**零第三方运行时依赖**的 DSH Cordis 插件（`@dsh-gemini/plugin`），将 Gemini 桌面版直接接入 `dsh`，使其成为原生模型提供方（`Gemini Desktop`）：
 
 - **额度**：使用 Gemini App 的任务模式额度（与普通对话共用 Gemini App 额度池），不进入 Antigravity / 代码模式。
-- **不修改 Gemini**：不注入、不篡改 Gemini.app 本体，仅在 `~/.gemini/config/mcp_config.json` 中维护独立的 `dsh` 条目（与 `gcode` 等其他条目互不冲突），通过 macOS Accessibility API 操控隐藏停放的 Gemini 窗口。
+- **不修改 Gemini**：不注入、不篡改 Gemini.app 本体，仅在 `~/.gemini/config/mcp_config.json` 中维护独立的 `dsh` 条目（不影响已有其他 MCP 配置），通过 macOS Accessibility API 操控隐藏停放的 Gemini 窗口。
+- **内置状态与权限引导**：在 DSH Web 界面内嵌悬浮引导卡片，当缺少 macOS 辅助功能权限、未安装或未登录 Gemini、或守护进程离线时自动提示，并支持一键打开「系统设置 › 隐私与安全性 › 辅助功能」或显示 Gemini 窗口，授权/恢复后自动消失。
 
 ## 工作原理
 
@@ -85,6 +86,7 @@ cd ../plugin && ./node_modules/.bin/tsc -p tsconfig.json
 - `/gemini hide` — 隐藏 Gemini.app 窗口（停放至右下角 1px）
 - `/gemini toggle`（或直接 `/gemini`）— 切换显示/隐藏
 - `/gemini status` — 查看 daemon 阶段、窗口状态、当前模型与可用模型列表
+- `/gemini permission` — 打开 macOS「系统设置 › 隐私与安全性 › 辅助功能」授权页
 - `/gemini restart` — 重启 Gemini.app（用于重新加载 MCP 工具列表）
 
 ### 开发重启接力脚本

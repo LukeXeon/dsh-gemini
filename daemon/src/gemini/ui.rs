@@ -368,7 +368,6 @@ pub fn parse_rows(sel: &Selectors, rows: &[Tree]) -> Vec<Row> {
             let d = &kids[0].node.desc;
             let trimmed = d.trim_start();
             if trimmed.starts_with("[DSH ")
-                || trimmed.starts_with("[GCode ")
                 || kids[0].node.id.starts_with("userMessage")
             {
                 true

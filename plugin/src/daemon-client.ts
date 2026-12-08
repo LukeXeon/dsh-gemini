@@ -111,6 +111,11 @@ export class DaemonClient {
     if (!res.ok) throw new Error(`daemon /restart failed: HTTP ${res.status}`)
   }
 
+  async openAccessibility(): Promise<void> {
+    const res = await fetch(`${this.baseUrl}/accessibility/open`, { method: 'POST' })
+    if (!res.ok) throw new Error(`daemon /accessibility/open failed: HTTP ${res.status}`)
+  }
+
   async *sendTurnStream(payload: SendTurnPayload, signal?: AbortSignal): AsyncIterable<DaemonStreamEvent> {
     const res = await fetch(`${this.baseUrl}/turns`, {
       method: 'POST',

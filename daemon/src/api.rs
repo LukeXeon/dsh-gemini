@@ -190,6 +190,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/chats/{chat_id}", delete(delete_chat))
         .route("/window", post(set_window))
         .route("/restart", post(restart_gemini))
+        .route("/accessibility/open", post(open_accessibility))
         .route("/mcp/register", post(register_mcp))
         .with_state(state)
 }
@@ -341,6 +342,20 @@ async fn set_window(
 async fn restart_gemini(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     st.gemini.restart();
     (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+async fn open_accessibility() -> impl IntoResponse {
+    match std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn()
+    {
+        Ok(_) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("无法打开系统设置：{e}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn register_mcp(

@@ -23,7 +23,7 @@ struct CGPoint {
 
 pub struct El(AXUIElementRef);
 
-// AXUIElementRef is a CFType; retain/release are thread-safe. GCode only uses elements on
+// AXUIElementRef is a CFType; retain/release are thread-safe. The daemon only uses elements on
 // the driver thread, but the type must be movable into it.
 unsafe impl Send for El {}
 
@@ -121,7 +121,7 @@ impl Tree {
         }
     }
 
-    /// Human-readable dump for diagnostics (`gcode-probe tree`).
+    /// Human-readable dump for diagnostics.
     pub fn dump(&self) -> String {
         let mut out = String::new();
         self.walk(

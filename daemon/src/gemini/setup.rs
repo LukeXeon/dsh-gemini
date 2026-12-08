@@ -1,6 +1,6 @@
 //! Registers the DSH Gemini MCP endpoint with Gemini via `~/.gemini/config/mcp_config.json`.
 //!
-//! Only the requested server entry (default: `dsh`) is touched, leaving `gcode` and other
+//! Only the requested server entry (default: `dsh`) is touched, leaving other
 //! MCP entries intact.
 
 use std::os::unix::fs::PermissionsExt;
