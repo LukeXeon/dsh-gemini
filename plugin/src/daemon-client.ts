@@ -1,3 +1,30 @@
+export interface QuotaPool {
+  kind: 'fiveHour' | 'weekly' | 'other' | string
+  title: string
+  percentUsed: number
+  percentRemaining: number
+  resetText?: string | null
+}
+
+export interface QuotaDetails {
+  pools: QuotaPool[]
+  creditsRemaining?: number | null
+  creditsText?: string | null
+  sourceUpdatedText?: string | null
+  syncedAtMs: number
+  error?: string | null
+}
+
+export interface AxSchedulerStatus {
+  mode: string
+  sliceQuantumMs: number
+  activeSessions: number
+  activeChatIds: string[]
+  currentSlice: string
+  pendingCleanup: number
+  completedSlices: number
+}
+
 export interface GeminiStatus {
   phase: string
   message: string | null
@@ -14,6 +41,9 @@ export interface GeminiStatus {
   models: string[]
   currentModel: string | null
   quota: string
+  accountTier?: string | null
+  quotaDetails?: QuotaDetails | null
+  scheduler?: AxSchedulerStatus
   selftest?: Array<{ name: string; ok: boolean; detail: string }>
 }
 

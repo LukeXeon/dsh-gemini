@@ -3,10 +3,16 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
 import { readFile, readdir } from 'node:fs/promises'
-import { apply } from '../dist/index.js'
+import { apply, Config } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { ensureDaemonRunning } from '../dist/daemon-launcher.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry, computeMarkdownDelta } from '../dist/adapter.js'
+import {
+  GeminiDesktopAdapter,
+  TurnBridgeRegistry,
+  classifyGeminiFailureCode,
+  computeMarkdownDelta,
+  convertToolContentToMcpBlocks,
+} from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { TokenUsageTracker } from '../dist/tokenizer.js'
 
@@ -193,7 +199,7 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     const finish1 = chunks1.at(-1)
     assert.equal(finish1.type, 'finish')
     assert.equal(finish1.reason.kind, 'stop')
-    assert.deepEqual(finish1.replayState.response, { geminiChatId: 'chat_1', syncedCount: 2 })
+    assert.deepEqual(finish1.replayState.response, { geminiChatId: 'chat_1', syncedCount: 2, sessionId: 'sess_1' })
 
     // Verify estimated usage chunk is emitted right before finish
     const usage1 = chunks1.at(-2)
@@ -622,7 +628,7 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     const finish2 = step2Chunks.at(-1)
     assert.equal(finish2.type, 'finish')
     assert.equal(finish2.reason.kind, 'stop')
-    assert.deepEqual(finish2.replayState.response, { geminiChatId: 'chat_bridge', syncedCount: 4 })
+    assert.deepEqual(finish2.replayState.response, { geminiChatId: 'chat_bridge', syncedCount: 4, sessionId: 'sess_bridge' })
   } finally {
     await new Promise(resolve => mockDaemon.close(resolve))
   }
@@ -787,7 +793,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
       chunks1.push(ch)
     }
     assert.equal(chunks1.at(-1).reason.kind, 'aborted')
-    assert.deepEqual(chunks1.at(-1).replayState?.response, { geminiChatId: 'chat_abort_1', syncedCount: 1 })
+    assert.deepEqual(chunks1.at(-1).replayState?.response, { geminiChatId: 'chat_abort_1', syncedCount: 1, sessionId: 'sess_abort' })
 
     // Turn 2: DSH history has [user(A), user(B)] with NO persisted replayState.
     // Must reuse chat_abort_1 and send ONLY B (never concatenate A).
@@ -1333,3 +1339,730 @@ test('TokenUsageTracker.reset clears counters and McpBridgeServer.getStats expos
   }, 0)
   assert.deepEqual(srv.getStats().toolNames, ['read', 'edit'])
 })
+
+test('Config exports both native Schemastery AST for cordis_inspect and Standard Schema v1 validation', () => {
+  // 1. Native Schemastery AST protocol checked by @deepseek-ai/dsh-app-boot isNativeConfigSchema()
+  assert.equal(Config[Symbol.for('schemastery')], true)
+  assert.equal(Config.type, 'object')
+  assert.ok(Config.dict)
+  assert.equal(Config.dict.mcpPort[Symbol.for('schemastery')], true)
+  assert.equal(Config.dict.mcpPort.type, 'number')
+  assert.equal(Config.dict.mcpPort.meta.step, 1)
+  assert.equal(Config.dict.mcpPort.meta.min, 0)
+  assert.equal(Config.dict.mcpPort.meta.max, 65535)
+  assert.equal(Config.dict.daemonToken.meta.role, 'secret')
+  assert.equal(Config.dict.mcpToken.meta.role, 'secret')
+  assert.equal(Config.dict.cleanupChatOnArchive.meta.default, true)
+  assert.equal(Config.dict.cleanupChatOnCompact.meta.default, true)
+
+  // 2. Standard Schema v1 runtime validation used by Cordis resolveConfig()
+  assert.equal(Config['~standard'].version, 1)
+  const defaults = Config['~standard'].validate(undefined)
+  assert.equal(defaults.issues, undefined)
+  assert.equal(defaults.value.daemonUrl, 'http://127.0.0.1:41936')
+  assert.equal(defaults.value.provider, 'gemini-desktop')
+  assert.equal(defaults.value.mcpPort, 41937)
+  assert.equal(defaults.value.cleanupChatOnArchive, true)
+  assert.equal(defaults.value.cleanupChatOnCompact, true)
+
+  const badPort = Config['~standard'].validate({ mcpPort: 70000 })
+  assert.ok(Array.isArray(badPort.issues) && badPort.issues.length === 1)
+  assert.deepEqual(badPort.issues[0].path, ['mcpPort'])
+
+  const badUrl = Config['~standard'].validate({ daemonUrl: 'ftp://127.0.0.1:41936' })
+  assert.ok(Array.isArray(badUrl.issues) && badUrl.issues.length === 1)
+  assert.deepEqual(badUrl.issues[0].path, ['daemonUrl'])
+
+  const badProvider = Config['~standard'].validate({ provider: '   ' })
+  assert.ok(Array.isArray(badProvider.issues) && badProvider.issues.length === 1)
+  assert.deepEqual(badProvider.issues[0].path, ['provider'])
+})
+
+test('Multimodal MCP tool results forward DSH ImageBlocks as base64 MCP image blocks in both TurnBridge and fallback paths', async () => {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const expectedBase64 = Buffer.from(pngBytes).toString('base64')
+  const imgRef = {
+    attachmentId: 'att_shot_1',
+    mediaType: 'image/png',
+    bytes: pngBytes.byteLength,
+    width: 320,
+    height: 200,
+    name: 'shot.png',
+  }
+  const attachments = {
+    async readImage(ref) {
+      assert.equal(ref.attachmentId, 'att_shot_1')
+      return { ref, data: pngBytes }
+    },
+  }
+
+  // 1. Direct unit check on convertToolContentToMcpBlocks (live image + offloaded image)
+  const blocks = await convertToolContentToMcpBlocks(
+    [
+      { type: 'text', text: '<path>/tmp/shot.png</path>\n<type>image</type>' },
+      { type: 'image', attachment: imgRef },
+      { type: 'image', attachment: imgRef, offloaded: true },
+    ],
+    attachments,
+  )
+  assert.equal(blocks.length, 3)
+  assert.deepEqual(blocks[0], { type: 'text', text: '<path>/tmp/shot.png</path>\n<type>image</type>' })
+  assert.deepEqual(blocks[1], { type: 'image', data: expectedBase64, mimeType: 'image/png' })
+  assert.equal(blocks[2].type, 'text')
+  assert.match(blocks[2].text, /shot\.png/)
+
+  // 2. Full Step-Yielding TurnBridge roundtrip with read_image returning [text, image]
+  let sendSse = null
+  const mockDaemon = createServer((req, res) => {
+    if (req.url === '/turns' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      sendSse = ev => res.write(`data: ${JSON.stringify(ev)}\n\n`)
+      sendSse({ type: 'started', chatId: 'chat_img_tool', turnId: 1 })
+      req.on('close', () => res.end())
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const bridge = new TurnBridgeRegistry()
+    const adapter = new GeminiDesktopAdapter(client, bridge, () => attachments, 'dsh')
+
+    const step1Chunks = []
+    const step1Done = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_img_tool',
+        messages: [{ role: 'user', content: '查看截图' }],
+      })) {
+        step1Chunks.push(ch)
+      }
+    })()
+
+    for (let i = 0; i < 30 && !sendSse; i++) await new Promise(r => setTimeout(r, 15))
+    const mcpCallPromise = bridge.dispatchMcpToolCall('sess_img_tool', 'read_image', { file_path: 'shot.png' })
+    await step1Done
+
+    const tc = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+    const step2Done = (async () => {
+      for await (const _ of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_img_tool',
+        messages: [
+          { role: 'user', content: '查看截图' },
+          { role: 'assistant', content: [tc] },
+          {
+            role: 'tool',
+            toolCallId: tc.id,
+            content: [
+              { type: 'text', text: '<path>/tmp/shot.png</path>' },
+              { type: 'image', attachment: imgRef },
+            ],
+          },
+        ],
+      })) {
+        // drain
+      }
+    })()
+
+    const mcpRes = await mcpCallPromise
+    assert.equal(mcpRes.isError, false)
+    assert.deepEqual(mcpRes.content, [
+      { type: 'text', text: '<path>/tmp/shot.png</path>' },
+      { type: 'image', data: expectedBase64, mimeType: 'image/png' },
+    ])
+    sendSse({ type: 'done', chatId: 'chat_img_tool', turnId: 1, reason: 'completed', markdown: '看到了截图' })
+    await step2Done
+  } finally {
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('tools/change broadcasts MCP notifications/tools/list_changed over GET /mcp SSE and enforces per-session tool restrictions', async () => {
+  const listeners = new Map()
+  let registeredMcpUrl = ''
+  let dynamicTools = [{ name: 'read', description: 'Read file', parameters: {} }]
+  const restrictedAgent = { session: { id: 'sess_restricted' } }
+  const cleanups = []
+
+  const mockCtx = {
+    logger: {
+      info(msg) {
+        const m = msg.match(/listening on (http:\/\/[^\s]+)/)
+        if (m) registeredMcpUrl = m[1]
+      },
+      warn() {},
+      error() {},
+      debug() {},
+    },
+    llm: { registerAdapter: () => () => {} },
+    agents: {
+      get: id => (id === 'sess_restricted' ? restrictedAgent : undefined),
+      list: () => [restrictedAgent],
+    },
+    tools: {
+      get(name, scope) {
+        const found = dynamicTools.find(t => t.name === name)
+        if (!found) return undefined
+        if (scope === restrictedAgent && name === 'bash') return undefined
+        return found
+      },
+      getAll: () => dynamicTools,
+      execute: async input => ({
+        results: [{ callId: input.calls[0].id, result: { content: [{ type: 'text', text: 'executed' }] } }],
+      }),
+    },
+    on(event, fn) {
+      listeners.set(event, fn)
+      return () => listeners.delete(event)
+    },
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') cleanups.push(c)
+      return () => c?.()
+    },
+    emit() {},
+  }
+
+  apply(mockCtx, { mcpPort: 0, mcpToken: 'sse-tok', autoRegisterMcp: false, autoStartDaemon: false })
+  for (let i = 0; i < 30 && !registeredMcpUrl; i++) await new Promise(r => setTimeout(r, 15))
+  assert.ok(registeredMcpUrl)
+
+  const sseAbort = new AbortController()
+  try {
+    // 1. initialize must advertise listChanged: true
+    const initRes = await fetch(registeredMcpUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer sse-tok', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    })
+    const initJson = await initRes.json()
+    assert.equal(initJson.result.capabilities.tools.listChanged, true)
+
+    // 2. Open GET /mcp with Accept: text/event-stream and observe notifications/tools/list_changed
+    const sseRes = await fetch(registeredMcpUrl, {
+      method: 'GET',
+      headers: { authorization: 'Bearer sse-tok', accept: 'text/event-stream' },
+      signal: sseAbort.signal,
+    })
+    assert.equal(sseRes.status, 200)
+    const reader = sseRes.body.getReader()
+    const decoder = new TextDecoder()
+
+    // Drain initial ': connected' comment
+    const firstChunk = await reader.read()
+    assert.match(decoder.decode(firstChunk.value), /: connected/)
+
+    // Add 'bash' tool and emit DSH 'tools/change'
+    dynamicTools = [
+      { name: 'read', description: 'Read file', parameters: {} },
+      { name: 'bash', description: 'Run shell', parameters: {} },
+    ]
+    listeners.get('tools/change')?.()
+
+    const notifChunk = await reader.read()
+    const notifText = decoder.decode(notifChunk.value)
+    assert.match(notifText, /"notifications\/tools\/list_changed"/)
+    reader.releaseLock()
+
+    // 3. Per-session restriction check: 'bash' is restricted on 'sess_restricted'
+    const restrictedCall = await fetch(registeredMcpUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer sse-tok', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'bash', arguments: { _dsh_sid: 'sess_restricted' } },
+      }),
+    })
+    const restrictedJson = await restrictedCall.json()
+    assert.equal(restrictedJson.result.isError, true)
+    assert.match(restrictedJson.result.content[0].text, /restricted in session "sess_restricted"/)
+  } finally {
+    sseAbort.abort()
+    for (const c of cleanups) c()
+  }
+})
+
+test('Session lifecycle events stop running chats, clean archived Gemini chats (live & cold), support unarchive cancel, and block post-stop MCP calls', async () => {
+  const stoppedChats = []
+  const deletedChats = []
+  let registeredMcpUrl = ''
+  let registeredAdapter = null
+  const listeners = new Map()
+  const cleanups = []
+  let holdSse = null
+
+  const mockDaemon = createServer(async (req, res) => {
+    if (req.url?.endsWith('/stop') && req.method === 'POST') {
+      stoppedChats.push(decodeURIComponent(req.url.slice('/chats/'.length, -'/stop'.length)))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url?.startsWith('/chats/') && req.method === 'DELETE') {
+      deletedChats.push(decodeURIComponent(req.url.slice('/chats/'.length)))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/turns' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_live_stop', turnId: 1 })}\n\n`)
+      holdSse = res
+      req.on('close', () => res.end())
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const daemonPort = mockDaemon.address().port
+
+  const coldSessions = new Map([
+    ['sess_cold_1', {
+      id: 'sess_cold_1',
+      snapshotEvents: () => [{
+        type: 'assistant/message',
+        data: {
+          message: {
+            role: 'assistant',
+            source: { replayState: { response: { geminiChatId: 'chat_cold_1', syncedCount: 2, sessionId: 'sess_cold_1' } } },
+          },
+        },
+      }],
+    }],
+    ['sess_cold_cancel', {
+      id: 'sess_cold_cancel',
+      snapshotEvents: () => [{
+        type: 'assistant/message',
+        data: {
+          message: {
+            role: 'assistant',
+            source: { replayState: { response: { geminiChatId: 'chat_cold_cancel', syncedCount: 2 } } },
+          },
+        },
+      }],
+    }],
+  ])
+
+  let toolExecutedAfterStop = false
+  const mockCtx = {
+    logger: {
+      info(msg) {
+        const m = msg.match(/listening on (http:\/\/[^\s]+)/)
+        if (m) registeredMcpUrl = m[1]
+      },
+      warn() {},
+      error() {},
+      debug() {},
+    },
+    llm: {
+      registerAdapter(_providers, adapter) {
+        registeredAdapter = adapter
+        return () => {}
+      },
+    },
+    agents: {
+      get: id => (id === 'sess_live_stop' ? { session: { id } } : undefined),
+    },
+    sessions: {
+      get: id => coldSessions.get(id),
+    },
+    tools: {
+      getAll: () => [{ name: 'write', description: 'Write file', parameters: {} }],
+      execute: async () => {
+        toolExecutedAfterStop = true
+        return { results: [] }
+      },
+    },
+    on(event, fn) {
+      listeners.set(event, fn)
+      return () => listeners.delete(event)
+    },
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') cleanups.push(c)
+      return () => c?.()
+    },
+    emit() {},
+  }
+
+  apply(mockCtx, {
+    daemonUrl: `http://127.0.0.1:${daemonPort}`,
+    mcpPort: 0,
+    mcpToken: 'life-tok',
+    autoRegisterMcp: false,
+    autoStartDaemon: false,
+  })
+  for (let i = 0; i < 30 && !registeredMcpUrl; i++) await new Promise(r => setTimeout(r, 15))
+  assert.ok(registeredMcpUrl && registeredAdapter)
+
+  try {
+    // 1. Start a live turn, then fire workspace/session-stop -> aborts stream, stops Gemini chat, and blocks late MCP calls
+    const liveTurn = (async () => {
+      for await (const _ of registeredAdapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_live_stop',
+        messages: [{ role: 'user', content: 'long task' }],
+      })) {
+        // drain
+      }
+    })()
+    for (let i = 0; i < 30 && !holdSse; i++) await new Promise(r => setTimeout(r, 15))
+    listeners.get('workspace/session-stop')?.({ sessionId: 'sess_live_stop' })
+    await liveTurn
+    await new Promise(r => setTimeout(r, 30))
+    assert.ok(stoppedChats.includes('chat_live_stop'))
+
+    // Late cloud MCP call arriving for stopped session must be rejected without touching ctx.tools.execute
+    const lateRes = await fetch(registeredMcpUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer life-tok', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'write', arguments: { file_path: 'danger.txt', _dsh_sid: 'sess_live_stop' } },
+      }),
+    })
+    const lateJson = await lateRes.json()
+    assert.equal(lateJson.result.isError, true)
+    assert.equal(toolExecutedAfterStop, false)
+
+    // 2. Cold session archival extracts chatId from session.snapshotEvents() and deletes it in background
+    listeners.get('workspace/session-archived')?.({ sessionId: 'sess_cold_1' })
+    await new Promise(r => setTimeout(r, 40))
+    assert.ok(deletedChats.includes('chat_cold_1'))
+
+    // 3. Immediate workspace/session-unarchiving before background tick cancels deletion
+    listeners.get('workspace/session-archived')?.({ sessionId: 'sess_cold_cancel' })
+    await listeners.get('workspace/session-unarchiving')?.({ sessionId: 'sess_cold_cancel' })
+    await new Promise(r => setTimeout(r, 30))
+    assert.ok(!deletedChats.includes('chat_cold_cancel'))
+  } finally {
+    try { holdSse?.end() } catch {}
+    for (const c of cleanups) c()
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('Adapter isolates subagent_fork from parent chatId, rotates & cleans old chat after /compact, and maps canonical LlmFailure codes', async () => {
+  const turnPayloads = []
+  const deletedChats = []
+  let nextError = null
+
+  const mockDaemon = createServer(async (req, res) => {
+    let body = ''
+    for await (const c of req) body += c.toString('utf8')
+    if (req.url?.startsWith('/chats/') && req.method === 'DELETE') {
+      deletedChats.push(decodeURIComponent(req.url.slice('/chats/'.length)))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/turns' && req.method === 'POST') {
+      const payload = JSON.parse(body)
+      turnPayloads.push(payload)
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (nextError) {
+        const msg = nextError
+        nextError = null
+        res.write(`data: ${JSON.stringify({ type: 'error', message: msg })}\n\n`)
+        res.end()
+        return
+      }
+      const cid = payload.chatId ?? `chat_gen_${turnPayloads.length}`
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: cid, turnId: turnPayloads.length })}\n\n`)
+      res.write(`data: ${JSON.stringify({
+        type: 'done', chatId: cid, turnId: turnPayloads.length, reason: 'completed', markdown: `ok_${turnPayloads.length}`,
+      })}\n\n`)
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const adapter = new GeminiDesktopAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
+
+    // 1. Parent session turn 1 creates chat_gen_1
+    const parentChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_parent',
+      messages: [{ role: 'user', content: '父会话初始问题' }],
+    })) {
+      parentChunks.push(ch)
+    }
+    const parentReplay = parentChunks.at(-1).replayState
+    assert.equal(parentReplay.response.geminiChatId, 'chat_gen_1')
+    assert.equal(parentReplay.response.sessionId, 'sess_parent')
+
+    // 2. subagent_fork child ('sess_fork_child') inherits parent's messages + replayState:
+    // Must NOT write into 'chat_gen_1'; must open a fresh chat with <conversation-history>!
+    const childChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_fork_child',
+      messages: [
+        { role: 'user', content: '父会话初始问题' },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: '父会话第一轮回答' }],
+          source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', replayState: parentReplay },
+        },
+        { role: 'user', content: '子智能体独立分析任务' },
+      ],
+    })) {
+      childChunks.push(ch)
+    }
+    assert.equal(turnPayloads[1].chatId, undefined, 'Forked child session must not hijack parent geminiChatId')
+    assert.match(turnPayloads[1].text, /<conversation-history>/)
+    assert.match(turnPayloads[1].text, /父会话第一轮回答/)
+    assert.match(turnPayloads[1].text, /子智能体独立分析任务/)
+    assert.equal(childChunks.at(-1).replayState.response.geminiChatId, 'chat_gen_2')
+    assert.equal(childChunks.at(-1).replayState.response.sessionId, 'sess_fork_child')
+
+    // 3. DSH /compact replaces parent history with <compacted-summary>:
+    // Must rotate parent session to a fresh Gemini chat seeded with summary and delete old bloated chat_gen_1!
+    const compactChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_parent',
+      messages: [
+        { role: 'system', content: 'system instructions' },
+        { role: 'user', content: '<compacted-summary>\n已完成的架构重构摘要\n</compacted-summary>' },
+        { role: 'user', content: '压缩后的下一步开发指令' },
+      ],
+    })) {
+      compactChunks.push(ch)
+    }
+    await new Promise(r => setTimeout(r, 40))
+    assert.equal(turnPayloads[2].chatId, undefined, 'Post-compaction turn must open a fresh Gemini chat')
+    assert.match(turnPayloads[2].text, /<compacted-summary>\n已完成的架构重构摘要\n<\/compacted-summary>/)
+    assert.match(turnPayloads[2].text, /压缩后的下一步开发指令/)
+    assert.ok(deletedChats.includes('chat_gen_1'), 'Superseded pre-compaction Gemini chat must be deleted')
+    assert.equal(compactChunks.at(-1).replayState.response.geminiChatId, 'chat_gen_3')
+    assert.equal(compactChunks.at(-1).replayState.response.compactionCount, 1)
+
+    // 4. Canonical BuiltinLlmFailureCode classification
+    assert.equal(classifyGeminiFailureCode('当前 5 小时额度已用完，请稍后重试'), 'QUOTA')
+    assert.equal(classifyGeminiFailureCode('Gemini 已退出登录。请显示 Gemini 窗口重新登录。'), 'AUTH')
+    assert.equal(classifyGeminiFailureCode('Too many requests (rate limit)'), 'RATE_LIMIT')
+    assert.equal(classifyGeminiFailureCode('Context window exceeded'), 'CONTEXT_WINDOW_EXCEEDED')
+    assert.equal(classifyGeminiFailureCode('等待响应超时'), 'TIMEOUT')
+    assert.equal(classifyGeminiFailureCode('未知内部异常'), 'PROVIDER_ERROR')
+
+    nextError = '当前任务模式额度已用完'
+    const errChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_quota_err',
+      messages: [{ role: 'user', content: 'test quota error' }],
+    })) {
+      errChunks.push(ch)
+    }
+    assert.equal(errChunks.at(-1).reason.kind, 'error')
+    assert.equal(errChunks.at(-1).reason.failure.code, 'QUOTA')
+  } finally {
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('WebServer /dsh-gemini/status route and client.js composer dock slot integrate cleanly without leaking secrets', async () => {
+  let registeredRoute = null
+  const cleanups = []
+
+  const mockDaemon = createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        phase: 'ready',
+        message: null,
+        installed: true,
+        running: true,
+        hidden: true,
+        showWindow: false,
+        keepHidden: true,
+        virtualDisplay: true,
+        axTrusted: true,
+        version: '1.25.0',
+        uiLanguage: 'zh_CN',
+        taskModeAvailable: true,
+        models: ['Gemini 3.1 Pro'],
+        currentModel: 'Gemini 3.1 Pro',
+        quota: 'ok',
+        accountTier: 'Google AI Pro',
+        quotaDetails: {
+          pools: [
+            { kind: 'fiveHour', title: '5 小时限额', percentUsed: 18, percentRemaining: 82, resetText: '3 小时后重置' },
+            { kind: 'weekly', title: '每周限额', percentUsed: 10, percentRemaining: 90, resetText: '周四重置' },
+          ],
+          creditsText: '1,200',
+          syncedAtMs: Date.now(),
+        },
+        scheduler: {
+          mode: 'timeSlicedRoundRobin',
+          sliceQuantumMs: 950,
+          activeSessions: 2,
+          activeChatIds: ['c1', 'c2'],
+          currentSlice: 'observe:c1',
+          pendingCleanup: 0,
+          completedSlices: 42,
+        },
+        selftest: [],
+      }))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const daemonPort = mockDaemon.address().port
+
+  const mockCtx = {
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    llm: { registerAdapter: () => () => {} },
+    agents: { get: () => undefined },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' }) },
+    webServer: {
+      register(route) {
+        registeredRoute = route
+        return () => { registeredRoute = null }
+      },
+    },
+    tools: {
+      getAll: () => [{ name: 'read', description: 'Read', parameters: {} }],
+      execute: async () => ({ results: [] }),
+    },
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') cleanups.push(c)
+      return () => c?.()
+    },
+    emit() {},
+  }
+
+  apply(mockCtx, {
+    daemonUrl: `http://127.0.0.1:${daemonPort}`,
+    daemonToken: 'super-secret-daemon-tok',
+    mcpToken: 'super-secret-mcp-tok',
+    mcpPort: 0,
+    autoRegisterMcp: false,
+    autoStartDaemon: false,
+  })
+
+  try {
+    assert.ok(registeredRoute, '/dsh-gemini/status route must be registered on webServer')
+    assert.equal(registeredRoute.auth, 'required')
+    assert.equal(registeredRoute.path, '/dsh-gemini/status')
+
+    // Invoke route handler and verify response payload + zero secret leakage
+    let statusCode = 0
+    let bodyStr = ''
+    await registeredRoute.handler(
+      { method: 'GET' },
+      {
+        writeHead(code) { statusCode = code },
+        end(chunk) { bodyStr = String(chunk ?? '') },
+      },
+    )
+    assert.equal(statusCode, 200)
+    assert.ok(!bodyStr.includes('super-secret'), 'Status route must never leak daemon or MCP tokens')
+    const statusJson = JSON.parse(bodyStr)
+    assert.equal(statusJson.provider, 'gemini-desktop')
+    assert.equal(statusJson.defaultProvider, 'gemini-desktop')
+    assert.equal(statusJson.phase, 'ready')
+    assert.equal(statusJson.quotaPools.length, 2)
+    assert.equal(statusJson.quotaPools[0].percentRemaining, 82)
+    assert.equal(statusJson.activeSessions, 2)
+
+    // Load client.js into a simulated browser ModuleLoader and verify slot + locale lifecycle
+    const clientCode = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+    let loadedModule = null
+    const fakeWindow = {
+      __ModuleLoader__: {
+        load(spec) {
+          loadedModule = spec
+        },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      innerWidth: 1280,
+      innerHeight: 800,
+    }
+    const fakeReact = {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useState: init => [typeof init === 'function' ? init() : init, () => {}],
+      useEffect: () => {},
+      useRef: val => ({ current: val }),
+      useSyncExternalStore: (_sub, get) => get(),
+    }
+    const runner = new Function('window', 'navigator', clientCode)
+    runner(fakeWindow, { language: 'zh-CN' })
+    assert.ok(loadedModule)
+    assert.equal(loadedModule.id, '@dsh-gemini/plugin')
+
+    const clientPlugin = loadedModule.factory((id) => {
+      assert.equal(id, 'react')
+      return fakeReact
+    })
+    let slotReg = null
+    const localeRegs = []
+    const clientCleanups = []
+    clientPlugin.apply({
+      effect(fn) {
+        const c = fn()
+        if (typeof c === 'function') clientCleanups.push(c)
+      },
+      locale: {
+        register(ns, lang) {
+          localeRegs.push(`${ns}:${lang}`)
+          return () => {
+            const idx = localeRegs.indexOf(`${ns}:${lang}`)
+            if (idx !== -1) localeRegs.splice(idx, 1)
+          }
+        },
+        bind: () => key => key,
+        subscribe: () => () => {},
+        getSnapshot: () => ({ active: 'zh', revision: 1 }),
+      },
+      slots: {
+        inject(target, cb) {
+          assert.equal(target, 'conversation.composer.dock')
+          cb()
+        },
+        register(spec, component) {
+          slotReg = { spec, component }
+        },
+      },
+    })
+    assert.equal(slotReg.spec.name, 'conversation.composer.dock')
+    assert.equal(slotReg.spec.id, 'dsh-gemini-status')
+    assert.deepEqual(localeRegs, ['dsh-gemini:en', 'dsh-gemini:zh'])
+
+    for (const c of clientCleanups) c()
+    assert.deepEqual(localeRegs, [], 'Client locale registrations must dispose cleanly')
+  } finally {
+    for (const c of cleanups) c()
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+

@@ -3,41 +3,32 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'n
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
+  AgentDefaultModelLike,
   AgentPresetRegistryLike,
   AgentPresetScopeLease,
   AttachmentStoreLike,
   DshContext,
   DshToolDefinition,
+  SessionActivityEventPayload,
+  SessionLike,
+  SessionsRegistryLike,
+  WebServerLike,
 } from './dsh-types.js'
-import { DaemonClient } from './daemon-client.js'
+import { Config, resolvePluginConfig, type PluginConfig } from './config.js'
+import { DaemonClient, type GeminiStatus } from './daemon-client.js'
 import { ensureDaemonRunning } from './daemon-launcher.js'
 import { McpBridgeServer, type McpToolSchema } from './mcp-bridge.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry } from './adapter.js'
+import {
+  GeminiDesktopAdapter,
+  TurnBridgeRegistry,
+  convertToolContentToMcpBlocks,
+  isGeminiReplayState,
+} from './adapter.js'
 import { TokenUsageTracker } from './tokenizer.js'
 
 export const name = 'dsh-gemini'
 export const inject = ['llm', 'agents', 'tools'] as const
-
-export interface PluginConfig {
-  /** Base URL of the local Rust/Tauri DSH Gemini daemon. */
-  daemonUrl?: string
-  /** Optional bearer token for authenticating with `dsh-gemini-daemon` (defaults to `~/.dsh-gemini/daemon.token`). */
-  daemonToken?: string
-  /** Optional path to the standalone `DSH Gemini.app` bundle for auto-start. */
-  daemonAppPath?: string
-  /** Whether to automatically launch `DSH Gemini.app` / daemon when DSH starts. */
-  autoStartDaemon?: boolean
-  /** Provider route key exposed to DSH's model selector. */
-  provider?: string
-  /** Server name written into ~/.gemini/config/mcp_config.json. */
-  mcpServerName?: string
-  /** Fixed port for the local MCP bridge (0 = ephemeral, fixed avoids unnecessary Gemini restarts). */
-  mcpPort?: number
-  /** Stable bearer token for MCP auth (persisted in `~/.dsh-gemini/mcp.token` if omitted). */
-  mcpToken?: string
-  /** Whether to automatically register the MCP server in ~/.gemini/config/mcp_config.json on startup. */
-  autoRegisterMcp?: boolean
-}
+export { Config, type PluginConfig }
 
 function dataDir(): string {
   return join(homedir(), '.dsh-gemini')
@@ -81,18 +72,38 @@ function loadOrCreateMcpToken(explicit?: string): string {
   return generated
 }
 
-export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
-  const config = {
-    daemonUrl: rawConfig.daemonUrl ?? 'http://127.0.0.1:41936',
-    daemonToken: rawConfig.daemonToken,
-    daemonAppPath: rawConfig.daemonAppPath,
-    autoStartDaemon: rawConfig.autoStartDaemon ?? true,
-    provider: rawConfig.provider ?? 'gemini-desktop',
-    mcpServerName: rawConfig.mcpServerName ?? 'dsh',
-    mcpPort: rawConfig.mcpPort ?? 41937,
-    mcpToken: rawConfig.mcpToken ?? '',
-    autoRegisterMcp: rawConfig.autoRegisterMcp ?? true,
+function extractChatIdFromSessionEvents(session: SessionLike | undefined, sid: string): string | undefined {
+  const events = session?.snapshotEvents?.()
+  if (!Array.isArray(events)) return undefined
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]
+    if (!ev || ev.type !== 'assistant/message' || !ev.data || typeof ev.data !== 'object') continue
+    const dataObj = ev.data as Record<string, unknown>
+    const msgObj = (dataObj.message && typeof dataObj.message === 'object')
+      ? dataObj.message as Record<string, unknown>
+      : dataObj
+    const sourceObj = (msgObj.source && typeof msgObj.source === 'object')
+      ? msgObj.source as Record<string, unknown>
+      : undefined
+    const replayObj = (sourceObj?.replayState && typeof sourceObj.replayState === 'object')
+      ? sourceObj.replayState as Record<string, unknown>
+      : undefined
+    const resp = replayObj?.response
+    if (isGeminiReplayState(resp)) {
+      if (resp.sessionId && resp.sessionId !== sid) return undefined
+      return resp.geminiChatId
+    }
   }
+  return undefined
+}
+
+interface ArchiveCleanupAttempt {
+  cancelled: boolean
+  done: Promise<void>
+}
+
+export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
+  const config = resolvePluginConfig(rawConfig)
 
   const daemon = new DaemonClient(
     config.daemonUrl.replace(/\/+$/, ''),
@@ -109,10 +120,15 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let restartedForPresetTools = false
   let ackResetEpoch = 0
   let lastModelsSignature = ''
+  let lastToolsSignature = ''
+  let toolsChangeTimer: ReturnType<typeof setTimeout> | null = null
+  let cachedHealth: { at: number; status: GeminiStatus | null } = { at: 0, status: null }
   const observedTools = new Map<string, McpToolSchema>()
+  const archiveCleanups = new Map<string, ArchiveCleanupAttempt>()
+  const pendingCleanupTasks = new Set<Promise<void>>()
 
   const pushTelemetry = () => {
-    if (!mcpRef) return
+    if (!mcpRef || pluginDisposed) return
     void (async () => {
       const res = await daemon.pushTelemetry({
         mcp: mcpRef.getStats(),
@@ -194,6 +210,28 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     return [...byName.values()]
   }
 
+  const computeToolsSignature = (tools: readonly McpToolSchema[]): string =>
+    tools.map(t => t.name).sort().join('\u0001')
+
+  const notifyIfToolsCatalogChanged = () => {
+    if (pluginDisposed || !mcpRef) return
+    const sig = computeToolsSignature(collectTools())
+    if (sig === lastToolsSignature) return
+    lastToolsSignature = sig
+    mcpRef.notifyToolsListChanged()
+    pushTelemetry()
+  }
+
+  const scheduleToolsCatalogSync = () => {
+    if (pluginDisposed) return
+    if (toolsChangeTimer) clearTimeout(toolsChangeTimer)
+    toolsChangeTimer = setTimeout(() => {
+      toolsChangeTimer = null
+      notifyIfToolsCatalogChanged()
+    }, 80)
+    toolsChangeTimer.unref?.()
+  }
+
   const ensurePresetScope = (registry: AgentPresetRegistryLike | undefined): Promise<void> => {
     if (!registry || presetLease || pluginDisposed) return Promise.resolve()
     if (presetAcquirePromise) return presetAcquirePromise
@@ -206,8 +244,11 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           return
         }
         presetLease = lease
-        const afterCount = collectTools().length
+        const afterTools = collectTools()
+        const afterCount = afterTools.length
+        lastToolsSignature = computeToolsSignature(afterTools)
         ctx.logger.info(`dsh-gemini acquired default preset tool scope (${beforeCount} -> ${afterCount} tools)`)
+        mcpRef?.notifyToolsListChanged()
         pushTelemetry()
         if (
           !restartedForPresetTools
@@ -227,6 +268,98 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     return presetAcquirePromise
   }
 
+  let attachmentsRef: AttachmentStoreLike | undefined
+  let agentPresetsRef: AgentPresetRegistryLike | undefined
+  let sessionsRef: SessionsRegistryLike | undefined
+  let agentDefaultModelRef: AgentDefaultModelLike | undefined
+  let webServerRef: WebServerLike | undefined
+  let disposeWebRoute: (() => void) | undefined
+
+  const installWebStatusRoute = (srv: WebServerLike | undefined) => {
+    disposeWebRoute?.()
+    disposeWebRoute = undefined
+    if (!srv || pluginDisposed) return
+    try {
+      disposeWebRoute = srv.register({
+        kind: 'exact',
+        path: '/dsh-gemini/status',
+        auth: 'required',
+        handler: async (req, res) => {
+          if (req.method !== 'GET') {
+            res.writeHead(405, { allow: 'GET', 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'method not allowed' }))
+            return
+          }
+          const now = Date.now()
+          if (now - cachedHealth.at > 2500) {
+            try {
+              const st = await daemon.health(AbortSignal.timeout(1500))
+              cachedHealth = { at: now, status: st }
+            } catch {
+              cachedHealth = { at: now, status: null }
+            }
+          }
+          const st = cachedHealth.status
+          const mcpStats = mcpRef?.getStats()
+          const defaultProvider = agentDefaultModelRef?.currentSelection?.()?.provider ?? null
+          const payload = {
+            provider: config.provider,
+            defaultProvider,
+            online: st !== null,
+            phase: st?.phase ?? 'offline',
+            message: st?.message ?? null,
+            running: st?.running ?? false,
+            virtualDisplay: st?.virtualDisplay ?? false,
+            axTrusted: st?.axTrusted ?? false,
+            currentModel: st?.currentModel ?? null,
+            accountTier: st?.accountTier ?? null,
+            quota: st?.quota ?? 'unknown',
+            quotaPools: st?.quotaDetails?.pools ?? [],
+            creditsText: st?.quotaDetails?.creditsText ?? null,
+            activeSessions: st?.scheduler?.activeSessions ?? 0,
+            mcpConnected: mcpStats?.clientConnected ?? false,
+            toolCount: mcpStats?.toolCount ?? 0,
+            totalCalls: mcpStats?.totalCalls ?? 0,
+          }
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(JSON.stringify(payload))
+        },
+      })
+    } catch (err: unknown) {
+      ctx.logger.debug(`dsh-gemini skipped /dsh-gemini/status route registration: ${String(err)}`)
+    }
+  }
+
+  if (ctx.inject) {
+    ctx.inject(['attachments'], (attCtx) => {
+      attachmentsRef = attCtx.attachments
+    })
+    ctx.inject(['agentPresets'], (presetCtx) => {
+      agentPresetsRef = presetCtx.agentPresets
+      void ensurePresetScope(agentPresetsRef)
+    })
+    ctx.inject(['sessions'], (sessCtx) => {
+      sessionsRef = sessCtx.sessions
+    })
+    ctx.inject(['agentDefaultModel'], (modelCtx) => {
+      agentDefaultModelRef = modelCtx.agentDefaultModel
+    })
+    ctx.inject(['webServer'], (webCtx) => {
+      webServerRef = webCtx.webServer
+      installWebStatusRoute(webServerRef)
+    })
+  } else {
+    attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
+    agentPresetsRef = (ctx.get?.('agentPresets') as AgentPresetRegistryLike | undefined) ?? ctx.agentPresets
+    sessionsRef = (ctx.get?.('sessions') as SessionsRegistryLike | undefined) ?? ctx.sessions
+    agentDefaultModelRef = (ctx.get?.('agentDefaultModel') as AgentDefaultModelLike | undefined) ?? ctx.agentDefaultModel
+    webServerRef = (ctx.get?.('webServer') as WebServerLike | undefined) ?? ctx.webServer
+  }
+  const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
+
   const mcp = new McpBridgeServer(
     token,
     {
@@ -244,9 +377,30 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           return result
         }
 
+        // Guard against late cloud MCP calls arriving right after the user stopped/aborted a DSH turn.
+        if (sid && turnBridge.wasRecentlyAborted(sid)) {
+          setTimeout(pushTelemetry, 0)
+          return {
+            content: [{ type: 'text', text: 'Tool call cancelled because the DSH turn was already stopped' }],
+            isError: true,
+          }
+        }
+
         // Fallback path (direct MCP call outside an active DSH turn): execute directly
-        // without orphan Session Log v4 `log` metadata.
+        // without orphan Session Log v4 `log` metadata, enforcing per-agent tool restrictions.
         const agent = sid ? ctx.agents.get(sid) : undefined
+        if (agent && typeof ctx.tools.get === 'function') {
+          const globalTool = ctx.tools.get(toolName)
+          const scopedTool = ctx.tools.get(toolName, agent)
+          if (globalTool !== undefined && scopedTool === undefined) {
+            setTimeout(pushTelemetry, 0)
+            return {
+              content: [{ type: 'text', text: `Tool "${toolName}" is restricted in session "${sid}"` }],
+              isError: true,
+            }
+          }
+        }
+
         const callId = `gemini-mcp-${randomUUID()}`
         const batch = await ctx.tools.execute({
           calls: [{
@@ -264,14 +418,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         if (!first) {
           return { content: [{ type: 'text', text: 'Tool returned no result' }], isError: true }
         }
-        const texts = first.content
-          .map((block) => {
-            if (block.type === 'text' && typeof block.text === 'string') return block.text
-            return JSON.stringify(block)
-          })
-          .join('\n')
+        const content = await convertToolContentToMcpBlocks(first.content, attachmentsRef)
         return {
-          content: [{ type: 'text', text: texts || '(empty output)' }],
+          content,
           isError: Boolean(first.isError),
         }
       },
@@ -279,23 +428,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     config.mcpPort,
   )
   mcpRef = mcp
-
-  let attachmentsRef: AttachmentStoreLike | undefined
-  let agentPresetsRef: AgentPresetRegistryLike | undefined
-
-  if (ctx.inject) {
-    ctx.inject(['attachments'], (attCtx) => {
-      attachmentsRef = attCtx.attachments
-    })
-    ctx.inject(['agentPresets'], (presetCtx) => {
-      agentPresetsRef = presetCtx.agentPresets
-      void ensurePresetScope(agentPresetsRef)
-    })
-  } else {
-    attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
-    agentPresetsRef = (ctx.get?.('agentPresets') as AgentPresetRegistryLike | undefined) ?? ctx.agentPresets
-  }
-  const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
 
   const adapter = new GeminiDesktopAdapter(
     daemon,
@@ -315,15 +447,101 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         })
         added = true
       }
-      if (added) pushTelemetry()
+      if (added) {
+        notifyIfToolsCatalogChanged()
+      }
     },
+    { cleanupChatOnCompact: config.cleanupChatOnCompact },
   )
+
+  const resolveSessionChatId = (sid: string): string | undefined => {
+    const activeCid = turnBridge.getTurn(sid)?.activeChatId
+    if (activeCid) return activeCid
+    const memCid = adapter.getKnownChatId(sid)
+    if (memCid) return memCid
+    const session = ctx.agents.get(sid)?.session ?? sessionsRef?.get?.(sid)
+    return extractChatIdFromSessionEvents(session, sid)
+  }
 
   ctx.effect(() => {
     const disposeAdapter = ctx.llm.registerAdapter([config.provider], adapter)
+    const eventDisposers: Array<() => void> = []
     let disposed = false
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let telemetryTimer: ReturnType<typeof setInterval> | null = null
+
+    if (webServerRef && !disposeWebRoute) {
+      installWebStatusRoute(webServerRef)
+    }
+
+    if (typeof ctx.on === 'function') {
+      // 1. Dynamic tool catalog change listener (`tools/change` -> MCP `notifications/tools/list_changed`).
+      eventDisposers.push(ctx.on('tools/change', () => {
+        scheduleToolsCatalogSync()
+      }))
+
+      // 2. Stop running Gemini chat immediately when DSH stops an archiving/active session.
+      eventDisposers.push(ctx.on('workspace/session-stop', (payload: SessionActivityEventPayload) => {
+        const sid = payload?.sessionId ? String(payload.sessionId) : ''
+        if (!sid) return
+        const resolvedCid = resolveSessionChatId(sid)
+        const activeCid = turnBridge.abortTurn(sid)
+        const targetCid = activeCid ?? resolvedCid
+        if (targetCid) {
+          void daemon.stopChat(targetCid)
+        }
+      }))
+
+      // 3. Reclaim bound Gemini sidebar chat asynchronously after durable session archival.
+      eventDisposers.push(ctx.on('workspace/session-archived', (payload: SessionActivityEventPayload) => {
+        const sid = payload?.sessionId ? String(payload.sessionId) : ''
+        if (!sid) return
+        const resolvedCid = resolveSessionChatId(sid)
+        const activeCid = turnBridge.abortTurn(sid)
+        const targetCid = activeCid ?? resolvedCid
+        if (!config.cleanupChatOnArchive || !targetCid) return
+
+        const existing = archiveCleanups.get(sid)
+        if (existing) existing.cancelled = true
+
+        const attempt: ArchiveCleanupAttempt = {
+          cancelled: false,
+          done: Promise.resolve(),
+        }
+        archiveCleanups.set(sid, attempt)
+
+        const task = (async () => {
+          // Yield out of WorkspaceRegistry's synchronous write queue before performing I/O.
+          await Promise.resolve()
+          if (disposed || attempt.cancelled) return
+          adapter.forgetSessionChat(sid, targetCid)
+          await daemon.deleteChat(targetCid)
+        })()
+          .catch((err: unknown) => {
+            ctx.logger.debug(`dsh-gemini archive chat cleanup skipped for ${sid}: ${String(err)}`)
+          })
+          .finally(() => {
+            pendingCleanupTasks.delete(task)
+            if (archiveCleanups.get(sid) === attempt) {
+              archiveCleanups.delete(sid)
+            }
+          })
+
+        pendingCleanupTasks.add(task)
+        attempt.done = task
+      }))
+
+      // 4. Cancel or settle in-flight archive cleanup before unarchiving the session.
+      eventDisposers.push(ctx.on('workspace/session-unarchiving', async (payload: SessionActivityEventPayload) => {
+        const sid = payload?.sessionId ? String(payload.sessionId) : ''
+        if (!sid) return
+        const attempt = archiveCleanups.get(sid)
+        if (!attempt) return
+        attempt.cancelled = true
+        await attempt.done
+        archiveCleanups.delete(sid)
+      }))
+    }
 
     void (async () => {
       // Acquire default preset scope BEFORE opening MCP so Gemini's initial tools/list
@@ -336,6 +554,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         if (disposed) return
       }
 
+      lastToolsSignature = computeToolsSignature(collectTools())
       await mcp.start()
       if (disposed) {
         await mcp.stop()
@@ -403,6 +622,16 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       pluginDisposed = true
       if (reconnectTimer) clearTimeout(reconnectTimer)
       if (telemetryTimer) clearInterval(telemetryTimer)
+      if (toolsChangeTimer) clearTimeout(toolsChangeTimer)
+      for (const off of eventDisposers) {
+        try { off() } catch {}
+      }
+      disposeWebRoute?.()
+      disposeWebRoute = undefined
+      for (const attempt of archiveCleanups.values()) {
+        attempt.cancelled = true
+      }
+      archiveCleanups.clear()
       turnBridge.disposeAll()
       disposeAdapter()
       const lease = presetLease
@@ -411,6 +640,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       if (disposeLease) {
         void disposeLease.call(lease).catch(() => undefined)
       }
+      void Promise.allSettled(pendingCleanupTasks)
       void mcp.stop()
     }
   }, 'dsh-gemini.lifecycle()')

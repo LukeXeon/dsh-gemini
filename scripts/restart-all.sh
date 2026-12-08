@@ -33,8 +33,10 @@ if [[ -z "$DSH_CWD" && -d "$(dirname "$ROOT")/deepseek-harness" ]]; then
 fi
 DSH_CWD="${DSH_CWD:-$ROOT}"
 
+DELAY_SECS="${DSH_RESTART_DELAY_SECS:-2}"
+
 perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; exec @ARGV' -- bash -c '
-  sleep 2
+  sleep "$7"
   for pid in $1 $2; do
     kill "$pid" 2>/dev/null || true
   done
@@ -80,6 +82,6 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/
   else
     exec npx --yes @deepseek-ai/dsh web --patch "$4" --no-open </dev/null >"$5" 2>&1
   fi
-' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$PATCH_FILE" "$DSH_LOG" "$DSH_CWD" &
+' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$PATCH_FILE" "$DSH_LOG" "$DSH_CWD" "$DELAY_SECS" &
 
-echo "已安排在 2 秒后接力重启 DSH Gemini.app 与 DSH Web UI（cwd: ${DSH_CWD}，日志：${DSH_LOG}），刷新浏览器即可接续当前会话。"
+echo "已安排在 ${DELAY_SECS} 秒后接力重启 DSH Gemini.app 与 DSH Web UI（cwd: ${DSH_CWD}，日志：${DSH_LOG}），刷新浏览器即可接续当前会话。"

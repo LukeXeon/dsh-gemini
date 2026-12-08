@@ -8,13 +8,17 @@ export interface McpToolSchema {
   inputSchema: Record<string, unknown>
 }
 
+export type McpToolContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+
 export interface McpBridgeHooks {
   listTools: () => McpToolSchema[]
   executeTool: (
     sessionId: string | undefined,
     toolName: string,
     args: Record<string, unknown>,
-  ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>
+  ) => Promise<{ content: McpToolContentBlock[]; isError?: boolean }>
 }
 
 interface JsonRpcRequest {
@@ -45,6 +49,8 @@ export interface McpBridgeStats {
   listening: boolean
   serverUrl: string
   clientConnected: boolean
+  sseListeners: number
+  listChangedCount: number
   lastToolsListAt: number | null
   toolCount: number
   toolNames: string[]
@@ -63,7 +69,9 @@ export class McpBridgeServer {
   private _toolCount = 0
   private _totalCalls = 0
   private _failedCalls = 0
+  private _listChangedCount = 0
   private _recentCalls: McpToolCallRecord[] = []
+  private readonly sseClients = new Set<ServerResponse>()
 
   constructor(
     private readonly token: string,
@@ -89,13 +97,41 @@ export class McpBridgeServer {
       listening: this.server !== null,
       serverUrl: this._port > 0 ? this.serverUrl : '',
       clientConnected: this._clientConnected,
+      sseListeners: this.sseClients.size,
+      listChangedCount: this._listChangedCount,
       lastToolsListAt: this._lastToolsListAt,
-      toolCount: this._toolCount || currentTools.length,
+      toolCount: currentTools.length || this._toolCount,
       toolNames: currentTools.map(t => t.name),
       totalCalls: this._totalCalls,
       failedCalls: this._failedCalls,
       recentCalls: this._recentCalls.slice(),
     }
+  }
+
+  /**
+   * Broadcasts `notifications/tools/list_changed` across any open Streamable HTTP
+   * SSE notification channels (`GET /mcp`) so connected MCP clients refresh `tools/list`.
+   */
+  notifyToolsListChanged(): number {
+    this._listChangedCount++
+    const currentTools = this.hooks.listTools()
+    this._toolCount = currentTools.length
+    if (this.sseClients.size === 0) return 0
+    const frame = `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`
+    let sent = 0
+    for (const res of [...this.sseClients]) {
+      if (res.writableEnded || res.destroyed) {
+        this.sseClients.delete(res)
+        continue
+      }
+      try {
+        res.write(frame)
+        sent++
+      } catch {
+        this.sseClients.delete(res)
+      }
+    }
+    return sent
   }
 
   private recordCall(rec: McpToolCallRecord): void {
@@ -134,6 +170,14 @@ export class McpBridgeServer {
   async stop(): Promise<void> {
     const srv = this.server
     this.server = null
+    for (const client of this.sseClients) {
+      try {
+        if (!client.writableEnded && !client.destroyed) client.end()
+      } catch {
+        // Ignore socket close races.
+      }
+    }
+    this.sseClients.clear()
     if (!srv) return
     await new Promise<void>(resolve => srv.close(() => resolve()))
   }
@@ -167,8 +211,30 @@ export class McpBridgeServer {
         return
       }
 
+      // Streamable HTTP server-to-client SSE channel for notifications (e.g. tools/list_changed).
+      // Per MCP 2025-03-26 Streamable HTTP spec, clients opening an SSE stream MUST send
+      // `Accept: text/event-stream`; plain GET probes without it receive 405 Method Not Allowed.
+      if (req.method === 'GET' && (req.headers.accept ?? '').includes('text/event-stream')) {
+        const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
+        this._clientConnected = true
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+          'mcp-session-id': sessionHeader,
+        })
+        res.write(': connected\n\n')
+        this.sseClients.add(res)
+        const cleanup = () => {
+          this.sseClients.delete(res)
+        }
+        req.on('close', cleanup)
+        res.on('close', cleanup)
+        return
+      }
+
       if (req.method !== 'POST') {
-        res.writeHead(405, { allow: 'POST, DELETE' })
+        res.writeHead(405, { allow: 'GET, POST, DELETE' })
         res.end()
         return
       }
@@ -253,7 +319,7 @@ export class McpBridgeServer {
         this._clientConnected = true
         return {
           protocolVersion: PROTOCOL_VERSION,
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: true } },
           serverInfo: { name: 'dsh-gemini-bridge', version: '0.1.0' },
         }
       case 'ping':
@@ -304,7 +370,9 @@ export class McpBridgeServer {
         const durationMs = Date.now() - started
         const ok = !res.isError
         if (!ok) this._failedCalls++
-        const errText = !ok ? res.content.map(c => c.text).join(' ').slice(0, 120) : undefined
+        const errText = !ok
+          ? res.content.map(c => (c.type === 'text' ? c.text : `[image:${c.mimeType}]`)).join(' ').slice(0, 120)
+          : undefined
         this.recordCall({
           toolName: name,
           argsSummary,

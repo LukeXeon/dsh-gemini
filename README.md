@@ -17,13 +17,17 @@
 
 ```
 DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff · 终端)
-  └── @dsh-gemini/plugin (轻量 Cordis 插件，仅依赖 ai-tokenizer)
+  └── @dsh-gemini/plugin (轻量 Cordis Host + Client 插件，仅依赖 ai-tokenizer，导出原生 Config Schema)
         ├── GeminiDesktopAdapter (ctx.llm -> provider: "gemini-desktop")
-        │     ├── 维护 replayState（复用同一 Gemini 对话，仅发送增量消息）
-        │     ├── Step-Yielding TurnBridge（将 MCP 工具调用原生 yield 为 DSH tool-call）
+        │     ├── 维护 replayState（复用同一 Gemini 对话，隔离 subagent_fork，/compact 后自动轮换新对话并清理旧对话）
+        │     ├── Step-Yielding TurnBridge（将 MCP 工具调用原生 yield 为 DSH tool-call，支持 ImageBlock 多模态回传）
         │     ├── 物化粘贴图片附件传给 Gemini，结束后自动清理临时文件
-        │     ├── 辅助请求（如会话标题生成）自动新建临时对话并在结束后删除
-        │     └── 消费 daemon SSE，输出 reasoning-delta / text-delta / usage
+        │     ├── 辅助请求（如会话标题生成、压缩摘要）自动新建临时对话并在结束后删除
+        │     └── 消费 daemon SSE，输出 reasoning-delta / text-delta / usage 及标准 LlmFailure 错误码（QUOTA/AUTH 等）
+        ├── DSH 宿主事件与前端槽位集成
+        │     ├── 监听 workspace/session-stop · session-archived · session-unarchiving 自动停止并回收 Gemini 侧栏对话
+        │     ├── 监听 tools/change 通过 MCP Streamable HTTP SSE 推送 notifications/tools/list_changed
+        │     └── 注册 /dsh-gemini/status 与 conversation.composer.dock 输入框底部实时 5h/周配额状态胶囊
         └── McpBridgeServer (http://127.0.0.1:41937/mcp, Bearer 认证)
               └── 合并默认 Agent Preset、活跃 Agent 与全局 ctx.tools 暴露给 Gemini.app；
                   通过 TurnBridge 交由 DSH agent-loop 原生执行（完整走审批、沙箱、Diff 与 Session Log v4）
@@ -45,9 +49,9 @@ DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff �
 
 由于底层驱动的是 **Gemini 桌面客户端 UI（而非无状态 HTTP API）**，这套架构存在以下固有边界，无法凭空绕过：
 
-- **上下文压缩（Compaction）无法真正改写云端历史**：
-  - Gemini 对话的上下文由 Gemini 客户端/云端持有，本地无法通过 AX API 直接编辑、删减或替换已有对话里的历史消息。
-  - 当 DSH 发起辅助摘要请求（例如标题生成或压缩总结，`purpose` 属于辅助任务）时，插件会开一个临时 Gemini 对话完成生成后自动删除它；**但主会话对应的云端 Gemini 对话历史不会被同步裁剪**。如果上下文过长，实际需要开启新会话才能彻底脱离旧上下文。
+- **上下文压缩（Compaction）采用对话轮换而非原地改写**：
+  - Gemini 对话的云端上下文由 Gemini 客户端持有，本地无法通过 AX API 原地删减同一对话内的旧气泡。
+  - 当 DSH 触发上下文压缩（写入 `<compacted-summary>` 检查点）时，插件会在辅助临时对话中生成摘要后自动删除该临时对话，并在下一轮**自动将主会话无缝轮换至全新的 Gemini 对话**（注入 `<compacted-summary>` 与保留的近期历史），同时在后台自动回收旧的膨胀对话（可通过 `cleanupChatOnCompact` 配置）。
 - **Token 用量为本地估算值**：
   - Gemini 桌面版界面不暴露服务端计费的精确 prompt/completion token 计数；插件通过开源库 [ai-tokenizer](https://github.com/coder/ai-tokenizer)（采用 Gemini 3 Pro 校准系数）在本地估算每轮输入、缓存复用、推理与输出 token，并上报给 DSH `usage` 通道及控制面板展示。
 - **工具循环由 Gemini 主导，而非 DSH LLM 循环主导**：

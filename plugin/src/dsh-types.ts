@@ -2,6 +2,8 @@
 // The plugin intentionally has ZERO runtime @deepseek-ai/* imports so it loads cleanly under any
 // dsh installation (npx @deepseek-ai/dsh, global dsh, or local source checkout).
 
+import type { IncomingMessage, ServerResponse } from 'node:http'
+
 export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
 
 export interface ImageAttachmentRef {
@@ -131,6 +133,39 @@ export interface AgentPresetRegistryLike {
   acquireScope(id?: string): Promise<AgentPresetScopeLease>
 }
 
+export interface SessionEventLike {
+  readonly type: string
+  readonly data?: unknown
+}
+
+export interface SessionLike {
+  readonly id?: string
+  snapshotEvents?(): readonly SessionEventLike[]
+}
+
+export interface SessionsRegistryLike {
+  get?(id: string): SessionLike | undefined
+}
+
+export interface AgentDefaultModelLike {
+  currentSelection?(): { provider?: string; model?: string } | undefined
+}
+
+export interface WebRouteLike {
+  kind: 'exact' | 'prefix'
+  path: string
+  auth?: 'required' | 'anonymous'
+  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+}
+
+export interface WebServerLike {
+  register(route: WebRouteLike): () => void
+}
+
+export interface SessionActivityEventPayload {
+  readonly sessionId: string
+}
+
 export interface DshContext {
   logger: {
     info(message: string): void
@@ -142,7 +177,7 @@ export interface DshContext {
     registerAdapter(providers: readonly string[], adapter: unknown): () => void
   }
   agents: {
-    get(id: string): { session: unknown } | undefined
+    get(id: string): { session: SessionLike; ctx?: { tools?: DshContext['tools'] } } | undefined
     list?(): readonly unknown[]
     turnBoundaryOf?(session: unknown): {
       lastTurn: number
@@ -151,8 +186,12 @@ export interface DshContext {
       lastStepBoundary?: string | null
     }
   }
+  sessions?: SessionsRegistryLike
   agentPresets?: AgentPresetRegistryLike
+  agentDefaultModel?: AgentDefaultModelLike
+  webServer?: WebServerLike
   tools: {
+    get?(name: string, scope?: unknown): DshToolDefinition | undefined
     getAll(scope?: unknown): readonly DshToolDefinition[]
     execute(input: {
       calls: Array<{ type: 'tool-call'; id: string; name: string; arguments: string }>
@@ -163,7 +202,13 @@ export interface DshContext {
       results: Array<{
         callId: string
         result: {
-          content: Array<{ type: string; text?: string; [key: string]: unknown }>
+          content: Array<{
+            type: string
+            text?: string
+            attachment?: ImageAttachmentRef
+            offloaded?: true
+            [key: string]: unknown
+          }>
           isError?: boolean
         }
       }>
@@ -172,6 +217,7 @@ export interface DshContext {
   attachments?: AttachmentStoreLike
   get?(key: string): unknown
   inject?(deps: readonly string[], callback: (ctx: DshContext) => void): unknown
-  effect(fn: () => (() => void) | void, label?: string): () => void
+  on?(event: string, listener: (...args: any[]) => unknown): () => void
+  effect(fn: () => (() => Promise<void> | void) | void, label?: string): () => void
   emit(event: string, ...args: unknown[]): void
 }
