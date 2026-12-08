@@ -765,7 +765,17 @@ impl Worker {
             Ok(p) => {
                 push("输入框", p.input.is_some(), String::new());
                 push("模型选择器", p.model.is_some(), p.model.as_ref().map(|m| m.1.clone()).unwrap_or_default());
-                push("发送/停止按钮", p.send.is_some() || p.stop.is_some(), String::new());
+                let (send_stop_ok, send_stop_detail) = if p.stop.is_some() {
+                    (true, "停止按钮可见（运行中）".into())
+                } else if p.send.is_some() {
+                    (true, "发送按钮可见".into())
+                } else if p.input.is_some() && p.input_value.trim().is_empty() {
+                    // Gemini hides send_button when idle with an empty composer.
+                    (true, "空闲（输入内容后显示发送按钮）".into())
+                } else {
+                    (false, "未找到发送或停止按钮".into())
+                };
+                push("发送/停止按钮", send_stop_ok, send_stop_detail);
                 push("登录状态", !p.login_needed, if p.login_needed { "需要登录".into() } else { "已登录".into() });
             }
             Err(e) => push("Gemini 主窗口", false, e.to_string()),
