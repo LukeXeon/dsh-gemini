@@ -33,7 +33,7 @@ if [[ -z "$DSH_CWD" && -d "$(dirname "$ROOT")/deepseek-harness" ]]; then
 fi
 DSH_CWD="${DSH_CWD:-$ROOT}"
 
-nohup bash -c '
+perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; exec @ARGV' -- bash -c '
   sleep 2
   if [[ -n "$1" ]]; then
     kill $1 2>/dev/null || true
@@ -41,13 +41,21 @@ nohup bash -c '
   if [[ -n "$2" ]]; then
     kill $2 2>/dev/null || true
   fi
-  sleep 1
+  for _ in $(seq 1 30); do
+    d_up="$(lsof -tiTCP:41936 -sTCP:LISTEN 2>/dev/null || true)"
+    w_up="$(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true)"
+    if [[ -z "$d_up" && -z "$w_up" ]]; then
+      break
+    fi
+    sleep 0.3
+  done
   if [[ -n "$1" ]]; then
     kill -9 $1 2>/dev/null || true
   fi
   if [[ -n "$2" ]]; then
     kill -9 $2 2>/dev/null || true
   fi
+  sleep 0.3
 
   open -g -j -a "$3" --args --background
   for _ in $(seq 1 40); do
@@ -63,10 +71,10 @@ nohup bash -c '
   fi
   cd "$6"
   if command -v pnpm >/dev/null 2>&1 && [[ -f package.json ]]; then
-    pnpm dsh web --no-open --patch "$4" </dev/null >"$5" 2>&1 &
+    exec pnpm dsh web --patch "$4" --no-open </dev/null >"$5" 2>&1
   else
-    npx --yes @deepseek-ai/dsh web --no-open --patch "$4" </dev/null >"$5" 2>&1 &
+    exec npx --yes @deepseek-ai/dsh web --patch "$4" --no-open </dev/null >"$5" 2>&1
   fi
-' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$PATCH_FILE" "$DSH_LOG" "$DSH_CWD" </dev/null >/dev/null 2>&1 &
+' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$PATCH_FILE" "$DSH_LOG" "$DSH_CWD" &
 
 echo "已安排在 2 秒后接力重启 DSH Gemini.app 与 DSH Web UI（cwd: ${DSH_CWD}，日志：${DSH_LOG}），刷新浏览器即可接续当前会话。"

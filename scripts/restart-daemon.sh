@@ -9,7 +9,7 @@ APP_PATH="${DSH_GEMINI_APP_DIR:-$HOME/Applications}/DSH Gemini.app"
 
 OLD_PIDS="$(lsof -tiTCP:41936 -sTCP:LISTEN || pgrep -f "dsh-gemini-daemon" || true)"
 
-nohup bash -c '
+perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; exec @ARGV' -- bash -c '
   sleep 2
   if [[ -n "$1" ]]; then
     kill $1 2>/dev/null || true
@@ -22,6 +22,6 @@ nohup bash -c '
     kill -9 $1 2>/dev/null || true
   fi
   open -g -j -a "$2" --args --background
-' _ "$OLD_PIDS" "$APP_PATH" </dev/null >/dev/null 2>&1 &
+' _ "$OLD_PIDS" "$APP_PATH" &
 
 echo "已安排在 2 秒后热重启 DSH Gemini.app（旧 PID: ${OLD_PIDS:-无}），DSH 会话不会中断。"
