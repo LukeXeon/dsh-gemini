@@ -4,6 +4,10 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const DEFAULT_AX_TIMEOUT_SECS: f32 = 1.5;
+const DEFAULT_TREE_DEADLINE: Duration = Duration::from_millis(3500);
 
 use accessibility_sys::*;
 use core_foundation::array::{CFArray, CFArrayRef};
@@ -199,7 +203,7 @@ pub fn prompt_trust() -> bool {
 impl El {
     pub fn app(pid: i32) -> El {
         let e = unsafe { AXUIElementCreateApplication(pid) };
-        unsafe { AXUIElementSetMessagingTimeout(e, 2.0) };
+        unsafe { AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS) };
         El(e)
     }
 
@@ -209,10 +213,13 @@ impl El {
         unsafe { AXUIElementSetMessagingTimeout(self.0, secs) };
     }
 
-    /// Wrap a +0 reference by retaining it.
+    /// Wrap a +0 reference by retaining it and clamping its IPC timeout so child nodes never
+    /// fall back to macOS's 6-second default timeout and freeze the driver thread.
     unsafe fn retain_from(r: CFTypeRef) -> El {
         CFRetain(r);
-        El(r as AXUIElementRef)
+        let e = r as AXUIElementRef;
+        AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS);
+        El(e)
     }
 
     fn copy_attr(&self, name: &str) -> Option<CFType> {
@@ -324,19 +331,31 @@ impl El {
         self.fetch().0
     }
 
-    /// Snapshot a subtree. `skip` prunes subtrees (their root is kept without children).
+    /// Snapshot a subtree with a wall-clock deadline so a stalled UI node cannot hang AX.
+    /// `skip` prunes subtrees (their root is kept without children).
     pub fn tree(&self, max_depth: usize, budget: &mut usize, skip: &dyn Fn(&Node) -> bool) -> Tree {
+        let deadline = Instant::now() + DEFAULT_TREE_DEADLINE;
+        self.tree_until(max_depth, budget, deadline, skip)
+    }
+
+    fn tree_until(
+        &self,
+        max_depth: usize,
+        budget: &mut usize,
+        deadline: Instant,
+        skip: &dyn Fn(&Node) -> bool,
+    ) -> Tree {
         let (node, kids) = self.fetch();
         *budget = budget.saturating_sub(1);
         let mut t = Tree { node, el: self.clone(), kids: vec![] };
-        if max_depth == 0 || *budget == 0 || skip(&t.node) {
+        if max_depth == 0 || *budget == 0 || Instant::now() >= deadline || skip(&t.node) {
             return t;
         }
         for k in kids {
-            if *budget == 0 {
+            if *budget == 0 || Instant::now() >= deadline {
                 break;
             }
-            t.kids.push(k.tree(max_depth - 1, budget, skip));
+            t.kids.push(k.tree_until(max_depth - 1, budget, deadline, skip));
         }
         t
     }

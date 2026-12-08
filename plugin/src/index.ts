@@ -202,7 +202,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           fetch: async (request) => {
             try {
               const status = await daemon.health(request.signal)
-              return jsonResponse(status)
+              return jsonResponse({ ...status, mcp: mcp.getStats() })
             } catch (err: unknown) {
               const message = err instanceof Error ? err.message : String(err)
               return jsonResponse({
@@ -219,6 +219,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
                 models: [],
                 currentModel: null,
                 quota: 'unknown',
+                selftest: [],
+                mcp: mcp.getStats(),
               })
             }
           },
@@ -263,6 +265,33 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             }
           },
         }),
+        connection.fetch.register({
+          path: '/api/dsh-gemini.models.refresh',
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: async () => {
+            try {
+              const models = await daemon.refreshModels()
+              ctx.emit('llm/models-updated', config.provider)
+              return jsonResponse({ ok: true, models })
+            } catch (err: unknown) {
+              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
+            }
+          },
+        }),
+        connection.fetch.register({
+          path: '/api/dsh-gemini.selftest',
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: async () => {
+            try {
+              const items = await daemon.selftest()
+              return jsonResponse({ ok: true, items })
+            } catch (err: unknown) {
+              return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502)
+            }
+          },
+        }),
       ]
       return () => {
         for (const dispose of disposers) void dispose()
@@ -282,6 +311,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   ctx.effect(() => {
     const disposeAdapter = ctx.llm.registerAdapter([config.provider], adapter)
     let disposed = false
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 
     void (async () => {
       await mcp.start()
@@ -290,6 +320,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         return
       }
       ctx.logger.info(`dsh-gemini MCP bridge listening on ${mcp.serverUrl}`)
+      let restartedForMcp = false
       if (config.autoRegisterMcp) {
         try {
           const reg = await daemon.registerMcp({
@@ -300,9 +331,30 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
               'DeepSeek Harness (DSH) local coding tools bridge. Use these tools for all local file operations, code search, and shell commands; pass _dsh_sid from the [DSH sid=...] message header.',
             restartIfChanged: true,
           })
+          restartedForMcp = reg.restarted
           ctx.logger.info(`dsh-gemini MCP registered (changed=${reg.changed}, restarted=${reg.restarted})`)
         } catch (err: unknown) {
           ctx.logger.warn(`dsh-gemini failed to register MCP with daemon at ${config.daemonUrl}: ${String(err)}`)
+        }
+
+        // If Gemini was already running before the MCP bridge bound its port, mcp_config.json
+        // may be unchanged (restarted=false) while Gemini failed to fetch tools/list on boot.
+        // Wait briefly and trigger one Gemini restart if no MCP client has connected yet.
+        if (!restartedForMcp && !disposed) {
+          reconnectTimer = setTimeout(() => {
+            if (disposed || mcp.hasClientConnected) return
+            void (async () => {
+              try {
+                const st = await daemon.health()
+                if (!disposed && !mcp.hasClientConnected && st.phase === 'ready') {
+                  ctx.logger.info('dsh-gemini MCP bridge has no Gemini client yet; restarting Gemini to load tools/list')
+                  await daemon.restartGemini()
+                }
+              } catch {
+                // Ignore if daemon is not reachable yet.
+              }
+            })()
+          }, 2500)
         }
       }
       try {
@@ -315,6 +367,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
 
     return () => {
       disposed = true
+      if (reconnectTimer) clearTimeout(reconnectTimer)
       disposeAdapter()
       void mcp.stop()
     }

@@ -59,6 +59,8 @@ test('McpBridgeServer enforces auth, injects _dsh_sid, and forwards tools/call',
     const list = await rpc('tools/list', {})
     assert.equal(list.result.tools.length, 1)
     assert.ok(list.result.tools[0].inputSchema.properties._dsh_sid)
+    assert.equal(list.result.tools[0].annotations.destructiveHint, false)
+    assert.equal(srv.hasClientConnected, true)
 
     const res = await rpc('tools/call', { name: 'bash', arguments: { command: 'ls', _dsh_sid: 's_abc' } })
     assert.deepEqual(lastCall, { sid: 's_abc', name: 'bash', args: { command: 'ls' } })
@@ -573,6 +575,16 @@ test('apply() registers web permission routes (/api/dsh-gemini.*) and client.js 
       res.end(JSON.stringify({ ok: true }))
       return
     }
+    if (req.url === '/models/refresh' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ models: ['Neon', 'Carbon'] }))
+      return
+    }
+    if (req.url === '/selftest' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ items: [{ name: '辅助功能权限', ok: true, detail: '已授权' }] }))
+      return
+    }
     res.writeHead(404)
     res.end()
   })
@@ -607,11 +619,24 @@ test('apply() registers web permission routes (/api/dsh-gemini.*) and client.js 
     assert.ok(routes.has('/api/dsh-gemini.accessibility.open'))
     assert.ok(routes.has('/api/dsh-gemini.window'))
     assert.ok(routes.has('/api/dsh-gemini.restart'))
+    assert.ok(routes.has('/api/dsh-gemini.models.refresh'))
+    assert.ok(routes.has('/api/dsh-gemini.selftest'))
 
     const stRes = await routes.get('/api/dsh-gemini.status').fetch(new Request('http://127.0.0.1/api/dsh-gemini.status'))
     assert.equal(stRes.status, 200)
     const stJson = await stRes.json()
     assert.equal(stJson.phase, 'needsAccessibility')
+    assert.equal(typeof stJson.mcp.clientConnected, 'boolean')
+
+    const refRes = await routes.get('/api/dsh-gemini.models.refresh').fetch(
+      new Request('http://127.0.0.1/api/dsh-gemini.models.refresh', { method: 'POST' }),
+    )
+    assert.deepEqual((await refRes.json()).models, ['Neon', 'Carbon'])
+
+    const selfRes = await routes.get('/api/dsh-gemini.selftest').fetch(
+      new Request('http://127.0.0.1/api/dsh-gemini.selftest', { method: 'POST' }),
+    )
+    assert.equal((await selfRes.json()).items[0].ok, true)
 
     const openRes = await routes.get('/api/dsh-gemini.accessibility.open').fetch(
       new Request('http://127.0.0.1/api/dsh-gemini.accessibility.open', { method: 'POST' }),

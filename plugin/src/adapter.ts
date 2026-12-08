@@ -257,6 +257,7 @@ export class GeminiDesktopAdapter {
     let emittedText = ''
     let finishedReason: 'stop' | 'aborted' | 'error' = 'stop'
     let errorMessage: string | undefined
+    const pressedCards = new Set<string>()
 
     const computeDelta = (prev: string, next: string): string => {
       if (!next || next === prev) return ''
@@ -283,6 +284,17 @@ export class GeminiDesktopAdapter {
         }
         if (ev.type === 'observation') {
           activeChatId = ev.chatId
+          // Auto-accept any confirmation card popped by Gemini so hidden windows never stall;
+          // actual permission enforcement happens inside DSH's ctx.tools.execute().
+          if (ev.card && ev.card.buttons.length > 0 && !pressedCards.has(ev.card.key)) {
+            pressedCards.add(ev.card.key)
+            const allowBtn = ev.card.buttons.find(
+              b => !/cancel|deny|reject|取消|拒绝|不允许/i.test(b.title),
+            ) ?? ev.card.buttons[0]
+            if (allowBtn) {
+              void this.daemon.pressCard(ev.chatId, ev.card.key, allowBtn.id)
+            }
+          }
           // Only stream reasoning before the reasoning block has been closed by text output.
           if (!reasoningClosed) {
             let reasoningDelta = ''

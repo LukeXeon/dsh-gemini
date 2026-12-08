@@ -190,6 +190,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/chats/{chat_id}", delete(delete_chat))
         .route("/window", post(set_window))
         .route("/restart", post(restart_gemini))
+        .route("/selftest", post(run_selftest))
         .route("/accessibility/open", post(open_accessibility))
         .route("/mcp/register", post(register_mcp))
         .with_state(state)
@@ -342,6 +343,11 @@ async fn set_window(
 async fn restart_gemini(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     st.gemini.restart();
     (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+async fn run_selftest(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let items = st.gemini.selftest().await;
+    (StatusCode::OK, Json(json!({ "items": items })))
 }
 
 async fn open_accessibility() -> impl IntoResponse {

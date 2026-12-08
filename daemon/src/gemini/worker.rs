@@ -127,11 +127,15 @@ impl GeminiHandle {
         std::thread::Builder::new()
             .name("gemini-driver".into())
             .spawn(move || {
+                let status = GeminiStatus {
+                    keep_hidden,
+                    ..Default::default()
+                };
                 let w = Worker {
                     d: Driver::new(),
                     rx,
                     tx: etx,
-                    status: GeminiStatus::default(),
+                    status,
                     ready: false,
                     restart_needed,
                     keep_hidden,

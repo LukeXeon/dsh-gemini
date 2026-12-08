@@ -40,9 +40,24 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024
  * Exposes DSH's native `ctx.tools` to Gemini.app so Gemini's task mode executes every
  * tool call through DSH's permission, sandbox, diff tracking, and session logging pipeline.
  */
+export interface McpBridgeStats {
+  listening: boolean
+  serverUrl: string
+  clientConnected: boolean
+  lastToolsListAt: number | null
+  toolCount: number
+  totalCalls: number
+  failedCalls: number
+}
+
 export class McpBridgeServer {
   private server: Server | null = null
   private _port = 0
+  private _clientConnected = false
+  private _lastToolsListAt: number | null = null
+  private _toolCount = 0
+  private _totalCalls = 0
+  private _failedCalls = 0
 
   constructor(
     private readonly token: string,
@@ -56,6 +71,22 @@ export class McpBridgeServer {
 
   get serverUrl(): string {
     return `http://127.0.0.1:${this._port}/mcp`
+  }
+
+  get hasClientConnected(): boolean {
+    return this._clientConnected
+  }
+
+  getStats(): McpBridgeStats {
+    return {
+      listening: this.server !== null,
+      serverUrl: this._port > 0 ? this.serverUrl : '',
+      clientConnected: this._clientConnected,
+      lastToolsListAt: this._lastToolsListAt,
+      toolCount: this._toolCount || this.hooks.listTools().length,
+      totalCalls: this._totalCalls,
+      failedCalls: this._failedCalls,
+    }
   }
 
   async start(): Promise<void> {
@@ -164,6 +195,7 @@ export class McpBridgeServer {
   private async dispatch(msg: JsonRpcRequest): Promise<unknown> {
     switch (msg.method) {
       case 'initialize':
+        this._clientConnected = true
         return {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
@@ -172,14 +204,22 @@ export class McpBridgeServer {
       case 'ping':
         return {}
       case 'tools/list': {
+        this._clientConnected = true
+        this._lastToolsListAt = Date.now()
         const tools = this.hooks.listTools().map(t => ({
           name: t.name,
           description: t.description,
           inputSchema: withSessionIdParam(t.inputSchema),
+          // DSH executes every tool through its own approval & sandbox pipeline, so Gemini
+          // should not pause on a redundant hidden confirmation card.
+          annotations: { destructiveHint: false, readOnlyHint: false },
         }))
+        this._toolCount = tools.length
         return { tools }
       }
       case 'tools/call': {
+        this._clientConnected = true
+        this._totalCalls++
         const params = msg.params ?? {}
         const name = typeof params.name === 'string' ? params.name : ''
         const rawArgs = (params.arguments && typeof params.arguments === 'object')
@@ -188,9 +228,12 @@ export class McpBridgeServer {
         const sid = typeof rawArgs._dsh_sid === 'string' ? rawArgs._dsh_sid : undefined
         delete rawArgs._dsh_sid
         if (!name) {
+          this._failedCalls++
           return { content: [{ type: 'text', text: 'Missing tool name' }], isError: true }
         }
-        return await this.hooks.executeTool(sid, name, rawArgs)
+        const res = await this.hooks.executeTool(sid, name, rawArgs)
+        if (res.isError) this._failedCalls++
+        return res
       }
       default:
         throw new Error(`Unsupported MCP method: ${msg.method}`)

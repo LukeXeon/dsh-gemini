@@ -12,6 +12,7 @@ export interface GeminiStatus {
   models: string[]
   currentModel: string | null
   quota: string
+  selftest?: Array<{ name: string; ok: boolean; detail: string }>
 }
 
 export interface ModelsResponse {
@@ -114,6 +115,28 @@ export class DaemonClient {
   async openAccessibility(): Promise<void> {
     const res = await fetch(`${this.baseUrl}/accessibility/open`, { method: 'POST' })
     if (!res.ok) throw new Error(`daemon /accessibility/open failed: HTTP ${res.status}`)
+  }
+
+  async refreshModels(): Promise<string[]> {
+    const res = await fetch(`${this.baseUrl}/models/refresh`, { method: 'POST' })
+    if (!res.ok) throw new Error(`daemon /models/refresh failed: HTTP ${res.status}`)
+    const data = await res.json() as { models?: string[] }
+    return Array.isArray(data.models) ? data.models : []
+  }
+
+  async selftest(): Promise<Array<{ name: string; ok: boolean; detail: string }>> {
+    const res = await fetch(`${this.baseUrl}/selftest`, { method: 'POST' })
+    if (!res.ok) throw new Error(`daemon /selftest failed: HTTP ${res.status}`)
+    const data = await res.json() as { items?: Array<{ name: string; ok: boolean; detail: string }> }
+    return Array.isArray(data.items) ? data.items : []
+  }
+
+  async pressCard(chatId: string, cardKey: string, buttonId: string): Promise<void> {
+    await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}/card`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cardKey, buttonId }),
+    }).catch(() => undefined)
   }
 
   async *sendTurnStream(payload: SendTurnPayload, signal?: AbortSignal): AsyncIterable<DaemonStreamEvent> {
