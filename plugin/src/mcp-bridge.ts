@@ -1,0 +1,205 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { randomUUID } from 'node:crypto'
+import type { AddressInfo } from 'node:net'
+
+export interface ActiveExecutionContext {
+  sessionId: string
+  agent: unknown
+  turn: number
+  step: number
+  signal?: AbortSignal
+}
+
+export interface McpToolSchema {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+}
+
+export interface McpBridgeHooks {
+  listTools: () => McpToolSchema[]
+  executeTool: (
+    sessionId: string | undefined,
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>
+}
+
+interface JsonRpcRequest {
+  jsonrpc: '2.0'
+  id?: string | number | null
+  method: string
+  params?: Record<string, unknown>
+}
+
+const PROTOCOL_VERSION = '2025-03-26'
+
+/**
+ * Lightweight Streamable HTTP MCP Server embedded directly in the DSH plugin process.
+ * Exposes DSH's native `ctx.tools` to Gemini.app so Gemini's task mode executes every
+ * tool call through DSH's permission, sandbox, diff tracking, and session logging pipeline.
+ */
+export class McpBridgeServer {
+  private server: Server | null = null
+  private _port = 0
+
+  constructor(
+    private readonly token: string,
+    private readonly hooks: McpBridgeHooks,
+    private readonly desiredPort = 0,
+  ) {}
+
+  get port(): number {
+    return this._port
+  }
+
+  get serverUrl(): string {
+    return `http://127.0.0.1:${this._port}/mcp`
+  }
+
+  async start(): Promise<void> {
+    if (this.server) return
+    const srv = createServer((req, res) => {
+      void this.handleHttp(req, res)
+    })
+    await new Promise<void>((resolve, reject) => {
+      srv.once('error', reject)
+      srv.listen(this.desiredPort, '127.0.0.1', () => {
+        srv.off('error', reject)
+        const addr = srv.address() as AddressInfo
+        this._port = addr.port
+        resolve()
+      })
+    })
+    this.server = srv
+  }
+
+  async stop(): Promise<void> {
+    const srv = this.server
+    this.server = null
+    if (!srv) return
+    await new Promise<void>(resolve => srv.close(() => resolve()))
+  }
+
+  private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const auth = req.headers.authorization ?? ''
+    if (auth !== `Bearer ${this.token}`) {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'unauthorized' }))
+      return
+    }
+
+    if (req.url !== '/mcp') {
+      res.writeHead(404)
+      res.end()
+      return
+    }
+
+    if (req.method === 'DELETE' || req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+
+    if (req.method !== 'POST') {
+      res.writeHead(405)
+      res.end()
+      return
+    }
+
+    let body = ''
+    for await (const chunk of req) {
+      body += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+    }
+
+    let msg: JsonRpcRequest
+    try {
+      msg = JSON.parse(body) as JsonRpcRequest
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }))
+      return
+    }
+
+    // Notifications (no id) require HTTP 202 with empty body.
+    if (msg.id === undefined) {
+      res.writeHead(202)
+      res.end()
+      return
+    }
+
+    const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
+    try {
+      const result = await this.dispatch(msg)
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'mcp-session-id': sessionHeader,
+      })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err)
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'mcp-session-id': sessionHeader,
+      })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32603, message },
+      }))
+    }
+  }
+
+  private async dispatch(msg: JsonRpcRequest): Promise<unknown> {
+    switch (msg.method) {
+      case 'initialize':
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'dsh-gemini-bridge', version: '0.1.0' },
+        }
+      case 'ping':
+        return {}
+      case 'tools/list': {
+        const tools = this.hooks.listTools().map(t => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: withSessionIdParam(t.inputSchema),
+        }))
+        return { tools }
+      }
+      case 'tools/call': {
+        const params = msg.params ?? {}
+        const name = typeof params.name === 'string' ? params.name : ''
+        const rawArgs = (params.arguments && typeof params.arguments === 'object')
+          ? { ...(params.arguments as Record<string, unknown>) }
+          : {}
+        const sid = typeof rawArgs._dsh_sid === 'string' ? rawArgs._dsh_sid : undefined
+        delete rawArgs._dsh_sid
+        if (!name) {
+          return { content: [{ type: 'text', text: 'Missing tool name' }], isError: true }
+        }
+        return await this.hooks.executeTool(sid, name, rawArgs)
+      }
+      default:
+        throw new Error(`Unsupported MCP method: ${msg.method}`)
+    }
+  }
+}
+
+function withSessionIdParam(schema: Record<string, unknown>): Record<string, unknown> {
+  const properties = (schema.properties && typeof schema.properties === 'object')
+    ? { ...(schema.properties as Record<string, unknown>) }
+    : {}
+  if (!('_dsh_sid' in properties)) {
+    properties._dsh_sid = {
+      type: 'string',
+      description: 'Optional DSH session ID from the [DSH sid=...] message header (pass when running multiple sessions concurrently).',
+    }
+  }
+  return {
+    type: 'object',
+    ...schema,
+    properties,
+  }
+}

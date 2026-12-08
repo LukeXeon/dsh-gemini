@@ -1,0 +1,5 @@
+daemon/target/
+plugin/node_modules/
+plugin/dist/
+.DS_Store
+*.log

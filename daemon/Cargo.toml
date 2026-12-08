@@ -1,0 +1,41 @@
+[package]
+name = "dsh-gemini-daemon"
+version = "0.1.0"
+description = "Local macOS Accessibility daemon driving Gemini.app task mode for DeepSeek Harness (dsh)"
+edition = "2021"
+rust-version = "1.85"
+
+[[bin]]
+name = "dsh-gemini-daemon"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+futures-util = "0.3"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+plist = "1"
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+dirs = "6"
+parking_lot = "0.12"
+libc = "0.2"
+
+accessibility-sys = "0.2"
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSURL", "NSError", "NSDate", "NSData"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "bitflags", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem"] }
+
+[profile.release]
+codegen-units = 4
+lto = "thin"
+opt-level = 3
+strip = "debuginfo"

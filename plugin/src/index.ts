@@ -1,0 +1,222 @@
+import { randomBytes, randomUUID } from 'node:crypto'
+import type { AttachmentStoreLike, CommandServiceLike, DshContext } from './dsh-types.js'
+import { DaemonClient } from './daemon-client.js'
+import { McpBridgeServer, type McpToolSchema } from './mcp-bridge.js'
+import { GeminiDesktopAdapter } from './adapter.js'
+
+export const name = 'dsh-gemini'
+export const inject = ['llm', 'agents', 'tools'] as const
+
+export interface PluginConfig {
+  /** Base URL of the local Rust dsh-gemini-daemon. */
+  daemonUrl?: string
+  /** Provider route key exposed to DSH's model selector. */
+  provider?: string
+  /** Server name written into ~/.gemini/config/mcp_config.json (separate from gcode). */
+  mcpServerName?: string
+  /** Fixed port for the local MCP bridge (0 = ephemeral, fixed avoids unnecessary Gemini restarts). */
+  mcpPort?: number
+  /** Stable bearer token for MCP auth (auto-generated if omitted). */
+  mcpToken?: string
+  /** Whether to automatically register the MCP server in ~/.gemini/config/mcp_config.json on startup. */
+  autoRegisterMcp?: boolean
+}
+
+interface ActiveRun {
+  sessionId: string
+  signal?: AbortSignal
+}
+
+export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
+  const config = {
+    daemonUrl: rawConfig.daemonUrl ?? 'http://127.0.0.1:41936',
+    provider: rawConfig.provider ?? 'gemini-desktop',
+    mcpServerName: rawConfig.mcpServerName ?? 'dsh',
+    mcpPort: rawConfig.mcpPort ?? 41937,
+    mcpToken: rawConfig.mcpToken ?? '',
+    autoRegisterMcp: rawConfig.autoRegisterMcp ?? true,
+  }
+
+  const daemon = new DaemonClient(config.daemonUrl.replace(/\/+$/, ''))
+  const token = config.mcpToken || randomBytes(24).toString('hex')
+  const activeRuns = new Map<string, ActiveRun>()
+
+  const activeRegistry = {
+    enter(sessionId: string, signal?: AbortSignal): () => void {
+      activeRuns.set(sessionId, { sessionId, signal })
+      return () => {
+        activeRuns.delete(sessionId)
+      }
+    },
+  }
+
+  const mcp = new McpBridgeServer(
+    token,
+    {
+      listTools(): McpToolSchema[] {
+        try {
+          const all = ctx.tools.getAll()
+          return all.map((def) => ({
+            name: def.name,
+            description: def.description,
+            inputSchema: structuredClone(def.parameters),
+          }))
+        } catch {
+          return []
+        }
+      },
+      async executeTool(sid, toolName, args) {
+        // Resolve the target DSH Agent: explicit _dsh_sid first, fallback to sole active Gemini run.
+        let run = sid ? activeRuns.get(sid) : undefined
+        if (!run && activeRuns.size === 1) {
+          run = activeRuns.values().next().value
+        }
+        const sessionId = run?.sessionId ?? sid
+        const agent = sessionId ? ctx.agents.get(sessionId) : undefined
+        const boundary = agent ? ctx.agents.turnBoundaryOf(agent.session) : undefined
+        const callId = `gemini-mcp-${randomUUID()}`
+        const signal = run?.signal ?? new AbortController().signal
+
+        const batch = await ctx.tools.execute({
+          calls: [{
+            type: 'tool-call',
+            id: callId,
+            name: toolName,
+            arguments: JSON.stringify(args),
+          }],
+          signal,
+          ...(agent ? { agent } : {}),
+          ...(agent && boundary && boundary.turn > 0
+            ? { log: { turn: boundary.turn, step: Math.max(1, boundary.step) } }
+            : {}),
+        })
+
+        const first = batch.results[0]?.result
+        if (!first) {
+          return { content: [{ type: 'text', text: 'Tool returned no result' }], isError: true }
+        }
+        const texts = first.content
+          .map((block) => {
+            if (block.type === 'text' && typeof block.text === 'string') return block.text
+            return JSON.stringify(block)
+          })
+          .join('\n')
+        return {
+          content: [{ type: 'text', text: texts || '(empty output)' }],
+          isError: Boolean(first.isError),
+        }
+      },
+    },
+    config.mcpPort,
+  )
+
+  let attachmentsRef: AttachmentStoreLike | undefined
+  if (ctx.inject) {
+    ctx.inject(['attachments'], (attCtx) => {
+      attachmentsRef = attCtx.attachments
+    })
+  } else {
+    attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
+  }
+  const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
+
+  const adapter = new GeminiDesktopAdapter(daemon, activeRegistry, getAttachments, config.mcpServerName)
+
+  const registerGeminiCommand = (commands: CommandServiceLike) => {
+    ctx.effect(() => commands.register({
+      name: 'gemini',
+      description: '显示/隐藏 Gemini.app 窗口，查看状态或重启（show | hide | toggle | status | restart）',
+      input: { hint: '[show|hide|toggle|status|restart]' },
+      async handler({ rawInput, signal }) {
+        const sub = rawInput.trim().toLowerCase() || 'toggle'
+        try {
+          if (sub === 'show') {
+            await daemon.setWindow(true)
+            return { kind: 'success', text: '已显示 Gemini.app 窗口。' }
+          }
+          if (sub === 'hide') {
+            await daemon.setWindow(false)
+            return { kind: 'success', text: '已隐藏 Gemini.app 窗口（停放至右下角 1px）。' }
+          }
+          if (sub === 'toggle') {
+            const st = await daemon.health(signal)
+            const nextShow = !st.showWindow
+            await daemon.setWindow(nextShow)
+            return {
+              kind: 'success',
+              text: nextShow ? '已显示 Gemini.app 窗口。' : '已隐藏 Gemini.app 窗口（停放至右下角 1px）。',
+            }
+          }
+          if (sub === 'status') {
+            const st = await daemon.health(signal)
+            const lines = [
+              `阶段: ${st.phase}${st.message ? `（${st.message}）` : ''}`,
+              `窗口: ${st.showWindow ? '已显示' : '已隐藏（1px 防闪烁停放）'}`,
+              `当前模型: ${st.currentModel ?? '未知'}`,
+              `可用模型: ${st.models.length ? st.models.join(', ') : '暂无'}`,
+            ]
+            return { kind: 'success', text: lines.join('\n') }
+          }
+          if (sub === 'restart') {
+            await daemon.restartGemini()
+            return { kind: 'success', text: '已触发 Gemini.app 重启（重新加载 MCP 工具列表）。' }
+          }
+          return { kind: 'error', text: `未知子命令 "${sub}"，可用：show | hide | toggle | status | restart` }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return { kind: 'error', text: `操作 Gemini 失败：${msg}` }
+        }
+      },
+    }), 'dsh-gemini.command()')
+  }
+
+  if (ctx.inject) {
+    ctx.inject(['commands'], (cmdCtx) => {
+      if (cmdCtx.commands) registerGeminiCommand(cmdCtx.commands)
+    })
+  } else {
+    const commands = ctx.commands ?? (ctx.get?.('commands') as CommandServiceLike | undefined)
+    if (commands) registerGeminiCommand(commands)
+  }
+
+  ctx.effect(() => {
+    const disposeAdapter = ctx.llm.registerAdapter([config.provider], adapter)
+    let disposed = false
+
+    void (async () => {
+      await mcp.start()
+      if (disposed) {
+        await mcp.stop()
+        return
+      }
+      ctx.logger.info(`dsh-gemini MCP bridge listening on ${mcp.serverUrl}`)
+      if (config.autoRegisterMcp) {
+        try {
+          const reg = await daemon.registerMcp({
+            serverName: config.mcpServerName,
+            serverUrl: mcp.serverUrl,
+            token,
+            description:
+              'DeepSeek Harness (DSH) local coding tools bridge. Use these tools for all local file operations, code search, and shell commands; pass _dsh_sid from the [DSH sid=...] message header.',
+            restartIfChanged: true,
+          })
+          ctx.logger.info(`dsh-gemini MCP registered (changed=${reg.changed}, restarted=${reg.restarted})`)
+        } catch (err: unknown) {
+          ctx.logger.warn(`dsh-gemini failed to register MCP with daemon at ${config.daemonUrl}: ${String(err)}`)
+        }
+      }
+      try {
+        await adapter.listModels(config.provider)
+        ctx.emit('llm/models-updated', config.provider)
+      } catch {
+        // Daemon may still be bootstrapping Gemini.app.
+      }
+    })()
+
+    return () => {
+      disposed = true
+      disposeAdapter()
+      void mcp.stop()
+    }
+  }, 'dsh-gemini.lifecycle()')
+}

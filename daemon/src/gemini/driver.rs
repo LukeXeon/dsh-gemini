@@ -1,0 +1,590 @@
+//! Operations on the Gemini UI. Everything here is synchronous and runs on the driver thread.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
+use objc2_foundation::{NSArray, NSData, NSString};
+
+use super::app;
+use super::ax::{El, Tree};
+use super::strings::GeminiStrings;
+use super::ui::{self, ids, ChatPane, Row, Selectors, SidebarEntry};
+
+pub struct Driver {
+    pub app_path: Option<PathBuf>,
+    pub sel: Option<Selectors>,
+    pid: Option<i32>,
+    app_el: Option<El>,
+}
+
+fn sleep_ms(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Poll `f` every `step` until it returns Some or `timeout` elapses.
+pub fn wait_for<T>(timeout: Duration, step: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::sleep(step);
+    }
+}
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn image_uti(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "jpg" | "jpeg" => "public.jpeg",
+        "gif" => "com.compuserve.gif",
+        "webp" => "org.webmproject.webp",
+        _ => "public.png",
+    }
+}
+
+impl Driver {
+    pub fn new() -> Driver {
+        Driver { app_path: app::app_path(), sel: None, pid: None, app_el: None }
+    }
+
+    pub fn sel(&self) -> Result<&Selectors> {
+        self.sel.as_ref().ok_or_else(|| anyhow!("尚未识别 Gemini 的界面语言"))
+    }
+
+    /// (Re)attach to the running Gemini process. Returns false when it isn't running.
+    pub fn attach(&mut self) -> bool {
+        match app::pid() {
+            Some(pid) => {
+                if self.pid != Some(pid) {
+                    self.pid = Some(pid);
+                    self.app_el = Some(El::app(pid));
+                }
+                true
+            }
+            None => {
+                self.pid = None;
+                self.app_el = None;
+                false
+            }
+        }
+    }
+
+    pub fn app_el(&self) -> Result<&El> {
+        self.app_el.as_ref().ok_or_else(|| anyhow!("Gemini 没有运行"))
+    }
+
+    pub fn main_window(&self) -> Option<El> {
+        let app = self.app_el.as_ref()?;
+        let wins = app.windows();
+        let mut fallback = None;
+        for w in wins {
+            let n = w.node();
+            if n.subrole == "AXStandardWindow" && n.title.starts_with("Gemini") {
+                return Some(w);
+            }
+            if fallback.is_none() && n.subrole == "AXStandardWindow" {
+                fallback = Some(w);
+            }
+        }
+        fallback
+    }
+
+    pub fn window_title(&self) -> Option<String> {
+        self.main_window().map(|w| w.node().title)
+    }
+
+    /// Identify the UI language. Prefers the system preference, verified against the live menu bar.
+    pub fn load_selectors(&mut self) -> Result<()> {
+        let app_path = self.app_path.clone().context("没有找到 Gemini.app")?;
+        let menu_titles = self.menu_item_titles();
+        let mut strings = GeminiStrings::detect(&app_path).context("无法读取 Gemini 的本地化字符串")?;
+        let ok = strings.get("MENU_NEXT_MODEL").map(|t| menu_titles.iter().any(|m| m == t)).unwrap_or(false);
+        if !ok && !menu_titles.is_empty() {
+            if let Some(s) = GeminiStrings::detect_by_observation(&app_path, "MENU_NEXT_MODEL", &menu_titles) {
+                strings = s;
+            }
+        }
+        log::info!("Gemini UI language: {}", strings.lang);
+        self.sel = Some(Selectors::new(strings));
+        Ok(())
+    }
+
+    fn menu_items(&self) -> Vec<(String, El)> {
+        let mut out = Vec::new();
+        let Some(app) = self.app_el.as_ref() else { return out };
+        let Some(bar) = app.el_attr("AXMenuBar") else { return out };
+        for top in bar.children() {
+            for menu in top.children() {
+                for item in menu.children() {
+                    let t = item.str_attr("AXTitle").unwrap_or_default();
+                    if !t.is_empty() {
+                        out.push((t, item));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn menu_item_titles(&self) -> Vec<String> {
+        self.menu_items().into_iter().map(|(t, _)| t).collect()
+    }
+
+    pub fn press_menu(&self, title: &str) -> Result<()> {
+        let item = self
+            .menu_items()
+            .into_iter()
+            .find(|(t, _)| t == title)
+            .map(|(_, e)| e)
+            .ok_or_else(|| anyhow!("找不到菜单项“{title}”"))?;
+        item.press().map_err(|e| anyhow!("点击菜单项“{title}”失败（AX 错误 {e}）"))
+    }
+
+    /// Snapshot of the main window without transcript/sidebar rows.
+    pub fn pane_tree(&self) -> Option<Tree> {
+        let w = self.main_window()?;
+        let mut budget = 900;
+        Some(w.tree(30, &mut budget, &|n| n.role == "AXRow" || n.role == "AXOutline"))
+    }
+
+    pub fn pane(&self) -> Result<ChatPane> {
+        let sel = self.sel()?;
+        let t = self.pane_tree().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
+        Ok(ui::parse_pane(sel, &t))
+    }
+
+    pub fn sidebar(&self) -> Vec<SidebarEntry> {
+        let (Some(sel), Some(w)) = (self.sel.as_ref(), self.main_window()) else { return vec![] };
+        // Locate the outline without descending into the chat pane.
+        let mut budget = 400;
+        let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
+        let Some(outline) = shallow.find(&|n| n.role == "AXOutline") else { return vec![] };
+        let mut budget = 1500;
+        let full = outline.el.tree(6, &mut budget, &|_| false);
+        ui::parse_sidebar(sel, &full)
+    }
+
+    pub fn selected_chat(&self) -> Option<String> {
+        self.sidebar().into_iter().find(|e| e.selected).map(|e| e.chat_id)
+    }
+
+    /// Parse the last `n` rows of the transcript.
+    pub fn transcript(&self, n: usize) -> Result<Vec<Row>> {
+        let pane = self.pane()?;
+        self.transcript_from(&pane, n)
+    }
+
+    pub fn transcript_from(&self, pane: &ChatPane, n: usize) -> Result<Vec<Row>> {
+        let trees = self.transcript_trees_from(pane, n);
+        Ok(ui::parse_rows(self.sel()?, &trees))
+    }
+
+    fn transcript_trees_from(&self, pane: &ChatPane, n: usize) -> Vec<Tree> {
+        let Some(table) = pane.transcript_table.as_ref() else { return vec![] };
+        let rows: Vec<El> = table.children().into_iter().filter(|r| r.str_attr("AXRole").as_deref() == Some("AXRow")).collect();
+        let start = rows.len().saturating_sub(n);
+        let mut trees = Vec::new();
+        for r in &rows[start..] {
+            let mut budget = 600;
+            trees.push(r.tree(18, &mut budget, &|_| false));
+        }
+        trees
+    }
+
+    pub fn press_new_chat(&self) -> Result<()> {
+        let sel = self.sel()?;
+        // Prefer the sidebar button (works while hidden); fall back to the File menu.
+        let pane = self.pane_tree().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
+        let btn = pane.find(&|n| n.role == "AXButton" && sel.new_chat.contains(&n.desc));
+        match btn {
+            Some(b) => b.el.press().map_err(|e| anyhow!("点击“发起新对话”失败（AX 错误 {e}）"))?,
+            None => self.press_menu(&sel.menu_new_chat)?,
+        }
+        // Zero state shows the Chat/Task toggle; right after launch Gemini needs several
+        // seconds to load the account before it appears.
+        wait_for(Duration::from_secs(25), Duration::from_millis(150), || {
+            self.pane().ok().filter(|p| p.mode_task.is_some() && p.input.is_some()).map(|_| ())
+        })
+        .ok_or_else(|| anyhow!("新对话界面没有出现（找不到“对话/任务”切换）。请确认 Gemini 已登录，且账号可以使用任务模式。"))
+    }
+
+    pub fn ensure_task_mode(&self) -> Result<()> {
+        let pane = self.pane()?;
+        let (btn, selected) = pane.mode_task.ok_or_else(|| anyhow!("找不到“任务”模式按钮，当前账号可能无法使用任务模式"))?;
+        if selected {
+            return Ok(());
+        }
+        btn.press().map_err(|e| anyhow!("切换到任务模式失败（AX 错误 {e}）"))?;
+        wait_for(Duration::from_secs(3), Duration::from_millis(100), || {
+            self.pane().ok().and_then(|p| p.mode_task).filter(|(_, s)| *s).map(|_| ())
+        })
+        .ok_or_else(|| anyhow!("切换到任务模式后没有生效"))
+    }
+
+    pub fn current_model(&self) -> Option<String> {
+        self.pane().ok()?.model.map(|(_, m)| m)
+    }
+
+    pub fn select_model(&self, want: &str) -> Result<String> {
+        let sel = self.sel()?;
+        let mut cur = self.current_model().ok_or_else(|| anyhow!("找不到模型选择器"))?;
+        if cur == want {
+            return Ok(cur);
+        }
+        let first = cur.clone();
+        for _ in 0..12 {
+            self.press_menu(&sel.menu_next_model)?;
+            let prev = cur.clone();
+            cur = wait_for(Duration::from_millis(1500), Duration::from_millis(80), || {
+                self.current_model().filter(|m| *m != prev)
+            })
+            .unwrap_or_else(|| prev.clone());
+            if cur == want {
+                return Ok(cur);
+            }
+            if cur == first {
+                break;
+            }
+        }
+        bail!("Gemini 里没有名为“{want}”的模型（当前为“{cur}”）")
+    }
+
+    /// Cycle through the model list in task mode and return all names (leaves selection unchanged).
+    pub fn list_models(&self) -> Result<Vec<String>> {
+        let sel = self.sel()?;
+        let first = self.current_model().ok_or_else(|| anyhow!("找不到模型选择器"))?;
+        let mut names = vec![first.clone()];
+        let mut cur = first.clone();
+        for _ in 0..12 {
+            self.press_menu(&sel.menu_next_model)?;
+            let prev = cur.clone();
+            cur = match wait_for(Duration::from_millis(1500), Duration::from_millis(80), || {
+                self.current_model().filter(|m| *m != prev)
+            }) {
+                Some(m) => m,
+                None => break,
+            };
+            if cur == first {
+                break;
+            }
+            if !names.contains(&cur) {
+                names.push(cur.clone());
+            }
+        }
+        // Make sure we end on the original model.
+        if cur != first {
+            let _ = self.select_model(&first);
+        }
+        Ok(names)
+    }
+
+    fn find_paste_menu_item(&self) -> Option<El> {
+        let app = self.app_el.as_ref()?;
+        let bar = app.el_attr("AXMenuBar")?;
+        let mut by_title = None;
+        for top in bar.children() {
+            for menu in top.children() {
+                for item in menu.children() {
+                    let cmd = item.str_attr("AXMenuItemCmdChar").unwrap_or_default();
+                    let mods = item.num_attr("AXMenuItemCmdModifiers").map(|n| n as i64).unwrap_or(-1);
+                    if cmd.eq_ignore_ascii_case("v") && mods == 0 {
+                        return Some(item);
+                    }
+                    if by_title.is_none() {
+                        let t = item.str_attr("AXTitle").unwrap_or_default();
+                        if matches!(t.as_str(), "Paste" | "粘贴" | "貼上") {
+                            by_title = Some(item);
+                        }
+                    }
+                }
+            }
+        }
+        by_title
+    }
+
+    /// Best-effort: paste local image files into Gemini's composer via NSPasteboard + Edit->Paste,
+    /// restoring the user's previous clipboard contents afterwards.
+    fn paste_images(&self, input: &El, images: &[PathBuf]) {
+        if images.is_empty() {
+            return;
+        }
+        let Some(paste_item) = self.find_paste_menu_item() else {
+            log::warn!("找不到 Gemini 的“粘贴”菜单项，跳过图片粘贴");
+            return;
+        };
+        let pb = NSPasteboard::generalPasteboard();
+        // Snapshot current pasteboard items so we can restore them afterwards.
+        let backup: Vec<Vec<(String, Vec<u8>)>> = pb
+            .pasteboardItems()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        item.types()
+                            .iter()
+                            .filter_map(|ty| {
+                                let data = item.dataForType(&ty)?;
+                                Some((ty.to_string(), data.to_vec()))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for path in images {
+            let Ok(bytes) = std::fs::read(path) else {
+                log::warn!("读取待粘贴图片失败：{}", path.display());
+                continue;
+            };
+            let uti = image_uti(path);
+            pb.clearContents();
+            let ns_type = NSString::from_str(uti);
+            let ns_data = NSData::with_bytes(&bytes);
+            pb.setData_forType(Some(&ns_data), &ns_type);
+            let _ = input.set_bool("AXFocused", true);
+            sleep_ms(60);
+            if let Err(e) = paste_item.press() {
+                log::warn!("粘贴图片到 Gemini 失败（AX 错误 {e}）：{}", path.display());
+            } else {
+                sleep_ms(350);
+            }
+        }
+
+        // Restore previous clipboard contents.
+        pb.clearContents();
+        if !backup.is_empty() {
+            let mut restored: Vec<objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                Vec::with_capacity(backup.len());
+            for entries in backup {
+                if entries.is_empty() {
+                    continue;
+                }
+                let item = NSPasteboardItem::new();
+                for (ty, bytes) in entries {
+                    let ns_type = NSString::from_str(&ty);
+                    let ns_data = NSData::with_bytes(&bytes);
+                    let _ = item.setData_forType(&ns_data, &ns_type);
+                }
+                restored.push(ProtocolObject::from_retained(item));
+            }
+            if !restored.is_empty() {
+                let arr = NSArray::from_retained_slice(&restored);
+                let _ = pb.writeObjects(&arr);
+            }
+        }
+    }
+
+    /// Put `text` (and optional `images`) in the composer and submit it.
+    pub fn type_and_send(&self, text: &str, images: &[PathBuf]) -> Result<()> {
+        let pane = self.pane()?;
+        let input = pane.input.ok_or_else(|| anyhow!("找不到 Gemini 的输入框"))?;
+        if pane.stop.is_some() {
+            bail!("Gemini 正在回答上一条消息，无法发送");
+        }
+        let _ = input.set_bool("AXFocused", true);
+        if !images.is_empty() {
+            self.paste_images(&input, images);
+        }
+        input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
+        let want = norm(text);
+        wait_for(Duration::from_secs(3), Duration::from_millis(80), || {
+            let p = self.pane().ok()?;
+            (norm(&p.input_value) == want).then_some(())
+        })
+        .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
+        let send_wait = if images.is_empty() { Duration::from_secs(4) } else { Duration::from_secs(15) };
+        let send = wait_for(send_wait, Duration::from_millis(100), || {
+            self.pane().ok()?.send.filter(|(_, enabled)| *enabled).map(|(e, _)| e)
+        })
+        .ok_or_else(|| anyhow!("发送按钮不可用"))?;
+        send.press().map_err(|e| anyhow!("点击发送失败（AX 错误 {e}）"))?;
+        // Accepted once the composer clears or the stop button appears.
+        wait_for(Duration::from_secs(8), Duration::from_millis(120), || {
+            let p = self.pane().ok()?;
+            (p.stop.is_some() || p.input_value.trim().is_empty()).then_some(())
+        })
+        .ok_or_else(|| anyhow!("消息似乎没有发出去（输入框没有清空）"))
+    }
+
+    /// Start a new task-mode chat with `text`; returns the new chat id.
+    pub fn new_task(&self, text: &str, images: &[PathBuf], model: Option<&str>) -> Result<String> {
+        let before: HashSet<String> = self.sidebar().into_iter().map(|e| e.chat_id).collect();
+        self.press_new_chat()?;
+        self.ensure_task_mode()?;
+        if let Some(m) = model {
+            self.select_model(m)?;
+        }
+        self.type_and_send(text, images)?;
+        wait_for(Duration::from_secs(20), Duration::from_millis(250), || {
+            let entries = self.sidebar();
+            entries
+                .iter()
+                .find(|e| e.selected && !before.contains(&e.chat_id))
+                .or_else(|| entries.iter().find(|e| !before.contains(&e.chat_id)))
+                .map(|e| e.chat_id.clone())
+        })
+        .ok_or_else(|| anyhow!("消息已发送，但没有在 Gemini 侧栏里找到新对话"))
+    }
+
+    /// Show `chat_id` in the main window.
+    pub fn open_chat(&self, chat_id: &str) -> Result<()> {
+        if self.selected_chat().as_deref() == Some(chat_id) {
+            return Ok(());
+        }
+        // Clicking the sidebar row is fastest when the row is loaded.
+        let mut opened = false;
+        if let Some(w) = self.main_window() {
+            let mut budget = 400;
+            let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
+            if let Some(outline) = shallow.find(&|n| n.role == "AXOutline") {
+                let mut b2 = 1500;
+                let full = outline.el.tree(6, &mut b2, &|_| false);
+                let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
+                if let Some(btn) = full.by_id(&id) {
+                    opened = btn.el.press().is_ok();
+                }
+            }
+        }
+        if !opened {
+            app::open_url_background(&format!("googlegemini://conversation/{chat_id}")).map_err(|e| anyhow!(e))?;
+        }
+        wait_for(Duration::from_secs(8), Duration::from_millis(150), || {
+            (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
+        })
+        .ok_or_else(|| anyhow!("无法在 Gemini 中打开对话 {chat_id}"))?;
+        // Let the transcript render.
+        sleep_ms(250);
+        Ok(())
+    }
+
+    pub fn send_in_chat(&self, chat_id: &str, text: &str, images: &[PathBuf], model: Option<&str>) -> Result<()> {
+        self.open_chat(chat_id)?;
+        if let Some(m) = model {
+            if self.current_model().as_deref() != Some(m) {
+                // Model switching inside an existing chat is best effort.
+                let _ = self.select_model(m);
+            }
+        }
+        self.type_and_send(text, images)
+    }
+
+    pub fn stop(&self, chat_id: &str) -> Result<()> {
+        self.open_chat(chat_id)?;
+        let pane = self.pane()?;
+        match pane.stop {
+            Some(b) => b.press().map_err(|e| anyhow!("点击停止失败（AX 错误 {e}）")),
+            None => Ok(()),
+        }
+    }
+
+    /// Press a button on the confirmation card whose key matches `card_key` (or the only card).
+    pub fn press_card(&self, chat_id: &str, card_key: &str, button_id: &str) -> Result<()> {
+        self.open_chat(chat_id)?;
+        let sel = self.sel()?;
+        let pane = self.pane()?;
+        // The card lives in the last assistant row; the final row is usually the disclaimer.
+        let trees = self.transcript_trees_from(&pane, 3);
+        for t in trees.iter().rev() {
+            let groups = t.all(&|n| n.role == "AXGroup");
+            for g in groups {
+                let has_btn = g.find(&|n| n.id == button_id).is_some();
+                if !has_btn {
+                    continue;
+                }
+                if let Some(card) = ui::parse_card(sel, g) {
+                    if card_key.is_empty() || card.key() == card_key {
+                        let b = g.by_id(button_id).unwrap();
+                        return b.el.press().map_err(|e| anyhow!("点击确认卡按钮失败（AX 错误 {e}）"));
+                    }
+                }
+            }
+        }
+        bail!("确认卡已经不存在（可能已被处理或已超时）")
+    }
+
+    pub fn delete_chat(&self, chat_id: &str) -> Result<()> {
+        let sel = self.sel()?;
+        let w = self.main_window().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
+        let mut budget = 400;
+        let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
+        let outline = shallow.find(&|n| n.role == "AXOutline").ok_or_else(|| anyhow!("找不到 Gemini 侧栏"))?;
+        let mut b2 = 1500;
+        let full = outline.el.tree(6, &mut b2, &|_| false);
+        let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
+        let btn = full.by_id(&id).ok_or_else(|| anyhow!("侧栏里找不到这个对话（可能已删除）"))?.el.clone();
+        // AXShowMenu blocks until the menu closes; a short timeout lets us reach the menu.
+        btn.set_timeout(0.3);
+        let _ = btn.perform("AXShowMenu");
+        btn.set_timeout(2.0);
+        let item = wait_for(Duration::from_secs(2), Duration::from_millis(80), || {
+            let mut budget = 60;
+            let t = btn.tree(3, &mut budget, &|_| false);
+            if let Some(m) = t.find(&|n| n.role == "AXMenuItem" && n.title == sel.menu_delete) {
+                return Some(m.el.clone());
+            }
+            // Fallback: some macOS/SwiftUI builds attach the context AXMenu to the outline or window.
+            for root in [&outline.el, &w] {
+                for child in root.children() {
+                    if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
+                        let mut b = 60;
+                        let mt = child.tree(3, &mut b, &|_| false);
+                        if let Some(m) = mt.find(&|n| n.role == "AXMenuItem" && n.title == sel.menu_delete) {
+                            return Some(m.el.clone());
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .ok_or_else(|| {
+            // Best-effort close any stray menu so it doesn't linger in Gemini.
+            for child in btn.children() {
+                if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
+                    let _ = child.perform("AXCancel");
+                }
+            }
+            anyhow!("没有出现对话的右键菜单")
+        })?;
+        item.press().map_err(|e| anyhow!("点击“删除”失败（AX 错误 {e}）"))?;
+        let confirm = wait_for(Duration::from_secs(3), Duration::from_millis(100), || {
+            let w = self.main_window()?;
+            let mut budget = 400;
+            let t = w.tree(8, &mut budget, &|n| n.role == "AXRow" || n.role == "AXOutline" || n.role == "AXScrollArea");
+            let sheet = t.find(&|n| n.role == "AXSheet")?;
+            sheet
+                .by_id(ids::SHEET_CONFIRM)
+                .or_else(|| sheet.find(&|n| n.role == "AXButton" && n.title == sel.menu_delete))
+                .map(|b| b.el.clone())
+        })
+        .ok_or_else(|| anyhow!("没有出现删除确认框"))?;
+        confirm.press().map_err(|e| anyhow!("确认删除失败（AX 错误 {e}）"))?;
+        wait_for(Duration::from_secs(4), Duration::from_millis(150), || {
+            (!self.sidebar().iter().any(|e| e.chat_id == chat_id)).then_some(())
+        })
+        .ok_or_else(|| anyhow!("删除后对话仍在侧栏中"))
+    }
+
+    /// Read a whole conversation (for importing). Returns rows in order.
+    pub fn read_chat(&self, chat_id: &str) -> Result<Vec<Row>> {
+        self.open_chat(chat_id)?;
+        sleep_ms(400);
+        self.transcript(400)
+    }
+}
+
+impl Default for Driver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
