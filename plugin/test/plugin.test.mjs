@@ -8,6 +8,7 @@ import { DaemonClient } from '../dist/daemon-client.js'
 import { ensureDaemonRunning } from '../dist/daemon-launcher.js'
 import { GeminiDesktopAdapter, TurnBridgeRegistry, computeMarkdownDelta } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
+import { TokenUsageTracker } from '../dist/tokenizer.js'
 
 test('dist output only imports node builtins, relative modules, or declared dependencies', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
@@ -1122,10 +1123,11 @@ test('computeMarkdownDelta handles AX code-widget fence reflows and post-tool bu
   assert.equal(r2.nextBaseline, postTool)
 })
 
-test('WindowTurnQueue serializes concurrent auxiliary session-title turns behind active multi-step turns, enforces strict _dsh_sid, and recovers from deleted chats', async () => {
+test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via time-sliced daemon, isolates _dsh_sid, and recovers from deleted chats', async () => {
   const eventsOrder = []
   const seenAuthHeaders = []
-  let mainSse = null
+  let mainASse = null
+  let mainBSse = null
   let deletedChatAttempted = false
 
   const mockDaemon = createServer(async (req, res) => {
@@ -1163,15 +1165,22 @@ test('WindowTurnQueue serializes concurrent auxiliary session-title turns behind
       if (deletedChatAttempted) {
         eventsOrder.push('turn:recovered_fresh_chat')
         res.writeHead(200, { 'content-type': 'text/event-stream' })
-        res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_recovered', turnId: 3 })}\n\n`)
-        res.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_recovered', turnId: 3, reason: 'completed', markdown: '已自动恢复新对话' })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_recovered', turnId: 4 })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_recovered', turnId: 4, reason: 'completed', markdown: '已自动恢复新对话' })}\n\n`)
         res.end()
         return
       }
-      eventsOrder.push('turn:main_start')
+      if (payload.text.includes('sid=sess_b ')) {
+        eventsOrder.push('turn:sess_b_start')
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_b', turnId: 3 })}\n\n`)
+        mainBSse = res
+        return
+      }
+      eventsOrder.push('turn:sess_a_start')
       res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_main', turnId: 1 })}\n\n`)
-      mainSse = res
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_a', turnId: 1 })}\n\n`)
+      mainASse = res
       return
     }
     res.writeHead(404)
@@ -1186,29 +1195,42 @@ test('WindowTurnQueue serializes concurrent auxiliary session-title turns behind
     const registry = new TurnBridgeRegistry()
     const adapter = new GeminiDesktopAdapter(client, registry, () => undefined, 'dsh')
 
-    // Start main turn Step 1
-    const step1Chunks = []
-    const step1Done = (async () => {
+    // 1. Start Session A Step 1 (long-running task)
+    const step1AChunks = []
+    const step1ADone = (async () => {
       for await (const ch of adapter.stream({
         provider: 'gemini-desktop',
         model: 'Hydrogen',
-        sessionId: 'sess_main',
-        messages: [{ role: 'user', content: '执行主任务' }],
+        sessionId: 'sess_a',
+        messages: [{ role: 'user', content: '执行会话A长任务' }],
       })) {
-        step1Chunks.push(ch)
+        step1AChunks.push(ch)
       }
     })()
 
-    for (let i = 0; i < 30 && !mainSse; i++) await new Promise(r => setTimeout(r, 15))
-    assert.ok(mainSse)
+    for (let i = 0; i < 30 && !mainASse; i++) await new Promise(r => setTimeout(r, 15))
+    assert.ok(mainASse)
 
-    // Launch concurrent auxiliary session-title request while main turn is active
+    // 2. While Session A is actively working, start Session B AND an auxiliary title turn!
+    // Neither Session B nor auxiliary turn may hang behind Session A.
+    const sessBChunks = []
+    const sessBDone = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Hydrogen',
+        sessionId: 'sess_b',
+        messages: [{ role: 'user', content: '执行会话B并发任务' }],
+      })) {
+        sessBChunks.push(ch)
+      }
+    })()
+
     const auxChunks = []
     const auxDone = (async () => {
       for await (const ch of adapter.stream({
         provider: 'gemini-desktop',
         model: 'Hydrogen',
-        sessionId: 'sess_main',
+        sessionId: 'sess_b',
         purpose: 'session-title',
         messages: [{ role: 'user', content: '生成标题' }],
       })) {
@@ -1216,26 +1238,38 @@ test('WindowTurnQueue serializes concurrent auxiliary session-title turns behind
       }
     })()
 
-    await new Promise(r => setTimeout(r, 40))
-    assert.deepEqual(eventsOrder, ['turn:main_start'], 'Auxiliary turn must wait while main turn owns Gemini window')
+    for (let i = 0; i < 30 && !mainBSse; i++) await new Promise(r => setTimeout(r, 15))
+    assert.ok(mainBSse, 'Session B must start immediately without waiting for Session A to finish')
+    await auxDone
+    assert.ok(eventsOrder.includes('turn:sess_b_start'))
+    assert.ok(eventsOrder.includes('turn:aux_start'))
+    assert.ok(eventsOrder.includes('delete:chat_aux_title'))
 
-    // Wrong _dsh_sid must NOT hijack sess_main; omitted _dsh_sid falls back when size === 1
+    // 3. When 2 sessions are concurrently active, _dsh_sid strictly isolates MCP tool calls
     assert.equal(registry.dispatchMcpToolCall('sess_other_stale', 'read', { file_path: 'x' }), undefined)
-    const toolPromise = registry.dispatchMcpToolCall(undefined, 'read', { file_path: 'ok.txt' })
-    assert.ok(toolPromise)
+    assert.equal(registry.dispatchMcpToolCall(undefined, 'read', { file_path: 'ambiguous' }), undefined)
 
-    await step1Done
-    const tc = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+    // Session B completes completely while Session A is STILL running!
+    mainBSse.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_b', turnId: 3, reason: 'completed', markdown: '会话B率先完成' })}\n\n`)
+    mainBSse.end()
+    await sessBDone
+    const textB = sessBChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+    assert.equal(textB, '会话B率先完成')
 
-    // Resume main turn Step 2 while auxiliary turn is STILL queued
-    assert.deepEqual(eventsOrder, ['turn:main_start'])
-    const step2Done = (async () => {
+    // Now Session A dispatches a tool call and finishes Step 1 -> Step 2 cleanly
+    const toolPromiseA = registry.dispatchMcpToolCall('sess_a', 'read', { file_path: 'ok.txt' })
+    assert.ok(toolPromiseA)
+
+    await step1ADone
+    const tc = step1AChunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+
+    const step2ADone = (async () => {
       for await (const _ of adapter.stream({
         provider: 'gemini-desktop',
         model: 'Hydrogen',
-        sessionId: 'sess_main',
+        sessionId: 'sess_a',
         messages: [
-          { role: 'user', content: '执行主任务' },
+          { role: 'user', content: '执行会话A长任务' },
           { role: 'assistant', content: [tc] },
           { role: 'tool', toolCallId: tc.id, content: [{ type: 'text', text: 'done-read' }] },
         ],
@@ -1243,23 +1277,14 @@ test('WindowTurnQueue serializes concurrent auxiliary session-title turns behind
         // drain
       }
     })()
-    await toolPromise
-    eventsOrder.push('turn:main_done')
-    mainSse.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_main', turnId: 1, reason: 'completed', markdown: '主任务完成' })}\n\n`)
-    mainSse.end()
+    await toolPromiseA
+    mainASse.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_a', turnId: 1, reason: 'completed', markdown: '会话A完成' })}\n\n`)
+    mainASse.end()
+    await step2ADone
 
-    await step2Done
-    await auxDone
-
-    assert.deepEqual(eventsOrder, [
-      'turn:main_start',
-      'turn:main_done',
-      'turn:aux_start',
-      'delete:chat_aux_title',
-    ])
     assert.ok(seenAuthHeaders.every(h => h === 'Bearer daemon-secret-123'))
 
-    // Deleted chat auto-recovery
+    // 4. Deleted chat auto-recovery
     const recChunks = []
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
@@ -1287,4 +1312,24 @@ test('WindowTurnQueue serializes concurrent auxiliary session-title turns behind
   } finally {
     await new Promise(resolve => mockDaemon.close(resolve))
   }
+})
+
+test('TokenUsageTracker.reset clears counters and McpBridgeServer.getStats exposes toolNames', async () => {
+  const tracker = new TokenUsageTracker()
+  tracker.record({ inputTokens: 120, cacheReadTokens: 80, outputTokens: 50, reasoningTokens: 20, totalTokens: 250 })
+  assert.equal(tracker.getStats().turns, 1)
+  assert.equal(tracker.getStats().totalTokens, 250)
+  tracker.reset()
+  assert.equal(tracker.getStats().turns, 0)
+  assert.equal(tracker.getStats().totalTokens, 0)
+  assert.equal(tracker.getStats().lastTurn, null)
+
+  const srv = new McpBridgeServer('tok', {
+    listTools: () => [
+      { name: 'read', description: 'Read file', inputSchema: { type: 'object', properties: {} } },
+      { name: 'edit', description: 'Edit file', inputSchema: { type: 'object', properties: {} } },
+    ],
+    executeTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+  }, 0)
+  assert.deepEqual(srv.getStats().toolNames, ['read', 'edit'])
 })

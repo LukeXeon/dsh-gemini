@@ -47,6 +47,7 @@ export interface McpBridgeStats {
   clientConnected: boolean
   lastToolsListAt: number | null
   toolCount: number
+  toolNames: string[]
   totalCalls: number
   failedCalls: number
   recentCalls: McpToolCallRecord[]
@@ -83,12 +84,14 @@ export class McpBridgeServer {
   }
 
   getStats(): McpBridgeStats {
+    const currentTools = this.hooks.listTools()
     return {
       listening: this.server !== null,
       serverUrl: this._port > 0 ? this.serverUrl : '',
       clientConnected: this._clientConnected,
       lastToolsListAt: this._lastToolsListAt,
-      toolCount: this._toolCount || this.hooks.listTools().length,
+      toolCount: this._toolCount || currentTools.length,
+      toolNames: currentTools.map(t => t.name),
       totalCalls: this._totalCalls,
       failedCalls: this._failedCalls,
       recentCalls: this._recentCalls.slice(),
@@ -351,12 +354,19 @@ function withSessionIdParam(schema: Record<string, unknown> | undefined | null):
   if (!('_dsh_sid' in properties)) {
     properties._dsh_sid = {
       type: 'string',
-      description: 'Optional DSH session ID from the [DSH sid=...] message header (pass when running multiple sessions concurrently).',
+      description: 'Required DSH session ID copied verbatim from the [DSH sid=...] message header so concurrent sessions route tool calls accurately.',
     }
   }
+  const existingReq = Array.isArray(base.required)
+    ? base.required.filter((k): k is string => typeof k === 'string')
+    : []
+  const required = existingReq.includes('_dsh_sid')
+    ? existingReq
+    : ['_dsh_sid', ...existingReq]
   return {
     type: 'object',
     ...base,
     properties,
+    required,
   }
 }

@@ -107,15 +107,46 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let presetAcquirePromise: Promise<void> | null = null
   let pluginDisposed = false
   let restartedForPresetTools = false
+  let ackResetEpoch = 0
+  let lastModelsSignature = ''
   const observedTools = new Map<string, McpToolSchema>()
 
   const pushTelemetry = () => {
     if (!mcpRef) return
-    void daemon.pushTelemetry({
-      mcp: mcpRef.getStats(),
-      tokenUsage: tokenTracker.getStats(),
-      updatedAt: Date.now(),
-    })
+    void (async () => {
+      const res = await daemon.pushTelemetry({
+        mcp: mcpRef.getStats(),
+        tokenUsage: tokenTracker.getStats(),
+        ackResetEpoch,
+        updatedAt: Date.now(),
+      })
+      if (typeof res?.resetEpoch === 'number' && res.resetEpoch > ackResetEpoch) {
+        ackResetEpoch = res.resetEpoch
+        tokenTracker.reset()
+        await daemon.pushTelemetry({
+          mcp: mcpRef.getStats(),
+          tokenUsage: tokenTracker.getStats(),
+          ackResetEpoch,
+          updatedAt: Date.now(),
+        })
+      }
+    })()
+  }
+
+  const syncModelsIfChanged = async () => {
+    try {
+      const remote = await daemon.listModels()
+      const list = Array.isArray(remote.models) ? remote.models : []
+      if (list.length === 0) return
+      const sig = `${remote.currentModel ?? ''}\u0000${list.join('\u0001')}`
+      if (sig !== lastModelsSignature) {
+        lastModelsSignature = sig
+        await adapter.listModels(config.provider)
+        ctx.emit('llm/models-updated', config.provider)
+      }
+    } catch {
+      // Daemon may still be starting up.
+    }
   }
 
   const collectTools = (): McpToolSchema[] => {
@@ -358,15 +389,13 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       }
 
       pushTelemetry()
-      telemetryTimer = setInterval(pushTelemetry, 5000)
+      telemetryTimer = setInterval(() => {
+        pushTelemetry()
+        void syncModelsIfChanged()
+      }, 5000)
       telemetryTimer.unref?.()
 
-      try {
-        await adapter.listModels(config.provider)
-        ctx.emit('llm/models-updated', config.provider)
-      } catch {
-        // Daemon may still be bootstrapping Gemini.app.
-      }
+      await syncModelsIfChanged()
     })()
 
     return () => {

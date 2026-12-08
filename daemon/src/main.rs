@@ -21,7 +21,7 @@ use waterkit_automation::MainThreadMarker;
 use crate::api::AppState;
 use crate::gemini::virtual_display::{VirtualDisplayHandle, VirtualDisplayOwner};
 use crate::gemini::worker::GeminiHandle;
-use crate::types::{DriverPhase, SelfTestItem};
+use crate::types::{DriverPhase, RegisterMcpResponse, SelfTestItem};
 
 thread_local! {
     /// Virtual display owner pinned strictly to the macOS main thread.
@@ -91,6 +91,11 @@ async fn refresh_models(state: State<'_, ManagedState>) -> Result<Vec<String>, S
 }
 
 #[tauri::command]
+async fn select_model(state: State<'_, ManagedState>, model: String) -> Result<String, String> {
+    state.app_state.gemini.select_model(&model).await
+}
+
+#[tauri::command]
 async fn run_selftest(state: State<'_, ManagedState>) -> Result<Vec<SelfTestItem>, String> {
     Ok(state.app_state.gemini.selftest().await)
 }
@@ -109,9 +114,43 @@ async fn list_chats(state: State<'_, ManagedState>) -> Result<serde_json::Value,
 }
 
 #[tauri::command]
+async fn stop_chat(state: State<'_, ManagedState>, chat_id: String) -> Result<Vec<i64>, String> {
+    state.app_state.stop_chat_by_id(&chat_id).await
+}
+
+#[tauri::command]
+async fn press_card(
+    state: State<'_, ManagedState>,
+    chat_id: String,
+    card_key: String,
+    button_id: String,
+) -> Result<(), String> {
+    state
+        .app_state
+        .gemini
+        .press_card(&chat_id, &card_key, &button_id)
+        .await
+}
+
+#[tauri::command]
 async fn delete_chat(state: State<'_, ManagedState>, chat_id: String) -> Result<(), String> {
     state.app_state.gemini.unwatch(&chat_id, None);
     state.app_state.gemini.delete_chat(&chat_id).await
+}
+
+#[tauri::command]
+async fn cleanup_chats(state: State<'_, ManagedState>) -> Result<usize, String> {
+    state.app_state.gemini.cleanup_inactive_chats().await
+}
+
+#[tauri::command]
+fn reset_token_usage(state: State<'_, ManagedState>) -> u64 {
+    state.app_state.reset_token_usage()
+}
+
+#[tauri::command]
+fn repair_mcp_config(state: State<'_, ManagedState>) -> Result<RegisterMcpResponse, String> {
+    state.app_state.repair_mcp_registration()
 }
 
 fn main() {
@@ -192,10 +231,16 @@ fn main() {
             set_window,
             restart_gemini,
             refresh_models,
+            select_model,
             run_selftest,
             open_accessibility,
             list_chats,
+            stop_chat,
+            press_card,
             delete_chat,
+            cleanup_chats,
+            reset_token_usage,
+            repair_mcp_config,
         ])
         .setup(move |app| {
             // Run as a clean macOS menu-bar accessory app (no Dock clutter); users can open
@@ -227,6 +272,7 @@ fn main() {
                             let mut last_blocking = false;
                             while let Some(ev) = events.recv().await {
                                 if let crate::gemini::worker::Event::Status(ref st) = ev {
+                                    let st = st.as_ref();
                                     let is_blocking = matches!(
                                         st.phase,
                                         DriverPhase::NeedsAccessibility

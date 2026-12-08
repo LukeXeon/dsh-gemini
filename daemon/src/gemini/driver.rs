@@ -14,6 +14,7 @@ use super::ax::{El, Tree};
 use super::strings::GeminiStrings;
 use super::ui::{self, ids, ChatPane, Row, Selectors, SidebarEntry};
 use super::virtual_display::VirtualDisplayHandle;
+use crate::types::QuotaDetails;
 
 pub struct Driver {
     pub app_path: Option<PathBuf>,
@@ -86,14 +87,22 @@ impl Driver {
 
     pub fn main_window(&self) -> Option<El> {
         let app = self.app_el.as_ref()?;
+        let settings_title = self
+            .sel
+            .as_ref()
+            .map(|s| s.settings_window_title.as_str())
+            .unwrap_or("Settings");
         let wins = app.windows();
         let mut fallback = None;
         for w in wins {
             let n = w.node();
-            if n.subrole == "AXStandardWindow" && n.title.starts_with("Gemini") {
+            let t = n.title.trim();
+            let is_settings =
+                t == settings_title || t.eq_ignore_ascii_case("settings") || t == "设置";
+            if n.subrole == "AXStandardWindow" && t.starts_with("Gemini") && !is_settings {
                 return Some(w);
             }
-            if fallback.is_none() && n.subrole == "AXStandardWindow" {
+            if fallback.is_none() && n.subrole == "AXStandardWindow" && !is_settings {
                 fallback = Some(w);
             }
         }
@@ -194,6 +203,7 @@ impl Driver {
 
     pub fn press_new_chat(&self) -> Result<()> {
         let sel = self.sel()?;
+        let prev_selected = self.selected_chat();
         // Prefer the sidebar button (works while hidden); fall back to the File menu.
         let pane = self.pane_tree().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
         let btn = pane.find(&|n| n.role == "AXButton" && sel.new_chat.contains(&n.desc));
@@ -201,10 +211,13 @@ impl Driver {
             Some(b) => b.el.press().map_err(|e| anyhow!("点击“发起新对话”失败（AX 错误 {e}）"))?,
             None => self.press_menu(&sel.menu_new_chat)?,
         }
-        // Zero state shows the Chat/Task toggle; right after launch Gemini needs several
-        // seconds to load the account before it appears.
-        wait_for(Duration::from_secs(25), Duration::from_millis(150), || {
-            self.pane().ok().filter(|p| p.mode_task.is_some() && p.input.is_some()).map(|_| ())
+        // Wait until the window actually transitions out of any previously active/streaming chat
+        // into the zero-state composer (`p.stop.is_none()`, `mode_task` & `input` mounted).
+        wait_for(Duration::from_secs(25), Duration::from_millis(120), || {
+            let p = self.pane().ok()?;
+            let transitioned = prev_selected.is_none() || self.selected_chat() != prev_selected;
+            (transitioned && p.stop.is_none() && p.mode_task.is_some() && p.input.is_some())
+                .then_some(())
         })
         .ok_or_else(|| anyhow!("新对话界面没有出现（找不到“对话/任务”切换）。请确认 Gemini 已登录，且账号可以使用任务模式。"))
     }
@@ -382,10 +395,15 @@ impl Driver {
 
     /// Put `text` (and optional `images`) in the composer and submit it.
     pub fn type_and_send(&self, text: &str, images: &[PathBuf]) -> Result<()> {
-        let pane = self.pane()?;
+        // Allow up to 600ms for SwiftUI to unmount `stop_button` after switching from another active session.
+        let pane = wait_for(Duration::from_millis(600), Duration::from_millis(80), || {
+            self.pane().ok().filter(|p| p.stop.is_none() && p.input.is_some())
+        })
+        .or_else(|| self.pane().ok())
+        .ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
         let input = pane.input.ok_or_else(|| anyhow!("找不到 Gemini 的输入框"))?;
         if pane.stop.is_some() {
-            bail!("Gemini 正在回答上一条消息，无法发送");
+            bail!("Gemini 正在回答当前会话的上一条消息，无法发送");
         }
         let _ = input.set_bool("AXFocused", true);
         if !images.is_empty() {
@@ -678,6 +696,261 @@ impl Driver {
             (!self.sidebar().iter().any(|e| e.chat_id == chat_id)).then_some(())
         })
         .ok_or_else(|| anyhow!("删除后对话仍在侧栏中"))
+    }
+
+    /// Read-only inspection of the last assistant rows in `pane` to detect any pending confirmation card.
+    pub fn active_card_from(&self, pane: &ChatPane) -> Option<ui::Card> {
+        let _ = self.sel.as_ref()?;
+        let rows = self.transcript_from(pane, 3).ok()?;
+        rows.into_iter().rev().find_map(|r| match r {
+            Row::Assistant(a) => a.card,
+            Row::User(_) => None,
+        })
+    }
+
+    fn find_settings_menu_item(&self) -> Option<El> {
+        let app = self.app_el.as_ref()?;
+        let bar = app.el_attr("AXMenuBar")?;
+        let want_title = self
+            .sel
+            .as_ref()
+            .map(|s| s.menu_settings.as_str())
+            .unwrap_or("Settings…");
+        let mut by_title = None;
+        for top in bar.children() {
+            for menu in top.children() {
+                for item in menu.children() {
+                    let cmd = item.str_attr("AXMenuItemCmdChar").unwrap_or_default();
+                    let mods = item
+                        .num_attr("AXMenuItemCmdModifiers")
+                        .map(|n| n as i64)
+                        .unwrap_or(-1);
+                    if cmd == "," && mods == 0 {
+                        return Some(item);
+                    }
+                    if by_title.is_none() {
+                        let t = item.str_attr("AXTitle").unwrap_or_default();
+                        if t == want_title
+                            || matches!(t.as_str(), "Settings…" | "Settings..." | "设置…" | "设置...")
+                        {
+                            by_title = Some(item);
+                        }
+                    }
+                }
+            }
+        }
+        by_title
+    }
+
+    pub fn settings_window(&self) -> Option<El> {
+        let app = self.app_el.as_ref()?;
+        let want_title = self
+            .sel
+            .as_ref()
+            .map(|s| s.settings_window_title.as_str())
+            .unwrap_or("Settings");
+        for w in app.windows() {
+            let n = w.node();
+            if n.subrole != "AXStandardWindow" {
+                continue;
+            }
+            let t = n.title.trim();
+            if t == want_title || t.eq_ignore_ascii_case("settings") || t == "设置" || t == "設定"
+            {
+                return Some(w);
+            }
+            if !t.starts_with("Gemini") {
+                let mut budget = 140;
+                let shallow = w.tree(6, &mut budget, &|_| false);
+                if shallow
+                    .find(&|sn| {
+                        sn.id == ids::SETTINGS_SIDEBAR_LIST
+                            || sn.id == ids::SETTINGS_SEARCH_FIELD
+                            || sn.id == ids::USAGE_LIMITS_NAV
+                    })
+                    .is_some()
+                {
+                    return Some(w);
+                }
+            }
+        }
+        None
+    }
+
+    fn close_settings_window(&self) {
+        if let Some(sw) = self.settings_window() {
+            if let Some(close_btn) = sw.el_attr("AXCloseButton") {
+                let _ = close_btn.press();
+            }
+        }
+    }
+
+    /// Silently read 5-hour & weekly quota pools + remaining credits from Gemini's `SettingsWindow`
+    /// while parking `SettingsWindow` offscreen on the virtual display so the user's screen never flashes.
+    pub fn read_usage_limits(
+        &self,
+        vdisp: Option<&VirtualDisplayHandle>,
+        park_offscreen: bool,
+    ) -> Result<QuotaDetails> {
+        let sel = self.sel()?;
+        let already_open = self.settings_window().is_some();
+
+        if !already_open {
+            let mut triggered = false;
+            if let Ok(p) = self.pane() {
+                if let Some(btn) = p.usage_settings_btn {
+                    triggered = btn.press().is_ok();
+                }
+            }
+            if triggered {
+                let appeared = wait_for(Duration::from_millis(450), Duration::from_millis(25), || {
+                    self.settings_window()
+                });
+                if appeared.is_none() {
+                    triggered = false;
+                }
+            }
+            if !triggered {
+                let item = self
+                    .find_settings_menu_item()
+                    .ok_or_else(|| anyhow!("找不到 Gemini 的“设置…”菜单项"))?;
+                item.press()
+                    .map_err(|e| anyhow!("打开 Gemini 设置窗口失败（AX 错误 {e}）"))?;
+            }
+        }
+
+        let sw = wait_for(Duration::from_millis(2800), Duration::from_millis(25), || {
+            let win = self.settings_window()?;
+            if park_offscreen {
+                app::park_auxiliary_window(&win, vdisp);
+            }
+            Some(win)
+        })
+        .ok_or_else(|| anyhow!("Gemini 设置窗口未出现"))?;
+
+        let result = (|| -> Result<QuotaDetails> {
+            let mut budget = 1400;
+            let initial_tree = sw.tree(24, &mut budget, &|_| false);
+            if !ui::is_usage_limits_view_loaded(sel, &initial_tree) {
+                let target_label = sel.settings_usage_limits.as_str();
+                let nav_node = initial_tree.by_id(ids::USAGE_LIMITS_NAV).or_else(|| {
+                    initial_tree.find(&|n| {
+                        n.id == ids::USAGE_LIMITS_NAV
+                            || n.title.trim() == target_label
+                            || n.desc.trim() == target_label
+                            || n.value.trim() == target_label
+                            || n.title.trim().eq_ignore_ascii_case("usage limits")
+                            || n.value.trim().eq_ignore_ascii_case("usage limits")
+                            || n.value.trim() == "用量限额"
+                    })
+                });
+
+                if let Some(nav) = nav_node {
+                    let _ = nav.el.press();
+                    let mut cur = nav.el.parent();
+                    let mut row_el = None;
+                    for _ in 0..5 {
+                        let Some(p) = cur else { break };
+                        let role = p.str_attr("AXRole").unwrap_or_default();
+                        if role == "AXButton" {
+                            let _ = p.press();
+                        } else if role == "AXRow" || role == "AXCell" {
+                            let _ = p.set_bool("AXSelected", true);
+                            let _ = p.press();
+                            if row_el.is_none() {
+                                row_el = Some(p.clone());
+                            }
+                        }
+                        cur = p.parent();
+                    }
+
+                    // Cursor-free virtual-display click fallback if AXPress/AXSelected did not switch the view.
+                    let switched = wait_for(
+                        Duration::from_millis(450),
+                        Duration::from_millis(60),
+                        || {
+                            let mut b = 1400;
+                            let t = sw.tree(24, &mut b, &|_| false);
+                            ui::is_usage_limits_view_loaded(sel, &t).then_some(())
+                        },
+                    )
+                    .is_some();
+
+                    if !switched && park_offscreen {
+                        if let Some(vd) = vdisp.filter(|v| v.is_active()) {
+                            let anchor = row_el.as_ref().unwrap_or(&nav.el);
+                            if let Some(((x, y), (w_px, h_px))) =
+                                anchor.point_attr("AXPosition").zip(anchor.size_attr("AXSize"))
+                            {
+                                let _ = vd.left_click_global(
+                                    x + (w_px / 2.0).max(6.0),
+                                    y + (h_px / 2.0).max(6.0),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut snapshot = wait_for(
+                Duration::from_millis(3600),
+                Duration::from_millis(120),
+                || {
+                    if park_offscreen {
+                        app::park_auxiliary_window(&sw, vdisp);
+                    }
+                    let mut b = 1500;
+                    let t = sw.tree(24, &mut b, &|_| false);
+                    let q = ui::parse_usage_limits(sel, &t);
+                    (!q.pools.is_empty() || q.credits_remaining.is_some() || q.error.is_some())
+                        .then_some((t, q))
+                },
+            );
+
+            // If Gemini rendered minutes-old cached RPC data, trigger its Reload button once for fresh figures.
+            if let Some((ref tree, ref q)) = snapshot {
+                let is_stale = q
+                    .source_updated_text
+                    .as_deref()
+                    .map(|s| sel.usage_updated_min_ago.is_match(s))
+                    .unwrap_or(false);
+                if is_stale {
+                    if let Some(reload_btn) = tree.find(&|n| {
+                        n.role == "AXButton"
+                            && (n.help == sel.usage_reload
+                                || n.desc == sel.usage_reload
+                                || n.title == sel.usage_reload)
+                    }) {
+                        if reload_btn.el.press().is_ok() {
+                            if let Some(fresh) = wait_for(
+                                Duration::from_millis(1500),
+                                Duration::from_millis(120),
+                                || {
+                                    let mut b = 1500;
+                                    let t = sw.tree(24, &mut b, &|_| false);
+                                    let fq = ui::parse_usage_limits(sel, &t);
+                                    let just_now = fq.source_updated_text.as_deref()
+                                        == Some(sel.usage_updated_just_now.as_str());
+                                    (just_now && !fq.pools.is_empty()).then_some((t, fq))
+                                },
+                            ) {
+                                snapshot = Some(fresh);
+                            }
+                        }
+                    }
+                }
+            }
+
+            match snapshot {
+                Some((_, q)) => Ok(q),
+                None => bail!("未能从 Gemini 用量限额页面读取到额度数据"),
+            }
+        })();
+
+        if !already_open || park_offscreen {
+            self.close_settings_window();
+        }
+        result
     }
 }
 

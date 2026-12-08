@@ -159,6 +159,37 @@ export class DaemonClient {
     return Array.isArray(data.models) ? data.models : []
   }
 
+  async selectModel(model: string): Promise<string> {
+    const res = await fetch(`${this.baseUrl}/models/select`, {
+      method: 'POST',
+      headers: this.headers({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ model }),
+    })
+    if (!res.ok) throw new Error(`daemon /models/select failed: HTTP ${res.status}`)
+    const data = await res.json() as { currentModel?: string }
+    return data.currentModel ?? model
+  }
+
+  async cleanupChats(): Promise<number> {
+    const res = await fetch(`${this.baseUrl}/chats/cleanup`, {
+      method: 'POST',
+      headers: this.headers(),
+    })
+    if (!res.ok) throw new Error(`daemon /chats/cleanup failed: HTTP ${res.status}`)
+    const data = await res.json() as { deleted?: number }
+    return data.deleted ?? 0
+  }
+
+  async resetTelemetry(): Promise<number> {
+    const res = await fetch(`${this.baseUrl}/telemetry/reset`, {
+      method: 'POST',
+      headers: this.headers(),
+    })
+    if (!res.ok) throw new Error(`daemon /telemetry/reset failed: HTTP ${res.status}`)
+    const data = await res.json() as { resetEpoch?: number }
+    return data.resetEpoch ?? 0
+  }
+
   async selftest(): Promise<Array<{ name: string; ok: boolean; detail: string }>> {
     const res = await fetch(`${this.baseUrl}/selftest`, {
       method: 'POST',
@@ -177,12 +208,18 @@ export class DaemonClient {
     }).catch(() => undefined)
   }
 
-  async pushTelemetry(payload: unknown): Promise<void> {
-    await fetch(`${this.baseUrl}/telemetry`, {
-      method: 'POST',
-      headers: this.headers({ 'content-type': 'application/json' }),
-      body: JSON.stringify(payload),
-    }).catch(() => undefined)
+  async pushTelemetry(payload: unknown): Promise<{ resetEpoch?: number } | undefined> {
+    try {
+      const res = await fetch(`${this.baseUrl}/telemetry`, {
+        method: 'POST',
+        headers: this.headers({ 'content-type': 'application/json' }),
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) return undefined
+      return await res.json() as { resetEpoch?: number }
+    } catch {
+      return undefined
+    }
   }
 
   async *sendTurnStream(payload: SendTurnPayload, signal?: AbortSignal): AsyncIterable<DaemonStreamEvent> {

@@ -112,6 +112,16 @@ export class TokenUsageTracker {
     this._lastTurn = { ...usage }
   }
 
+  reset(): void {
+    this._turns = 0
+    this._totalInputTokens = 0
+    this._totalCacheReadTokens = 0
+    this._totalOutputTokens = 0
+    this._totalReasoningTokens = 0
+    this._totalTokens = 0
+    this._lastTurn = null
+  }
+
   getStats(): TokenUsageStats {
     return {
       tokenizer: 'ai-tokenizer (gemini-3-pro)',

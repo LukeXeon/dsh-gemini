@@ -1,7 +1,9 @@
 //! Reading Gemini's UI: selectors built from localized strings, and parsers that turn AX
-//! trees into sidebar entries, transcript rows and confirmation cards.
+//! trees into sidebar entries, transcript rows, confirmation cards, and usage limit snapshots.
 
 use regex::Regex;
+
+use crate::types::{now_ms, QuotaDetails, QuotaPool, QuotaPoolKind};
 
 use super::ax::{El, Node, Tree};
 use super::strings::GeminiStrings;
@@ -17,6 +19,15 @@ pub mod ids {
     pub const CODE_MODE: &str = "codeModeSwitcherButton";
     pub const CARD_BUTTON_PREFIX: &str = "tab_stop_";
     pub const SHEET_CONFIRM: &str = "action-button-1";
+
+    // Settings & Usage Limits identifiers
+    pub const SETTINGS_SIDEBAR_LIST: &str = "tab_stop_settings_sidebar_list";
+    pub const SETTINGS_SEARCH_FIELD: &str = "settings_search_field";
+    pub const USAGE_LIMITS_NAV: &str = "usageLimitsNavigation";
+    pub const USAGE_LIMITS_INFO: &str = "usage_limits_info_popover";
+    pub const USAGE_LIMITS_LEARN_MORE: &str = "usage_limits_learn_more";
+    pub const SMART_MODEL_TOGGLE: &str = "smart_model_selection_toggle";
+    pub const SMART_MODEL_LEARN_MORE: &str = "usage_limits_smart_model_learn_more";
 }
 
 pub struct Selectors {
@@ -24,6 +35,22 @@ pub struct Selectors {
     pub new_chat: Vec<String>,
     pub menu_new_chat: String,
     pub menu_next_model: String,
+    pub menu_settings: String,
+    pub settings_window_title: String,
+    pub settings_usage_limits: String,
+    pub upgrade_usage_settings_help: String,
+    pub usage_reload: String,
+    pub usage_retry: String,
+    pub usage_error: String,
+    pub usage_learn_more: String,
+    pub usage_info_a11y: String,
+    pub usage_updated_just_now: String,
+    pub usage_updated_min_ago: Regex,
+    pub usage_percent_used: Regex,
+    pub usage_resets_at: Regex,
+    pub usage_resets_datetime: Regex,
+    pub usage_credits_remaining: Regex,
+    pub tier_labels: Vec<String>,
     pub input_help: Vec<String>,
     pub collapsed_values: Vec<String>,
     pub processing_headers: Vec<String>,
@@ -61,6 +88,35 @@ impl Selectors {
             ]),
             menu_new_chat: t("MENU_NEW_CHAT", "New Chat"),
             menu_next_model: t("MENU_NEXT_MODEL", "Next Model"),
+            menu_settings: t("MENU_SETTINGS", "Settings…"),
+            settings_window_title: t("OMNICHAT_WINDOW_SETTINGS_TITLE", "Settings"),
+            settings_usage_limits: t("SETTINGS_STATE_USAGE_LIMITS", "Usage limits"),
+            upgrade_usage_settings_help: t("M10N_UPGRADE_BUTTON_USAGE_SETTINGS_HELP", "Opens usage settings"),
+            usage_reload: t("USAGE_LIMITS_RELOAD", "Reload"),
+            usage_retry: t("USAGE_LIMITS_RETRY", "Retry"),
+            usage_error: t("USAGE_LIMITS_ERROR", "Unable to load usage information."),
+            usage_learn_more: t("USAGE_LIMITS_LEARN_MORE", "Learn more"),
+            usage_info_a11y: t("USAGE_LIMITS_INFO_BUTTON_A11Y_LABEL", "Info"),
+            usage_updated_just_now: t("USAGE_LIMITS_UPDATED_JUST_NOW", "Updated just now"),
+            usage_updated_min_ago: s.pattern("USAGE_LIMITS_UPDATED_MIN_AGO", "Updated %d min ago"),
+            usage_percent_used: s.pattern("USAGE_LIMITS_PERCENT_USED", "%d%% used"),
+            usage_resets_at: s.pattern("USAGE_LIMITS_RESETS_AT", "Resets at %@"),
+            usage_resets_datetime: s.pattern("USAGE_LIMITS_RESETS_DATETIME", "Resets %1$@ at %2$@"),
+            usage_credits_remaining: s.pattern("USAGE_LIMITS_CREDITS_REMAINING", "%lld credits remaining"),
+            tier_labels: {
+                let mut v = all(&[
+                    ("SIDEBAR_TIER_PLUS_LABEL", "Plus"),
+                    ("SIDEBAR_TIER_PRO_LABEL", "Pro"),
+                    ("SIDEBAR_TIER_ULTRA_LABEL", "Ultra"),
+                    ("SIDEBAR_WORK_ACCOUNT_LABEL", "Work"),
+                ]);
+                for extra in ["Plus", "Pro", "Ultra", "Work"] {
+                    if !v.iter().any(|x| x == extra) {
+                        v.push(extra.to_string());
+                    }
+                }
+                v
+            },
             input_help: all(&[
                 ("CHAT_INPUT_HELP", "Enter your prompt for Gemini"),
                 ("CHAT_INPUT_HELP_WITH_MENTIONS", "Enter your prompt for Gemini"),
@@ -140,6 +196,17 @@ pub enum Badge {
     NeedsAttention,
     Ready,
     Other(String),
+}
+
+impl Badge {
+    pub fn key_str(&self) -> &'static str {
+        match self {
+            Badge::InProgress => "inProgress",
+            Badge::NeedsAttention => "needsAttention",
+            Badge::Ready => "ready",
+            Badge::Other(_) => "other",
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -252,7 +319,13 @@ pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
         .all(&|n| n.role == "AXButton" && n.id.starts_with(ids::CARD_BUTTON_PREFIX) && !n.id.starts_with("tab_stop_item_row"))
         .into_iter()
         .map(|b| CardButton {
-            label: b.node.id.trim_start_matches(ids::CARD_BUTTON_PREFIX).to_string(),
+            label: if !b.node.title.trim().is_empty() {
+                b.node.title.trim().to_string()
+            } else if !b.node.desc.trim().is_empty() {
+                b.node.desc.trim().to_string()
+            } else {
+                b.node.id.trim_start_matches(ids::CARD_BUTTON_PREFIX).to_string()
+            },
             id: b.node.id.clone(),
         })
         .collect();
@@ -398,6 +471,8 @@ pub struct ChatPane {
     pub mode_ask: Option<(El, bool)>,
     pub model: Option<(El, String)>,
     pub transcript_table: Option<El>,
+    pub usage_settings_btn: Option<El>,
+    pub account_tier: Option<String>,
     pub login_needed: bool,
     pub quota_exhausted: bool,
     pub quota_low: bool,
@@ -415,6 +490,8 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
         mode_ask: None,
         model: None,
         transcript_table: None,
+        usage_settings_btn: None,
+        account_tier: None,
         login_needed: false,
         quota_exhausted: false,
         quota_low: false,
@@ -435,6 +512,21 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
                 }
                 ids::CODE_MODE => p.code_mode_on = n.selected || n.value == "1",
                 _ => {}
+            }
+            if p.usage_settings_btn.is_none()
+                && n.role == "AXButton"
+                && !n.help.is_empty()
+                && n.help == sel.upgrade_usage_settings_help
+            {
+                p.usage_settings_btn = Some(t.el.clone());
+            }
+            if p.account_tier.is_none() && (n.role == "AXStaticText" || n.role == "AXButton") {
+                for cand in [n.value.trim(), n.title.trim(), n.desc.trim()] {
+                    if !cand.is_empty() && sel.tier_labels.iter().any(|lbl| lbl == cand) {
+                        p.account_tier = Some(cand.to_string());
+                        break;
+                    }
+                }
             }
             if p.input.is_none() && sel.is_input(n) {
                 p.input = Some(t.el.clone());
@@ -462,21 +554,272 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
     p
 }
 
+// ---------------------------------------------------------------------------
+// Usage Limits (SettingsWindow -> UsageLimitsSettingsView)
+
+pub fn is_usage_limits_view_loaded(sel: &Selectors, settings_win: &Tree) -> bool {
+    if settings_win
+        .find(&|n| {
+            n.id == ids::USAGE_LIMITS_INFO
+                || n.id == ids::USAGE_LIMITS_LEARN_MORE
+                || n.id == ids::SMART_MODEL_TOGGLE
+                || n.id == ids::SMART_MODEL_LEARN_MORE
+        })
+        .is_some()
+    {
+        return true;
+    }
+    let parsed = parse_usage_limits(sel, settings_win);
+    !parsed.pools.is_empty() || parsed.credits_remaining.is_some() || parsed.error.is_some()
+}
+
+fn collect_usage_detail_lines(tree: &Tree, out: &mut Vec<String>, stop: &mut bool) {
+    if *stop {
+        return;
+    }
+    let n = &tree.node;
+    if n.id == ids::SETTINGS_SIDEBAR_LIST
+        || n.id == ids::SETTINGS_SEARCH_FIELD
+        || n.role == "AXToolbar"
+    {
+        return;
+    }
+    if n.id == ids::SMART_MODEL_TOGGLE || n.id == ids::SMART_MODEL_LEARN_MORE {
+        *stop = true;
+        return;
+    }
+    if n.role == "AXStaticText" || n.role == "AXHeading" {
+        let raw = if !n.value.trim().is_empty() {
+            n.value.trim()
+        } else if !n.desc.trim().is_empty() {
+            n.desc.trim()
+        } else {
+            n.title.trim()
+        };
+        if !raw.is_empty() && out.last().map(String::as_str) != Some(raw) {
+            out.push(raw.to_string());
+        }
+    }
+    for k in &tree.kids {
+        collect_usage_detail_lines(k, out, stop);
+        if *stop {
+            break;
+        }
+    }
+}
+
+pub fn parse_usage_limits(sel: &Selectors, settings_win: &Tree) -> QuotaDetails {
+    let mut lines = Vec::new();
+    let mut stop = false;
+    collect_usage_detail_lines(settings_win, &mut lines, &mut stop);
+    parse_usage_limits_lines(sel, &lines)
+}
+
+#[derive(Default)]
+struct PartialPool {
+    title: Option<String>,
+    percent_used: Option<u8>,
+    reset_text: Option<String>,
+    is_datetime_reset: bool,
+}
+
+fn classify_pool_kind(
+    title: &str,
+    is_datetime_reset: bool,
+    index: usize,
+    has_five_hour: bool,
+    has_weekly: bool,
+) -> QuotaPoolKind {
+    let lower = title.to_lowercase();
+    if lower.contains('5')
+        || lower.contains("five")
+        || lower.contains("hour")
+        || title.contains("小时")
+        || lower.contains("session")
+        || title.contains("当前")
+    {
+        return QuotaPoolKind::FiveHour;
+    }
+    if lower.contains("week")
+        || title.contains('周')
+        || lower.contains('7')
+        || lower.contains("seven")
+    {
+        return QuotaPoolKind::Weekly;
+    }
+    if !has_five_hour && !is_datetime_reset && index == 0 {
+        QuotaPoolKind::FiveHour
+    } else if !has_weekly && (is_datetime_reset || index == 1) {
+        QuotaPoolKind::Weekly
+    } else {
+        QuotaPoolKind::Other
+    }
+}
+
+fn extract_digits_u8(raw: &str) -> Option<u8> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u16>().ok().map(|v| v.min(100) as u8)
+}
+
+fn extract_digits_i64(raw: &str) -> Option<i64> {
+    let digits: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<i64>().ok()
+}
+
+pub fn parse_usage_limits_lines(sel: &Selectors, lines: &[String]) -> QuotaDetails {
+    let fallback_pct = Regex::new(r"(?i)^(?:已使用\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*used)$").unwrap();
+    let mut details = QuotaDetails {
+        synced_at_ms: now_ms(),
+        ..Default::default()
+    };
+
+    let mut partials: Vec<PartialPool> = Vec::new();
+    let mut cur = PartialPool::default();
+
+    let flush = |cur: &mut PartialPool, partials: &mut Vec<PartialPool>| {
+        if cur.percent_used.is_some() {
+            partials.push(std::mem::take(cur));
+        }
+    };
+
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == sel.usage_error
+            || line == "Unable to load usage information."
+            || line == "无法加载使用情况信息。"
+        {
+            details.error = Some(line.to_string());
+            continue;
+        }
+        if line == sel.usage_updated_just_now || sel.usage_updated_min_ago.is_match(line) {
+            details.source_updated_text = Some(line.to_string());
+            continue;
+        }
+        if let Some(c) = sel.usage_credits_remaining.captures(line) {
+            if let Some(n) = extract_digits_i64(&c[1]) {
+                details.credits_remaining = Some(n);
+            }
+            details.credits_text = Some(line.to_string());
+            continue;
+        }
+        if let Some(pct) = sel
+            .usage_percent_used
+            .captures(line)
+            .and_then(|c| extract_digits_u8(&c[1]))
+            .or_else(|| {
+                fallback_pct.captures(line).and_then(|c| {
+                    c.get(1)
+                        .or_else(|| c.get(2))
+                        .and_then(|m| extract_digits_u8(m.as_str()))
+                })
+            })
+        {
+            if cur.percent_used.is_some() {
+                flush(&mut cur, &mut partials);
+            }
+            cur.percent_used = Some(pct);
+            continue;
+        }
+        let is_dt_reset = sel.usage_resets_datetime.is_match(line);
+        let is_at_reset = !is_dt_reset
+            && (sel.usage_resets_at.is_match(line)
+                || line.starts_with("重置时间")
+                || line.starts_with("Resets "));
+        if is_dt_reset || is_at_reset {
+            if cur.reset_text.is_some() && cur.percent_used.is_some() {
+                flush(&mut cur, &mut partials);
+            }
+            cur.reset_text = Some(line.to_string());
+            cur.is_datetime_reset = is_dt_reset;
+            continue;
+        }
+
+        // Ignore page headers, button tooltips, and long explanatory paragraphs.
+        if line == sel.settings_usage_limits
+            || line == sel.settings_window_title
+            || line == sel.usage_reload
+            || line == sel.usage_retry
+            || line == sel.usage_learn_more
+            || line == sel.usage_info_a11y
+            || matches!(
+                line,
+                "Settings" | "设置" | "Usage limits" | "用量限额" | "Learn more" | "了解详情"
+            )
+            || line.starts_with("http://")
+            || line.starts_with("https://")
+            || line.chars().count() > 48
+        {
+            continue;
+        }
+
+        // Pool title candidate.
+        if cur.percent_used.is_some() {
+            flush(&mut cur, &mut partials);
+        }
+        cur.title = Some(line.to_string());
+    }
+    flush(&mut cur, &mut partials);
+
+    let mut has_five_hour = false;
+    let mut has_weekly = false;
+    for (idx, p) in partials.into_iter().enumerate() {
+        let Some(pct) = p.percent_used else { continue };
+        let raw_title = p.title.unwrap_or_default();
+        let kind = classify_pool_kind(&raw_title, p.is_datetime_reset, idx, has_five_hour, has_weekly);
+        match kind {
+            QuotaPoolKind::FiveHour => has_five_hour = true,
+            QuotaPoolKind::Weekly => has_weekly = true,
+            QuotaPoolKind::Other => {}
+        }
+        let title = if raw_title.is_empty() {
+            match kind {
+                QuotaPoolKind::FiveHour => "5 小时额度".to_string(),
+                QuotaPoolKind::Weekly => "周额度".to_string(),
+                QuotaPoolKind::Other => format!("额度 #{}", idx + 1),
+            }
+        } else {
+            raw_title
+        };
+        details.pools.push(QuotaPool {
+            kind,
+            title,
+            percent_used: pct,
+            percent_remaining: 100u8.saturating_sub(pct),
+            reset_text: p.reset_text,
+        });
+    }
+
+    details
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
 
-    fn sel() -> Option<Selectors> {
+    fn sel_lang(lang: &str) -> Option<Selectors> {
         let app = Path::new("/Applications/Gemini.app");
-        GeminiStrings::load(app, "zh_CN").map(Selectors::new)
+        GeminiStrings::load(app, lang).map(Selectors::new)
     }
 
     #[test]
     fn selectors_resolve() {
-        let Some(s) = sel() else { return };
+        let Some(s) = sel_lang("zh_CN") else { return };
         assert!(s.new_chat.iter().any(|t| t == "发起新对话"));
         assert_eq!(s.menu_next_model, "下一个模型");
+        assert_eq!(s.settings_usage_limits, "用量限额");
         assert_eq!(s.model_name("Neon，选择模型").as_deref(), Some("Neon"));
         let grab = |t: &str| s.run_tool_title.iter().find_map(|r| r.captures(t)).map(|c| c[1].to_string());
         assert_eq!(grab("要运行“Edit”吗？").as_deref(), Some("Edit"));
@@ -484,5 +827,54 @@ mod tests {
         assert!(s.processing_headers.iter().any(|h| h == "正在深入思考"));
         assert_eq!(s.badge_needs_attention, "需要注意");
         assert_eq!(s.waiting_input, "正在等待输入");
+    }
+
+    #[test]
+    fn parses_usage_limits_zh_cn_and_en() {
+        if let Some(s) = sel_lang("zh_CN") {
+            let lines = vec![
+                "用量限额".to_string(),
+                "更新时间：刚刚".to_string(),
+                "5 小时限额".to_string(),
+                "已使用 18%".to_string(),
+                "重置时间：上午7:15".to_string(),
+                "每周限额".to_string(),
+                "已使用 42%".to_string(),
+                "重置时间：12月14日 上午8:00".to_string(),
+                "剩余点数：320".to_string(),
+            ];
+            let q = parse_usage_limits_lines(&s, &lines);
+            assert_eq!(q.pools.len(), 2);
+            assert_eq!(q.pools[0].kind, QuotaPoolKind::FiveHour);
+            assert_eq!(q.pools[0].percent_used, 18);
+            assert_eq!(q.pools[0].percent_remaining, 82);
+            assert_eq!(q.pools[0].reset_text.as_deref(), Some("重置时间：上午7:15"));
+            assert_eq!(q.pools[1].kind, QuotaPoolKind::Weekly);
+            assert_eq!(q.pools[1].percent_used, 42);
+            assert_eq!(q.pools[1].percent_remaining, 58);
+            assert_eq!(q.credits_remaining, Some(320));
+            assert_eq!(q.source_updated_text.as_deref(), Some("更新时间：刚刚"));
+        }
+
+        if let Some(s) = sel_lang("en") {
+            // Test alternate [Title, Reset, Percent] order as well.
+            let lines = vec![
+                "Usage limits".to_string(),
+                "Updated 2 min ago".to_string(),
+                "Current session (5 hours)".to_string(),
+                "Resets at 7:15 AM".to_string(),
+                "35% used".to_string(),
+                "Weekly limit".to_string(),
+                "Resets Mon at 8:00 AM".to_string(),
+                "70% used".to_string(),
+            ];
+            let q = parse_usage_limits_lines(&s, &lines);
+            assert_eq!(q.pools.len(), 2);
+            assert_eq!(q.pools[0].kind, QuotaPoolKind::FiveHour);
+            assert_eq!(q.pools[0].percent_used, 35);
+            assert_eq!(q.pools[1].kind, QuotaPoolKind::Weekly);
+            assert_eq!(q.pools[1].percent_used, 70);
+            assert_eq!(q.source_updated_text.as_deref(), Some("Updated 2 min ago"));
+        }
     }
 }

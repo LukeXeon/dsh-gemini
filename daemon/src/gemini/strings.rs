@@ -162,12 +162,16 @@ impl GeminiStrings {
 }
 
 pub fn format_to_regex(fmt: &str) -> String {
-    let placeholder = Regex::new(r"%(\d+\$)?(@|lld|ld|d|u|lu|f|\.\d+f|s)").unwrap();
+    let placeholder = Regex::new(r"%%|%(\d+\$)?(@|lld|ld|d|u|lu|f|\.\d+f|s)").unwrap();
     let mut out = String::from("^");
     let mut last = 0;
     for m in placeholder.find_iter(fmt) {
         out.push_str(&regex::escape(&fmt[last..m.start()]));
-        out.push_str("(.+?)");
+        if m.as_str() == "%%" {
+            out.push('%');
+        } else {
+            out.push_str("(.+?)");
+        }
         last = m.end();
     }
     out.push_str(&regex::escape(&fmt[last..]));
@@ -198,6 +202,10 @@ mod tests {
         assert_eq!(&r2.captures("要运行“Probe Edit”吗？").unwrap()[1], "Probe Edit");
         let r3 = Regex::new(&format_to_regex("%@，选择模型")).unwrap();
         assert_eq!(&r3.captures("Neon 高，选择模型").unwrap()[1], "Neon 高");
+        let r4 = Regex::new(&format_to_regex("已使用 %d%%")).unwrap();
+        assert_eq!(&r4.captures("已使用 28%").unwrap()[1], "28");
+        let r5 = Regex::new(&format_to_regex("%d%% used")).unwrap();
+        assert_eq!(&r5.captures("65% used").unwrap()[1], "65");
     }
 
     #[test]

@@ -42,21 +42,31 @@ const MAX_SYNC_SESSIONS = 200
 const ANCHOR_SIZES = [32, 20, 12, 8] as const
 
 /**
- * FIFO mutex serializing turns across Gemini.app's single desktop window.
+ * Per-session FIFO mutex.
  *
- * Prevents background auxiliary requests (e.g. `purpose: 'session-title'`) from clicking
- * "New Chat" or opening delete confirmation menus while an active multi-step turn is streaming.
+ * Serializes turns ONLY within the exact same `sessionId` (so a single conversation cannot race
+ * its own `replayState`), while allowing different DSH sessions (Session A, Session B, subagents)
+ * and auxiliary requests (`purpose: 'session-title'`) to dispatch concurrently to the Rust daemon's
+ * Time-Sliced Round-Robin AX Scheduler.
  */
-class WindowTurnQueue {
-  private locked = false
-  private readonly waiters: Array<{ grant: (release: () => void) => void; cancel: () => void }> = []
+class SessionTurnQueue {
+  private readonly queues = new Map<string, {
+    locked: boolean
+    waiters: Array<{ grant: (release: () => void) => void; cancel: () => void }>
+  }>()
 
-  async acquire(signal?: AbortSignal): Promise<(() => void) | 'aborted'> {
+  async acquire(key: string, signal?: AbortSignal): Promise<(() => void) | 'aborted'> {
     if (signal?.aborted) return 'aborted'
-    if (!this.locked) {
-      this.locked = true
-      return this.makeRelease()
+    let q = this.queues.get(key)
+    if (!q) {
+      q = { locked: false, waiters: [] }
+      this.queues.set(key, q)
     }
+    if (!q.locked) {
+      q.locked = true
+      return this.makeRelease(key, q)
+    }
+    const bucket = q
     return await new Promise<(() => void) | 'aborted'>((resolve) => {
       const entry = {
         grant: (release: () => void) => {
@@ -68,25 +78,32 @@ class WindowTurnQueue {
         },
       }
       const onAbort = () => {
-        const idx = this.waiters.indexOf(entry)
-        if (idx !== -1) this.waiters.splice(idx, 1)
+        const idx = bucket.waiters.indexOf(entry)
+        if (idx !== -1) bucket.waiters.splice(idx, 1)
+        if (!bucket.locked && bucket.waiters.length === 0) {
+          this.queues.delete(key)
+        }
         entry.cancel()
       }
       signal?.addEventListener('abort', onAbort, { once: true })
-      this.waiters.push(entry)
+      bucket.waiters.push(entry)
     })
   }
 
-  private makeRelease(): () => void {
+  private makeRelease(
+    key: string,
+    bucket: { locked: boolean; waiters: Array<{ grant: (release: () => void) => void; cancel: () => void }> },
+  ): () => void {
     let released = false
     return () => {
       if (released) return
       released = true
-      const next = this.waiters.shift()
+      const next = bucket.waiters.shift()
       if (next) {
-        next.grant(this.makeRelease())
+        next.grant(this.makeRelease(key, bucket))
       } else {
-        this.locked = false
+        bucket.locked = false
+        this.queues.delete(key)
       }
     }
   }
@@ -552,6 +569,8 @@ function buildDeltaPrompt(
       `调用 "${mcpServerName}" 工具时请传入 _dsh_sid="${sid}"。` +
       `所有本地文件读写、搜索、终端命令及 git 操作都必须通过 "${mcpServerName}" MCP 工具执行（不要调用 Gemini 内置的 git MCP 或其他本地工具），不要凭空猜测文件内容。`,
     )
+  } else {
+    headerLines.push(`(调用 "${mcpServerName}" MCP 工具时请继续传入 _dsh_sid="${sid}")`)
   }
 
   const body = latestText || (imageRefs.length > 0 ? '请查看附带的图片并按要求处理。' : '继续。')
@@ -574,7 +593,7 @@ export class GeminiDesktopAdapter {
    */
   private readonly sessionSyncState = new Map<string, GeminiReplayState>()
   private readonly deletedChatIds = new Set<string>()
-  private readonly windowQueue = new WindowTurnQueue()
+  private readonly sessionQueue = new SessionTurnQueue()
 
   constructor(
     private readonly daemon: DaemonClient,
@@ -714,7 +733,10 @@ export class GeminiDesktopAdapter {
     const model = options.model === 'default' ? undefined : options.model
 
     if (!turn) {
-      const acquired = await this.windowQueue.acquire(options.signal)
+      const queueKey = isAuxiliary
+        ? `aux:${randomUUID()}`
+        : `session:${sid ?? 'default'}`
+      const acquired = await this.sessionQueue.acquire(queueKey, options.signal)
       if (acquired === 'aborted') {
         yield {
           type: 'finish',

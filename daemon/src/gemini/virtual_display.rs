@@ -92,9 +92,9 @@ impl VirtualDisplayHandle {
         Some((x, y, w, h))
     }
 
-    /// Post a cursor-free right-click to a global AX coordinate lying on the virtual display.
+    /// Post a cursor-free mouse click to a global AX coordinate lying on the virtual display.
     /// Does not move the user's cursor or steal focus from the user's active application.
-    pub fn right_click_global(&self, global_x: f64, global_y: f64) -> Result<(), String> {
+    fn click_global(&self, global_x: f64, global_y: f64, button: MouseButton) -> Result<(), String> {
         let id = self
             .display_id()
             .ok_or_else(|| "虚拟显示器未激活".to_string())?;
@@ -112,10 +112,18 @@ impl VirtualDisplayHandle {
         let mut input = Input::new(id).map_err(|e| format!("初始化虚拟屏输入失败：{e}"))?;
         input.set_confirm_timeout(Duration::from_millis(1200));
         input
-            .post(MouseDown::new(pt, MouseButton::Right))
-            .map_err(|e| format!("虚拟屏右键按下失败：{e}"))?;
-        let _ = input.post(MouseUp::new(pt, MouseButton::Right));
+            .post(MouseDown::new(pt, button))
+            .map_err(|e| format!("虚拟屏鼠标按下失败：{e}"))?;
+        let _ = input.post(MouseUp::new(pt, button));
         Ok(())
+    }
+
+    pub fn left_click_global(&self, global_x: f64, global_y: f64) -> Result<(), String> {
+        self.click_global(global_x, global_y, MouseButton::Left)
+    }
+
+    pub fn right_click_global(&self, global_x: f64, global_y: f64) -> Result<(), String> {
+        self.click_global(global_x, global_y, MouseButton::Right)
     }
 }
 

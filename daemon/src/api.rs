@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,9 @@ use tokio_stream::StreamExt;
 use crate::gemini::setup::{self, DEFAULT_SERVER_NAME};
 use crate::gemini::worker::{Event as DriverEvent, GeminiHandle};
 use crate::types::{
-    ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus, PressCardRequest, RegisterMcpRequest,
-    RegisterMcpResponse, SendTurnRequest, StreamEvent, WindowRequest,
+    data_dir, ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus, PressCardRequest,
+    RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest, SendTurnRequest, StreamEvent,
+    WindowRequest,
 };
 
 /// Fallback idle timeout (when Gemini has not emitted an explicit `finished` marker yet).
@@ -67,8 +68,7 @@ fn should_complete_on_idle(c: IdleCheck) -> bool {
             && c.started_elapsed > MIN_TURN_AGE_WITH_ROW
             && idle > IDLE_FALLBACK_WITH_ROW
     } else {
-        c.started_elapsed > MIN_TURN_AGE_WITHOUT_ROW
-            && idle > IDLE_FALLBACK_WITHOUT_ROW
+        c.started_elapsed > MIN_TURN_AGE_WITHOUT_ROW && idle > IDLE_FALLBACK_WITHOUT_ROW
     }
 }
 
@@ -83,11 +83,30 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn zeroed_token_usage(existing: Option<&serde_json::Value>) -> serde_json::Value {
+    let tokenizer = existing
+        .and_then(|t| t.get("tokenizer"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("ai-tokenizer (gemini-3-pro)");
+    json!({
+        "tokenizer": tokenizer,
+        "turns": 0,
+        "totalInputTokens": 0,
+        "totalCacheReadTokens": 0,
+        "totalOutputTokens": 0,
+        "totalReasoningTokens": 0,
+        "totalTokens": 0,
+        "lastTurn": serde_json::Value::Null,
+    })
+}
+
 pub struct AppState {
     pub gemini: GeminiHandle,
     pub status: Mutex<GeminiStatus>,
     pub telemetry: Mutex<serde_json::Value>,
     pub auth_token: Option<String>,
+    token_reset_epoch: AtomicU64,
+    last_mcp_reg: Mutex<Option<RegisterMcpRequest>>,
     active_turns: Mutex<HashMap<i64, ActiveTurn>>,
     next_turn_id: AtomicI64,
 }
@@ -99,15 +118,138 @@ impl AppState {
             status: Mutex::new(GeminiStatus::default()),
             telemetry: Mutex::new(json!({})),
             auth_token,
+            token_reset_epoch: AtomicU64::new(0),
+            last_mcp_reg: Mutex::new(None),
             active_turns: Mutex::new(HashMap::new()),
             next_turn_id: AtomicI64::new(1),
         })
     }
 
+    pub fn current_reset_epoch(&self) -> u64 {
+        self.token_reset_epoch.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_token_usage(&self) -> u64 {
+        let next_epoch = self.token_reset_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut tel = self.telemetry.lock();
+        let zeroed = zeroed_token_usage(tel.get("tokenUsage"));
+        if let Some(obj) = tel.as_object_mut() {
+            obj.insert("tokenUsage".into(), zeroed);
+            obj.insert("ackResetEpoch".into(), json!(next_epoch));
+        } else {
+            *tel = json!({
+                "tokenUsage": zeroed,
+                "ackResetEpoch": next_epoch,
+            });
+        }
+        next_epoch
+    }
+
+    pub fn ingest_telemetry(&self, mut payload: serde_json::Value) -> u64 {
+        let epoch = self.current_reset_epoch();
+        if epoch > 0 {
+            let ack = payload
+                .get("ackResetEpoch")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if ack < epoch {
+                let zeroed = zeroed_token_usage(payload.get("tokenUsage"));
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("tokenUsage".into(), zeroed);
+                }
+            }
+        }
+        *self.telemetry.lock() = payload;
+        epoch
+    }
+
+    pub async fn stop_chat_by_id(&self, chat_id: &str) -> Result<Vec<i64>, String> {
+        let removed_turns: Vec<i64> = {
+            let mut map = self.active_turns.lock();
+            let ids: Vec<i64> = map
+                .iter()
+                .filter(|(_, a)| a.chat_id == chat_id)
+                .map(|(k, _)| *k)
+                .collect();
+            for id in &ids {
+                if let Some(a) = map.remove(id) {
+                    let _ = a.tx.send(StreamEvent::Done {
+                        chat_id: chat_id.to_string(),
+                        turn_id: *id,
+                        reason: "stopped".into(),
+                        markdown: a.last_markdown,
+                    });
+                }
+            }
+            ids
+        };
+        self.gemini.unwatch(chat_id, None);
+        self.gemini.stop(chat_id).await?;
+        Ok(removed_turns)
+    }
+
+    pub fn apply_mcp_registration(
+        &self,
+        req: RegisterMcpRequest,
+    ) -> Result<RegisterMcpResponse, String> {
+        let name = req
+            .server_name
+            .as_deref()
+            .unwrap_or(DEFAULT_SERVER_NAME)
+            .to_string();
+        *self.last_mcp_reg.lock() = Some(req.clone());
+        let changed =
+            setup::ensure_registered(&name, &req.server_url, &req.token, &req.description)
+                .map_err(|e| e.to_string())?;
+        self.status.lock().mcp_config = Some(setup::inspect_registration(&name));
+        let restarted = changed && req.restart_if_changed;
+        if restarted {
+            self.gemini.restart();
+        }
+        Ok(RegisterMcpResponse { changed, restarted })
+    }
+
+    pub fn repair_mcp_registration(&self) -> Result<RegisterMcpResponse, String> {
+        let cached = self.last_mcp_reg.lock().clone();
+        let req = match cached {
+            Some(mut r) => {
+                r.restart_if_changed = true;
+                r
+            }
+            None => {
+                let server_url = self
+                    .telemetry
+                    .lock()
+                    .get("mcp")
+                    .and_then(|m| m.get("serverUrl"))
+                    .and_then(|u| u.as_str())
+                    .filter(|u| !u.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "http://127.0.0.1:41937/mcp".to_string());
+                let token_path = data_dir().join("mcp.token");
+                let token = std::fs::read_to_string(&token_path)
+                    .map(|s| s.trim().to_string())
+                    .ok()
+                    .filter(|s| s.len() >= 16)
+                    .ok_or_else(|| {
+                        "尚未获取到 DSH 插件的 MCP 凭证，请确保 DSH 正在运行".to_string()
+                    })?;
+                RegisterMcpRequest {
+                    server_name: Some(DEFAULT_SERVER_NAME.to_string()),
+                    server_url,
+                    token,
+                    description: "DeepSeek Harness (DSH) local coding tools bridge. Use these tools for all local file operations, code search, and shell commands; pass _dsh_sid from the [DSH sid=...] message header.".to_string(),
+                    restart_if_changed: true,
+                }
+            }
+        };
+        self.apply_mcp_registration(req)
+    }
+
     pub fn on_driver_event(self: &Arc<Self>, ev: DriverEvent) {
         match ev {
             DriverEvent::Status(s) => {
-                *self.status.lock() = s;
+                *self.status.lock() = *s;
             }
             DriverEvent::TurnSuperseded { chat_id, turn_id } => {
                 if let Some(active) = self.active_turns.lock().remove(&turn_id) {
@@ -149,6 +291,7 @@ impl AppState {
                             active.user_seen = true;
                         }
                         if let Some(r) = row {
+                            let r = *r;
                             let md = r.markdown.unwrap_or_default();
                             if !md.is_empty() {
                                 active.last_markdown = md.clone();
@@ -313,10 +456,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/dashboard", get(dashboard))
         .route("/telemetry", post(update_telemetry))
+        .route("/telemetry/reset", post(reset_telemetry))
         .route("/models", get(models))
         .route("/models/refresh", post(refresh_models))
+        .route("/models/select", post(select_model))
         .route("/turns", post(send_turn_stream))
         .route("/chats", get(list_chats))
+        .route("/chats/cleanup", post(cleanup_chats))
         .route("/chats/{chat_id}/stop", post(stop_chat))
         .route("/chats/{chat_id}/card", post(press_card))
         .route("/chats/{chat_id}", delete(delete_chat))
@@ -325,6 +471,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/selftest", post(run_selftest))
         .route("/accessibility/open", post(open_accessibility))
         .route("/mcp/register", post(register_mcp))
+        .route("/mcp/repair", post(repair_mcp))
         .layer(middleware::from_fn_with_state(state.clone(), guard_http_request))
         .with_state(state)
 }
@@ -339,6 +486,7 @@ async fn dashboard(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(json!({
         "status": status,
         "telemetry": telemetry,
+        "resetEpoch": st.current_reset_epoch(),
     }))
 }
 
@@ -346,13 +494,31 @@ async fn update_telemetry(
     State(st): State<Arc<AppState>>,
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    *st.telemetry.lock() = payload;
-    (StatusCode::OK, Json(json!({ "ok": true })))
+    let reset_epoch = st.ingest_telemetry(payload);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "resetEpoch": reset_epoch })),
+    )
+}
+
+async fn reset_telemetry(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let reset_epoch = st.reset_token_usage();
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "resetEpoch": reset_epoch })),
+    )
 }
 
 async fn list_chats(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     match st.gemini.list_chats().await {
         Ok(chats) => (StatusCode::OK, Json(json!({ "chats": chats }))).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn cleanup_chats(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    match st.gemini.cleanup_inactive_chats().await {
+        Ok(deleted) => (StatusCode::OK, Json(json!({ "ok": true, "deleted": deleted }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -363,12 +529,27 @@ async fn models(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "phase": s.phase,
         "models": s.models,
         "currentModel": s.current_model,
+        "modelsSyncedAtMs": s.models_synced_at_ms,
     }))
 }
 
 async fn refresh_models(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     match st.gemini.refresh_models().await {
         Ok(models) => (StatusCode::OK, Json(json!({ "models": models }))).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn select_model(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<SelectModelRequest>,
+) -> impl IntoResponse {
+    match st.gemini.select_model(&req.model).await {
+        Ok(chosen) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "currentModel": chosen })),
+        )
+            .into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -383,7 +564,6 @@ async fn send_turn_stream(
     let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
     let st_clone = st.clone();
 
-    // Register before calling send_turn so early observations are never dropped.
     st.active_turns.lock().insert(
         turn_id,
         ActiveTurn {
@@ -396,8 +576,6 @@ async fn send_turn_stream(
         },
     );
 
-    // Immediately clean up `active_turns` and `watches` as soon as the SSE client disconnects,
-    // even if no new `DriverEvent::Observation` arrives.
     let st_disconnect = st.clone();
     let tx_disconnect = tx.clone();
     tokio::spawn(async move {
@@ -458,28 +636,8 @@ async fn stop_chat(
     State(st): State<Arc<AppState>>,
     Path(chat_id): Path<String>,
 ) -> impl IntoResponse {
-    let removed_turns: Vec<i64> = {
-        let mut map = st.active_turns.lock();
-        let ids: Vec<i64> = map
-            .iter()
-            .filter(|(_, a)| a.chat_id == chat_id)
-            .map(|(k, _)| *k)
-            .collect();
-        for id in &ids {
-            if let Some(a) = map.remove(id) {
-                let _ = a.tx.send(StreamEvent::Done {
-                    chat_id: chat_id.clone(),
-                    turn_id: *id,
-                    reason: "stopped".into(),
-                    markdown: a.last_markdown,
-                });
-            }
-        }
-        ids
-    };
-    st.gemini.unwatch(&chat_id, None);
-    match st.gemini.stop(&chat_id).await {
-        Ok(()) => (
+    match st.stop_chat_by_id(&chat_id).await {
+        Ok(removed_turns) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "stoppedTurns": removed_turns })),
         )
@@ -493,7 +651,11 @@ async fn press_card(
     Path(chat_id): Path<String>,
     Json(req): Json<PressCardRequest>,
 ) -> impl IntoResponse {
-    match st.gemini.press_card(&chat_id, &req.card_key, &req.button_id).await {
+    match st
+        .gemini
+        .press_card(&chat_id, &req.card_key, &req.button_id)
+        .await
+    {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
@@ -546,24 +708,20 @@ async fn register_mcp(
     State(st): State<Arc<AppState>>,
     Json(req): Json<RegisterMcpRequest>,
 ) -> impl IntoResponse {
-    let name = req.server_name.as_deref().unwrap_or(DEFAULT_SERVER_NAME);
-    match setup::ensure_registered(name, &req.server_url, &req.token, &req.description) {
-        Ok(changed) => {
-            let restarted = changed && req.restart_if_changed;
-            if restarted {
-                st.gemini.restart();
-            }
-            (
-                StatusCode::OK,
-                Json(RegisterMcpResponse { changed, restarted }),
-            )
-                .into_response()
-        }
+    match st.apply_mcp_registration(req) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
+            Json(json!({ "error": e })),
         )
             .into_response(),
+    }
+}
+
+async fn repair_mcp(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    match st.repair_mcp_registration() {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
 
@@ -613,7 +771,6 @@ mod tests {
 
     #[test]
     fn idle_fallback_tolerates_transient_mcp_gaps_and_fires_after_threshold() {
-        // 4s gap during MCP tool call / UI redraw must NOT cut off the stream.
         assert!(!should_complete_on_idle(IdleCheck {
             running: false,
             user_seen: true,
@@ -624,7 +781,6 @@ mod tests {
             started_elapsed: Duration::from_secs(10),
             idle_elapsed: Some(Duration::from_secs(4)),
         }));
-        // Sustained idle past threshold with markdown closes cleanly.
         assert!(should_complete_on_idle(IdleCheck {
             running: false,
             user_seen: true,
@@ -637,6 +793,33 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn reset_token_usage_guards_against_stale_telemetry_overwrites() {
+        let gemini = GeminiHandle::detached_for_test();
+        let state = AppState::new(gemini, None);
+        state.ingest_telemetry(json!({
+            "tokenUsage": { "turns": 5, "totalTokens": 12000 },
+            "ackResetEpoch": 0,
+        }));
+        let ep = state.reset_token_usage();
+        assert_eq!(ep, 1);
+        assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 0);
+
+        // Stale heartbeat with ackResetEpoch 0 must NOT overwrite the reset zeroed counters.
+        state.ingest_telemetry(json!({
+            "tokenUsage": { "turns": 5, "totalTokens": 12000 },
+            "ackResetEpoch": 0,
+        }));
+        assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 0);
+
+        // Once plugin acknowledges epoch 1, fresh usage is recorded normally.
+        state.ingest_telemetry(json!({
+            "tokenUsage": { "turns": 1, "totalTokens": 350 },
+            "ackResetEpoch": 1,
+        }));
+        assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 350);
+    }
+
     #[tokio::test]
     async fn http_guard_blocks_cross_origin_and_enforces_bearer_token() {
         let gemini = GeminiHandle::detached_for_test();
@@ -647,11 +830,13 @@ mod tests {
             let _ = axum::serve(listener, router(state)).await;
         });
 
-        // 1. `/health` without Origin works for loopback readiness checks.
-        let s1 = send_raw_http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
+        let s1 = send_raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert_eq!(s1, 200);
 
-        // 2. `/health` WITH Origin header (browser cross-origin probe) is rejected with 403.
         let s2 = send_raw_http(
             addr,
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
@@ -659,11 +844,13 @@ mod tests {
         .await;
         assert_eq!(s2, 403);
 
-        // 3. Protected endpoint without Bearer token returns 401.
-        let s3 = send_raw_http(addr, "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
+        let s3 = send_raw_http(
+            addr,
+            "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert_eq!(s3, 401);
 
-        // 4. Protected endpoint with wrong Bearer token returns 401.
         let s4 = send_raw_http(
             addr,
             "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
@@ -671,7 +858,6 @@ mod tests {
         .await;
         assert_eq!(s4, 401);
 
-        // 5. Protected endpoint with valid Bearer token succeeds.
         let s5 = send_raw_http(
             addr,
             "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-daemon-tok\r\nConnection: close\r\n\r\n",
@@ -679,7 +865,6 @@ mod tests {
         .await;
         assert_eq!(s5, 200);
 
-        // 6. Protected endpoint WITH valid Bearer token AND Origin header is still rejected with 403.
         let s6 = send_raw_http(
             addr,
             "POST /restart HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer secret-daemon-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

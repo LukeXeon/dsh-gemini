@@ -9,12 +9,41 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 
-use crate::types::{data_dir, home_dir};
+use crate::types::{data_dir, home_dir, McpConfigHealth};
 
 pub const DEFAULT_SERVER_NAME: &str = "dsh";
 
 pub fn mcp_config_path() -> PathBuf {
     home_dir().join(".gemini").join("config").join("mcp_config.json")
+}
+
+/// Non-mutating check of `~/.gemini/config/mcp_config.json` for `server_name`.
+pub fn inspect_registration(server_name: &str) -> McpConfigHealth {
+    let path = mcp_config_path();
+    let config_path = path.display().to_string();
+    let parsed = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let entry = parsed
+        .as_ref()
+        .and_then(|v| v.get("mcpServers"))
+        .and_then(|s| s.get(server_name));
+    let configured_url = entry
+        .and_then(|e| e.get("serverUrl"))
+        .and_then(|u| u.as_str())
+        .map(str::to_string);
+    let has_auth = entry
+        .and_then(|e| e.get("headers"))
+        .and_then(|h| h.get("Authorization"))
+        .and_then(|a| a.as_str())
+        .map(|s| s.starts_with("Bearer ") && s.len() > 10)
+        .unwrap_or(false);
+    McpConfigHealth {
+        config_path,
+        server_name: server_name.to_string(),
+        registered: configured_url.is_some() && has_auth,
+        configured_url,
+    }
 }
 
 pub fn desired_entry(server_url: &str, token: &str, description: &str) -> Value {

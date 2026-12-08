@@ -17,6 +17,14 @@ pub fn daemon_token_path() -> PathBuf {
     data_dir().join("daemon.token")
 }
 
+pub fn runtime_cache_path() -> PathBuf {
+    data_dir().join("runtime_cache.json")
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
 /// Load or atomically generate a 24-byte hex bearer secret in `~/.dsh-gemini/daemon.token` (mode 0600).
 pub fn ensure_daemon_token() -> anyhow::Result<String> {
     if let Ok(env_tok) = std::env::var("DSH_GEMINI_DAEMON_TOKEN") {
@@ -53,6 +61,43 @@ pub fn ensure_daemon_token() -> anyhow::Result<String> {
     Ok(token)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCache {
+    pub version: Option<String>,
+    pub ui_language: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub current_model: Option<String>,
+    pub models_synced_at_ms: Option<i64>,
+    pub account_tier: Option<String>,
+    pub quota_details: Option<QuotaDetails>,
+}
+
+pub fn load_runtime_cache() -> RuntimeCache {
+    let path = runtime_cache_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_runtime_cache(cache: &RuntimeCache) {
+    let dir = data_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(cache) else {
+        return;
+    };
+    let path = runtime_cache_path();
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum DriverPhase {
@@ -76,12 +121,102 @@ pub enum QuotaState {
     Exhausted,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuotaPoolKind {
+    FiveHour,
+    Weekly,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaPool {
+    pub kind: QuotaPoolKind,
+    pub title: String,
+    pub percent_used: u8,
+    pub percent_remaining: u8,
+    pub reset_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaDetails {
+    #[serde(default)]
+    pub pools: Vec<QuotaPool>,
+    pub credits_remaining: Option<i64>,
+    pub credits_text: Option<String>,
+    pub source_updated_text: Option<String>,
+    pub synced_at_ms: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSummary {
+    pub chat_id: String,
+    pub title: String,
+    pub badge: Option<String>,
+    pub badge_text: Option<String>,
+    pub selected: bool,
+    pub watched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveCardSnapshot {
+    pub chat_id: String,
+    pub chat_title: Option<String>,
+    pub key: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_display: Option<String>,
+    pub details: String,
+    pub buttons: Vec<ConfirmButtonEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfigHealth {
+    pub config_path: String,
+    pub server_name: String,
+    pub registered: bool,
+    pub configured_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfTestItem {
     pub name: String,
     pub ok: bool,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxSchedulerStatus {
+    pub mode: String,
+    pub slice_quantum_ms: u64,
+    pub active_sessions: usize,
+    #[serde(default)]
+    pub active_chat_ids: Vec<String>,
+    pub current_slice: String,
+    pub pending_cleanup: usize,
+    pub completed_slices: u64,
+}
+
+impl Default for AxSchedulerStatus {
+    fn default() -> Self {
+        Self {
+            mode: "timeSlicedRoundRobin".to_string(),
+            slice_quantum_ms: 950,
+            active_sessions: 0,
+            active_chat_ids: Vec::new(),
+            current_slice: "idle".to_string(),
+            pending_cleanup: 0,
+            completed_slices: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -102,6 +237,24 @@ pub struct GeminiStatus {
     pub models: Vec<String>,
     pub current_model: Option<String>,
     pub quota: QuotaState,
+    #[serde(default)]
+    pub account_tier: Option<String>,
+    #[serde(default)]
+    pub quota_details: Option<QuotaDetails>,
+    #[serde(default)]
+    pub chats: Vec<ChatSummary>,
+    #[serde(default)]
+    pub active_card: Option<ActiveCardSnapshot>,
+    #[serde(default)]
+    pub mcp_config: Option<McpConfigHealth>,
+    #[serde(default)]
+    pub scheduler: AxSchedulerStatus,
+    #[serde(default)]
+    pub models_synced_at_ms: Option<i64>,
+    #[serde(default)]
+    pub chats_synced_at_ms: Option<i64>,
+    #[serde(default)]
+    pub health_synced_at_ms: Option<i64>,
     pub selftest: Vec<SelfTestItem>,
 }
 
@@ -117,6 +270,12 @@ pub struct SendTurnRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectModelRequest {
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterMcpRequest {
     pub server_name: Option<String>,
@@ -183,7 +342,7 @@ pub enum StreamEvent {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmCardEvent {
     pub key: String,
@@ -194,7 +353,7 @@ pub struct ConfirmCardEvent {
     pub buttons: Vec<ConfirmButtonEvent>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmButtonEvent {
     pub id: String,
@@ -250,5 +409,38 @@ mod tests {
         assert_eq!(d["type"], "done");
         assert_eq!(d["chatId"], "c_1");
         assert_eq!(d["turnId"], 7);
+    }
+
+    #[test]
+    fn quota_details_and_status_serialize_camel_case() {
+        let q = QuotaDetails {
+            pools: vec![
+                QuotaPool {
+                    kind: QuotaPoolKind::FiveHour,
+                    title: "5 小时限额".into(),
+                    percent_used: 24,
+                    percent_remaining: 76,
+                    reset_text: Some("重置时间：07:00".into()),
+                },
+                QuotaPool {
+                    kind: QuotaPoolKind::Weekly,
+                    title: "每周限额".into(),
+                    percent_used: 41,
+                    percent_remaining: 59,
+                    reset_text: Some("重置时间：周一 08:00".into()),
+                },
+            ],
+            credits_remaining: Some(250),
+            credits_text: Some("剩余点数：250".into()),
+            source_updated_text: Some("更新时间：刚刚".into()),
+            synced_at_ms: 1_700_000_000_000,
+            error: None,
+        };
+        let v = serde_json::to_value(&q).unwrap();
+        assert_eq!(v["pools"][0]["kind"], "fiveHour");
+        assert_eq!(v["pools"][0]["percentUsed"], 24);
+        assert_eq!(v["pools"][0]["percentRemaining"], 76);
+        assert_eq!(v["pools"][1]["kind"], "weekly");
+        assert_eq!(v["creditsRemaining"], 250);
     }
 }

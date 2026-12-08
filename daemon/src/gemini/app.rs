@@ -57,6 +57,11 @@ fn is_near_corner(pos: (f64, f64), corner: (f64, f64)) -> bool {
     (pos.0 - corner.0).abs() <= 48.0 && (pos.1 - corner.1).abs() <= 48.0
 }
 
+fn is_settings_title(title: &str) -> bool {
+    let t = title.trim();
+    t.eq_ignore_ascii_case("settings") || t == "设置" || t == "設定"
+}
+
 fn primary_window(pid: i32) -> Option<El> {
     let app = El::app(pid);
     let mut fallback = None;
@@ -65,7 +70,7 @@ fn primary_window(pid: i32) -> Option<El> {
         if n.subrole == "AXStandardWindow" && n.title.starts_with("Gemini") {
             return Some(w);
         }
-        if fallback.is_none() && n.subrole == "AXStandardWindow" {
+        if fallback.is_none() && n.subrole == "AXStandardWindow" && !is_settings_title(&n.title) {
             fallback = Some(w);
         }
     }
@@ -106,6 +111,26 @@ pub fn park_on_virtual_display(
         return true;
     }
     false
+}
+
+/// Move an auxiliary window (such as Gemini's `SettingsWindow`) onto the virtual display
+/// (or offscreen corner in legacy fallback mode) without disturbing `saved_pos`.
+pub fn park_auxiliary_window(win: &El, vdisp: Option<&VirtualDisplayHandle>) {
+    if let Some(vd) = vdisp.filter(|v| v.is_active()) {
+        if let Some(b) = vd.bounds() {
+            if let Some((cx, cy)) = win.point_attr("AXPosition") {
+                if b.contains_point(cx, cy) {
+                    return;
+                }
+            }
+            let x = (b.x + 80.0).round();
+            let y = (b.y + 48.0).round();
+            let _ = win.set_point("AXPosition", x, y);
+            return;
+        }
+    }
+    let corner = offscreen_corner();
+    let _ = win.set_point("AXPosition", corner.0, corner.1);
 }
 
 /// Returns true if Gemini's main window is currently positioned inside the virtual display.
