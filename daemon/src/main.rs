@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod ax_guide;
 mod gemini;
 mod types;
 
@@ -96,11 +97,9 @@ async fn run_selftest(state: State<'_, ManagedState>) -> Result<Vec<SelfTestItem
 
 #[tauri::command]
 fn open_accessibility() -> Result<(), String> {
-    std::process::Command::new("open")
-        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("无法打开系统设置：{e}"))
+    ax_guide::open_system_settings_accessibility()?;
+    ax_guide::show_async();
+    Ok(())
 }
 
 #[tauri::command]
@@ -196,6 +195,7 @@ fn main() {
             app.set_activation_policy(ActivationPolicy::Accessory);
 
             let app_handle = app.handle().clone();
+            ax_guide::register_app_handle(app_handle.clone());
             let pump_state = server_state.clone();
 
             // Start the Axum HTTP server + driver event pump on a background Tokio runtime.
@@ -230,6 +230,9 @@ fn main() {
                                         let _ = ev_handle.run_on_main_thread(move || {
                                             show_control_panel(&h);
                                         });
+                                    }
+                                    if st.ax_trusted {
+                                        ax_guide::close_async();
                                     }
                                     last_blocking = is_blocking;
                                 }

@@ -446,14 +446,14 @@ async fn run_selftest(State(st): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn open_accessibility() -> impl IntoResponse {
-    match std::process::Command::new("open")
-        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-        .spawn()
-    {
-        Ok(_) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+    match crate::ax_guide::open_system_settings_accessibility() {
+        Ok(_) => {
+            crate::ax_guide::show_async();
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("无法打开系统设置：{e}") })),
+            Json(json!({ "error": e })),
         )
             .into_response(),
     }

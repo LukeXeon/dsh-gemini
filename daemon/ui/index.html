@@ -86,6 +86,9 @@
       gap: 10px;
       padding: 6px 8px 14px;
     }
+    .brand * {
+      pointer-events: none;
+    }
 
     .brand-icon {
       width: 30px;
@@ -122,6 +125,13 @@
       margin: 2px 4px 14px;
       font-size: 12px;
       font-weight: 550;
+      min-width: 0;
+    }
+    .status-chip span:last-child {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
     }
 
     .dot {
@@ -177,6 +187,12 @@
       flex-direction: column;
       gap: 3px;
       font-variant-numeric: tabular-nums;
+      min-width: 0;
+    }
+    .sidebar-foot div {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     /* Main */
@@ -193,6 +209,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 12px;
       padding: 0 22px;
       border-bottom: 1px solid var(--border);
     }
@@ -201,12 +218,18 @@
       font-size: 14px;
       font-weight: 620;
       letter-spacing: -0.01em;
+      pointer-events: none;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
     }
 
     .topbar-actions {
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-shrink: 0;
     }
 
     .content {
@@ -235,6 +258,8 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
       transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
     }
     .btn:hover:not(:disabled) { background: var(--surface-2); }
@@ -264,25 +289,26 @@
       padding: 13px 15px;
       border: 1px solid var(--border);
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       justify-content: space-between;
       gap: 14px;
     }
+    .banner > div:first-child { min-width: 0; flex: 1; }
     .banner.warn { background: var(--warn-soft); border-color: rgba(217, 119, 6, 0.35); }
     .banner.info { background: var(--accent-soft); border-color: rgba(37, 99, 235, 0.35); }
     .banner.err  { background: var(--err-soft); border-color: rgba(220, 38, 38, 0.35); }
     .banner-title { font-size: 13px; font-weight: 650; margin-bottom: 3px; }
-    .banner-desc { font-size: 12px; color: var(--text-2); }
+    .banner-desc { font-size: 12px; color: var(--text-2); line-height: 1.5; }
     .banner-actions { display: flex; gap: 8px; flex-shrink: 0; align-items: center; }
 
     /* Cards & Grids */
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
     }
-    @media (max-width: 820px) {
-      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    @media (min-width: 1180px) {
+      .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     }
 
     .card {
@@ -291,6 +317,7 @@
       border-radius: var(--radius);
       padding: 14px 16px;
       box-shadow: var(--shadow);
+      min-width: 0;
     }
 
     .kpi-label {
@@ -300,6 +327,14 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .kpi-label > span:first-child {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
     }
 
     .kpi-value {
@@ -325,8 +360,10 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 12px;
       margin-bottom: 11px;
     }
+    .card-head > div:first-child { min-width: 0; }
 
     .card-title {
       font-size: 13px;
@@ -346,6 +383,9 @@
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+      line-height: 1.4;
     }
     .pill.ok { background: var(--ok-soft); color: var(--ok); }
     .pill.warn { background: var(--warn-soft); color: var(--warn); }
@@ -472,8 +512,8 @@
 </head>
 <body>
   <div class="app">
-    <aside class="sidebar" data-tauri-drag-region>
-      <div class="brand" data-tauri-drag-region>
+    <aside class="sidebar" data-drag-area>
+      <div class="brand">
         <div class="brand-icon">✦</div>
         <div>
           <div class="brand-title">DSH Gemini</div>
@@ -499,8 +539,8 @@
     </aside>
 
     <main class="main">
-      <header class="topbar" data-tauri-drag-region>
-        <div class="topbar-title" id="topbarTitle" data-tauri-drag-region>概览与控制</div>
+      <header class="topbar" data-drag-area>
+        <div class="topbar-title" id="topbarTitle">概览与控制</div>
         <div class="topbar-actions">
           <button class="btn" id="btnToggleWindow">显示 Gemini 窗口</button>
           <button class="btn" id="btnRestart">重启 Gemini</button>
@@ -622,6 +662,18 @@
   <script>
     const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
 
+    // Reliable window dragging across the entire sidebar & topbar (excluding interactive controls).
+    document.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.detail > 1) return;
+      if (!e.target?.closest?.('[data-drag-area]')) return;
+      if (e.target.closest('button, a, input, select, textarea, [data-no-drag]')) return;
+      const win = window.__TAURI__?.window?.getCurrentWindow?.();
+      if (win && typeof win.startDragging === 'function') {
+        e.preventDefault();
+        win.startDragging().catch((err) => console.warn('startDragging failed:', err));
+      }
+    });
+
     const PHASE_MAP = {
       ready: { label: '就绪', color: 'var(--ok)', pulse: false },
       busy: { label: '处理中', color: 'var(--accent)', pulse: true },
@@ -687,7 +739,7 @@
           <div class="banner warn">
             <div>
               <div class="banner-title">需要授予「辅助功能」权限</div>
-              <div class="banner-desc">请在「系统设置 › 隐私与安全性 › 辅助功能」中勾选 <b>DSH Gemini</b>，授权后将自动继续连接。</div>
+              <div class="banner-desc">点击右侧按钮打开系统设置与拖拽窗口，将 <b>DSH Gemini.app</b> 拖入「辅助功能」列表并开启开关，授权后将自动继续连接。</div>
             </div>
             <div class="banner-actions">
               <button class="btn btn-warn" id="bannerOpenAx">打开系统设置</button>
