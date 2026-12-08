@@ -9,14 +9,10 @@
 
 ## 标准重启接力流程
 只有当用户明确要求“重启”时，按改动范围执行对应脚本（脚本先完成全部编译，再脱离父进程延迟 2 秒平滑替换，确保当前轮次回复能正常送达）：
-1. **只改了 `daemon/`（Rust 代码）**：执行 `./scripts/restart-daemon.sh`（热重启守护进程，DSH Web UI 不断线）。
-2. **改了 `plugin/` 或全量更新**：执行 `./scripts/restart-all.sh`（接力重启 daemon + `dsh web`，刷新浏览器即可自动恢复当前会话）。
+1. **只改了 `daemon/`（Rust 代码）**：执行 `./scripts/restart-daemon.sh`（热重启 `DSH Gemini.app` 守护进程，DSH Web UI 不断线）。
+2. **只改了 `plugin/`**：执行 `./scripts/restart-all.sh --plugin-only`（跳过 Rust 编译，接力重启 daemon + `dsh web`）。
+3. **全量更新（`daemon/` + `plugin/`）**：执行 `./scripts/restart-all.sh`（接力重启 `DSH Gemini.app` + `dsh web`，刷新浏览器即可自动恢复当前会话）。
 
 ## 显示 / 隐藏 Gemini 窗口
-- 在 DSH 输入框内直接输入斜杠命令：
-  - `/gemini` 或 `/gemini toggle`：一键切换显示 / 隐藏
-  - `/gemini show`：显示并激活 Gemini.app 窗口
-  - `/gemini hide`：隐藏并停放到屏幕右下角 1px
-  - `/gemini status`：查看 Gemini 状态与模型列表
-  - `/gemini restart`：重启 Gemini.app（重新加载 MCP 工具）
-- 或在终端执行 `./scripts/gemini-window.sh [show|hide|toggle|status|restart]`。
+- 通过 macOS 顶部菜单栏的 **DSH Gemini** 控制面板一键显示 / 隐藏、刷新模型、重启 Gemini 或运行自检。
+- 或在终端执行 `./scripts/gemini-window.sh [show|hide|toggle|status|restart]`（隐藏时停放至虚拟显示器）。

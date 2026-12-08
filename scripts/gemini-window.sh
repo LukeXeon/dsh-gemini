@@ -12,7 +12,7 @@ case "$CMD" in
     ;;
   hide)
     curl -sf -X POST "$BASE_URL/window" -H 'content-type: application/json' -d '{"show":false}' >/dev/null
-    echo "Gemini 窗口已隐藏并停放到右下角 1px"
+    echo "Gemini 窗口已隐藏至后台虚拟显示器"
     ;;
   toggle)
     HIDDEN="$(curl -sf "$BASE_URL/health" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.showWindow ? "false" : "true")')"
@@ -20,7 +20,7 @@ case "$CMD" in
     if [[ "$HIDDEN" == "true" ]]; then
       echo "Gemini 窗口已显示"
     else
-      echo "Gemini 窗口已隐藏并停放到右下角 1px"
+      echo "Gemini 窗口已隐藏至后台虚拟显示器"
     fi
     ;;
   status)

@@ -3,3 +3,5 @@ plugin/node_modules/
 plugin/dist/
 .DS_Store
 *.log
+.idea/
+.buildcache/
