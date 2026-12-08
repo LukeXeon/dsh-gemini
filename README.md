@@ -1,44 +1,109 @@
 # dsh-gemini
 
-Drive **Gemini.app Task Mode (Native MCP)** directly inside **DeepSeek Harness (`dsh`)** without building a custom IDE or degrading Gemini to prompt-hacked OpenAI tool calling.
+在 **DeepSeek Harness (`dsh`)** 中直接驱动 **macOS Gemini 桌面版的任务模式（Task Mode + 原生 MCP）**，无需自建编码 IDE，也无需将 Gemini 降级为 prompt 拼接的伪工具调用。
 
-## Architecture
+## 背景与由来
+
+本项目脱胎于前作 **GCode**（一个基于 Tauri 2 + React、在后台通过 macOS 辅助功能驱动 Gemini 桌面版任务模式的独立编码 IDE）。实践证明，单独维护一整套 IDE 前端（会话管理、沙箱、权限审批、Diff 视图、终端、附件存储、命令面板等）成本很高；而 **DeepSeek Harness (`dsh`)** 已经把这些基础设施做得很完善，并且通过 Cordis 插件机制开放了 `llm` Adapter 和 `tools` 注册能力。
+
+因此 `dsh-gemini` 将 GCode 的核心驱动能力剥离为一个轻量的本地 Rust 守护进程（`dsh-gemini-daemon`），配合一个**零第三方运行时依赖**的 DSH Cordis 插件（`@dsh-gemini/plugin`），让 Gemini 桌面版直接成为 `dsh` 里的一个原生模型提供方（`Gemini Desktop`）：
+
+- **额度**：使用 Gemini App 的任务模式额度（与普通对话共用 Gemini App 额度池），不进入 Antigravity / 代码模式。
+- **不修改 Gemini**：不注入、不篡改 Gemini.app 本体，仅在 `~/.gemini/config/mcp_config.json` 中维护独立的 `dsh` 条目（与 `gcode` 等其他条目互不冲突），通过 macOS Accessibility API 操控隐藏停放的 Gemini 窗口。
+
+## 工作原理
 
 ```
-DeepSeek Harness (Web/Desktop UI + Session Log + Sandbox + Approvals + Diff + Terminal)
-  └── @dsh-gemini/plugin (Cordis plugin)
+DeepSeek Harness (Web/Desktop UI · Session Log · 沙箱 · 审批 · Diff · 终端)
+  └── @dsh-gemini/plugin (零依赖 Cordis 插件)
         ├── GeminiDesktopAdapter (ctx.llm -> provider: "gemini-desktop")
-        │     ├── Native sessionId + purpose + ReplayEnvelope (incremental sync, auto-clean auxiliary chats)
-        │     └── Streams reasoning-delta / text-delta from dsh-gemini-daemon SSE
-        └── McpBridgeServer (127.0.0.1:41937/mcp)
-              └── Dynamically exposes DSH ctx.tools to Gemini.app; executes every MCP call
-                  through ctx.tools.execute() (full DSH approvals, sandbox, diff & session log)
+        │     ├── 维护 replayState（复用同一 Gemini 对话，仅发送增量消息）
+        │     ├── 物化粘贴图片附件传给 Gemini，结束后自动清理临时文件
+        │     ├── 辅助请求（如会话标题生成）自动新建临时对话并在结束后删除
+        │     └── 消费 daemon SSE，输出 reasoning-delta / text-delta
+        ├── /gemini 斜杠命令（show | hide | toggle | status | restart）
+        └── McpBridgeServer (http://127.0.0.1:41937/mcp, Bearer 认证)
+              └── 动态暴露 DSH ctx.tools 给 Gemini.app；每次调用回落到
+                  ctx.tools.execute()（完整走 DSH 审批、沙箱与 Session Log 工具卡片）
                       ▲
-                      │ Native MCP (HTTP JSON-RPC)
+                      │ 原生 MCP (Streamable HTTP JSON-RPC)
                       │
-                 Gemini.app (Task Mode, parked off-screen 1px + AXObserver anti-flash)
+                 Gemini.app（任务模式，窗口停放至右下角 1px + AXObserver 防闪烁）
                       ▲
                       │ macOS Accessibility API
                       │
-        dsh-gemini-daemon (Rust HTTP/SSE daemon on 127.0.0.1:41936)
+        dsh-gemini-daemon (Rust HTTP/SSE 守护进程 @127.0.0.1:41936)
 ```
 
-## Build
+1. 启动后，插件在 `127.0.0.1:41937/mcp` 拉起本地 MCP 桥，向 `dsh-gemini-daemon` 注册 `~/.gemini/config/mcp_config.json` 中的 `dsh` 条目，并在 DSH 中注册 `Gemini Desktop` 提供方与 `/gemini` 命令。
+2. 你在 DSH 中发送消息时，插件把增量消息加上 `[DSH sid=<sessionId> turn=<nonce>]` 头发送给 daemon；daemon 通过 AX 操作 Gemini.app（新建或复用对话 → 切到「任务」→ 选模型 → 粘贴文本/图片 → 发送）并持续通过 SSE 推送思考步骤、Markdown 增量和完成状态。
+3. Gemini 在执行任务时通过 `client:execute_mcp` 回调本地 MCP 桥，携带 `_dsh_sid`；插件据此定位到对应的 DSH Agent 与当前轮次（`turnBoundaryOf(session).lastTurn`），调用 `ctx.tools.execute()` 执行工具并将 `tool/call`、`tool/result` 写入 DSH Session Log，前端即可正常展示工具调用卡片。
+
+## 架构边界与已知限制
+
+由于底层驱动的是 **Gemini 桌面客户端 UI（而非无状态 HTTP API）**，这套架构存在以下固有边界，无法凭空绕过：
+
+- **上下文压缩（Compaction）无法真正改写云端历史**：
+  - Gemini 对话的上下文由 Gemini 客户端/云端持有，本地无法通过 AX API 直接编辑、删减或替换已有对话里的历史消息。
+  - 当 DSH 发起辅助摘要请求（例如标题生成或压缩总结，`purpose` 属于辅助任务）时，插件会开一个临时 Gemini 对话完成生成后自动删除它；**但主会话对应的云端 Gemini 对话历史不会被同步裁剪**。如果上下文过长，实际需要开启新会话才能彻底脱离旧上下文。
+- **无精确 Token 用量统计**：
+  - Gemini 桌面版界面不暴露 prompt/completion token 计数，因此 DSH 无法拿到真实 token 用量，也无法基于精确 token 阈值做上下文窗口管理。
+- **工具循环由 Gemini 主导，而非 DSH LLM 循环主导**：
+  - DSH 对接常规 API 模型时，是 DSH 自己驱动 `LLM -> tool-call -> tool-result -> LLM`；而在 `dsh-gemini` 中，多步工具调用循环在 Gemini 云端任务模式内完成，本地工具通过 MCP 桥反向回调 DSH 执行。
+  - 单次 MCP 工具调用受 Gemini 云端约 ~20 秒的超时限制（长时间运行的命令需转后台或分步读取）。
+  - Gemini 自身的内置能力（如内置联网搜索、内部思考）不会作为 DSH 的本地工具卡片落盘。
+  - 模型偶尔可能忽略 MCP 工具而直接回答；插件通过 MCP server 描述引导其优先使用 `dsh` 工具。
+- **macOS 与 Gemini UI 结构依赖**：
+  - 仅支持 macOS（需在 **系统设置 › 隐私与安全性 › 辅助功能** 中为终端或 daemon 授权），且需已安装并登录支持任务模式的 Gemini.app。
+  - Gemini.app 必须在后台持续运行，Dock 图标会一直保留（窗口通过停放至右下角 1px + `AXObserver` 防闪烁来隐藏，不修改 Gemini 本体）。
+  - 控件定位依赖 Gemini 的 Accessibility 树和本地化文案；Gemini 大版本改版若导致自检失败，需要更新 `daemon/src/gemini/ui.rs`。
+
+## 环境要求与构建
+
+要求：macOS 14+、已登录的 Gemini 桌面版（支持任务模式）、Rust 1.85+、Node.js >= 24.9.0（推荐 `nvm install 24 && nvm use 24`）。
 
 ```bash
-# 1. Build the Rust AX daemon
+# 1. 构建 Rust AX 守护进程
 cd daemon && cargo build --release
 
-# 2. Build the DSH Cordis plugin
-cd ../plugin && pnpm install && pnpm build
+# 2. 编译 DSH Cordis 插件（零第三方运行时依赖）
+cd ../plugin && ./node_modules/.bin/tsc -p tsconfig.json
 ```
 
-## Run with DeepSeek Harness
-
-Requires Node.js >= 24.9.0 (`nvm install 24 && nvm use 24`).
+## 运行与常用命令
 
 ```bash
+# 一键启动 daemon + dsh web（自动加载 plugin/cordis.patch.yml）
 ./scripts/start.sh
 ```
 
-Then select **Gemini Desktop** in the DSH model picker.
+启动后在 DSH 界面右上角模型选择器中选择 **Gemini Desktop** 即可使用。
+
+### DSH 内置 `/gemini` 命令
+
+- `/gemini show` — 显示 Gemini.app 窗口
+- `/gemini hide` — 隐藏 Gemini.app 窗口（停放至右下角 1px）
+- `/gemini toggle`（或直接 `/gemini`）— 切换显示/隐藏
+- `/gemini status` — 查看 daemon 阶段、窗口状态、当前模型与可用模型列表
+- `/gemini restart` — 重启 Gemini.app（用于重新加载 MCP 工具列表）
+
+### 开发重启接力脚本
+
+在开发调试 `dsh-gemini` 本身时，可使用以下脚本平滑重启对应组件：
+
+```bash
+./scripts/restart-daemon.sh   # 重新编译 release daemon 并安全替换端口 41936 上的旧进程
+./scripts/restart-dsh.sh      # 重新编译插件并重启 dsh web
+```
+
+更多开发与接力约定见 [AGENTS.md](AGENTS.md)。
+
+## 测试
+
+```bash
+# Rust 守护进程 lint + 单元测试
+cd daemon && cargo clippy --all-targets -- -D warnings && cargo test
+
+# TS 插件编译 + 单元测试（需 Node 24）
+cd plugin && ./node_modules/.bin/tsc -p tsconfig.json && node --test test/*.test.mjs
+```

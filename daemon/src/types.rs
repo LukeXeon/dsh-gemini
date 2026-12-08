@@ -107,7 +107,7 @@ pub struct PressCardRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum StreamEvent {
     Started {
         chat_id: String,
@@ -152,4 +152,56 @@ pub struct ConfirmCardEvent {
 pub struct ConfirmButtonEvent {
     pub id: String,
     pub title: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_event_fields_are_camel_case() {
+        let s = serde_json::to_value(StreamEvent::Started {
+            chat_id: "c_1".into(),
+            turn_id: 7,
+        })
+        .unwrap();
+        assert_eq!(s["type"], "started");
+        assert_eq!(s["chatId"], "c_1");
+        assert_eq!(s["turnId"], 7);
+        assert!(s.get("chat_id").is_none());
+
+        let o = serde_json::to_value(StreamEvent::Observation {
+            chat_id: "c_1".into(),
+            turn_id: 7,
+            running: true,
+            user_seen: true,
+            summary: None,
+            heading: None,
+            steps: vec![],
+            markdown: "hi".into(),
+            finished: false,
+            waiting_input: false,
+            stopped: false,
+            card: None,
+        })
+        .unwrap();
+        assert_eq!(o["type"], "observation");
+        assert_eq!(o["chatId"], "c_1");
+        assert_eq!(o["turnId"], 7);
+        assert_eq!(o["userSeen"], true);
+        assert_eq!(o["waitingInput"], false);
+        assert!(o.get("user_seen").is_none());
+        assert!(o.get("waiting_input").is_none());
+
+        let d = serde_json::to_value(StreamEvent::Done {
+            chat_id: "c_1".into(),
+            turn_id: 7,
+            reason: "completed".into(),
+            markdown: "ok".into(),
+        })
+        .unwrap();
+        assert_eq!(d["type"], "done");
+        assert_eq!(d["chatId"], "c_1");
+        assert_eq!(d["turnId"], 7);
+    }
 }

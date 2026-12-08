@@ -59,7 +59,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           return all.map((def) => ({
             name: def.name,
             description: def.description,
-            inputSchema: structuredClone(def.parameters),
+            inputSchema: def.parameters ? structuredClone(def.parameters) : { type: 'object', properties: {} },
           }))
         } catch {
           return []
@@ -86,8 +86,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           }],
           signal,
           ...(agent ? { agent } : {}),
-          ...(agent && boundary && boundary.turn > 0
-            ? { log: { turn: boundary.turn, step: Math.max(1, boundary.step) } }
+          ...(agent && boundary && boundary.lastTurn > 0
+            ? { log: { turn: boundary.lastTurn, step: 1 } }
             : {}),
         })
 
@@ -122,8 +122,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
 
   const adapter = new GeminiDesktopAdapter(daemon, activeRegistry, getAttachments, config.mcpServerName)
 
-  const registerGeminiCommand = (commands: CommandServiceLike) => {
-    ctx.effect(() => commands.register({
+  const registerGeminiCommand = (targetCtx: DshContext, commands: CommandServiceLike) => {
+    targetCtx.effect(() => commands.register({
       name: 'gemini',
       description: '显示/隐藏 Gemini.app 窗口，查看状态或重启（show | hide | toggle | status | restart）',
       input: { hint: '[show|hide|toggle|status|restart]' },
@@ -172,11 +172,11 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
 
   if (ctx.inject) {
     ctx.inject(['commands'], (cmdCtx) => {
-      if (cmdCtx.commands) registerGeminiCommand(cmdCtx.commands)
+      if (cmdCtx.commands) registerGeminiCommand(cmdCtx, cmdCtx.commands)
     })
   } else {
     const commands = ctx.commands ?? (ctx.get?.('commands') as CommandServiceLike | undefined)
-    if (commands) registerGeminiCommand(commands)
+    if (commands) registerGeminiCommand(ctx, commands)
   }
 
   ctx.effect(() => {

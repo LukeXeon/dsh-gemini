@@ -135,7 +135,12 @@ export interface DshContext {
   }
   agents: {
     get(id: string): { session: unknown } | undefined
-    turnBoundaryOf(session: unknown): { turn: number; step: number }
+    turnBoundaryOf(session: unknown): {
+      lastTurn: number
+      openTurnStartSeq?: number | null
+      lastStepStartSeq?: number | null
+      lastStepBoundary?: string | null
+    }
   }
   tools: {
     getAll(scope?: unknown): readonly DshToolDefinition[]

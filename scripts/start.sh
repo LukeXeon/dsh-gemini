@@ -29,4 +29,4 @@ if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
 fi
 
 echo "[dsh-gemini] Daemon ready. Starting DeepSeek Harness Web UI..."
-exec npx --yes @deepseek-ai/dsh web --patch "$PATCH_FILE" "$@"
+npx --yes @deepseek-ai/dsh web --patch "$PATCH_FILE" "$@"

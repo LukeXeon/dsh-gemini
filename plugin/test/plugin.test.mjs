@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { createConnection } from 'node:net'
 import { readFile, readdir } from 'node:fs/promises'
-import { join } from 'node:path'
 import { apply } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { GeminiDesktopAdapter } from '../dist/adapter.js'
@@ -70,6 +70,7 @@ test('McpBridgeServer enforces auth, injects _dsh_sid, and forwards tools/call',
 
 test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists replayState, and cleans auxiliary chats', async () => {
   const requests = []
+  const capturedImages = []
   const deleted = []
   const stopped = []
 
@@ -97,6 +98,11 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     if (req.url === '/turns' && req.method === 'POST') {
       const payload = JSON.parse(body)
       requests.push(payload)
+      if (Array.isArray(payload.images)) {
+        for (const imgPath of payload.images) {
+          capturedImages.push({ path: imgPath, bytes: new Uint8Array(await readFile(imgPath)) })
+        }
+      }
       const cid = payload.chatId ?? `chat_${requests.length}`
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       const send = ev => res.write(`data: ${JSON.stringify(ev)}\n\n`)
@@ -167,12 +173,14 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
 
     assert.equal(requests.length, 1)
     assert.equal(requests[0].chatId, undefined)
-    assert.match(requests[0].text, /\[DSH sid=sess_1\]/)
+    assert.match(requests[0].text, /\[DSH sid=sess_1 turn=[0-9a-f]+\]/)
     assert.match(requests[0].text, /看看这张图/)
     assert.equal(requests[0].images.length, 1)
     assert.ok(requests[0].images[0].endsWith('att_img_1.png'))
-    const written = await readFile(requests[0].images[0])
-    assert.deepEqual(new Uint8Array(written), pngBytes)
+    assert.equal(capturedImages.length, 1)
+    assert.deepEqual(capturedImages[0].bytes, pngBytes)
+    // Temp image must be cleaned up after stream completes.
+    await assert.rejects(() => readFile(requests[0].images[0]))
 
     const finish1 = chunks1.at(-1)
     assert.equal(finish1.type, 'finish')
@@ -206,6 +214,8 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
 
     assert.equal(requests.length, 2)
     assert.equal(requests[1].chatId, 'chat_1')
+    assert.match(requests[1].text, /\[DSH sid=sess_1 turn=[0-9a-f]+\]/)
+    assert.notEqual(requests[0].text.slice(0, 48), requests[1].text.slice(0, 48))
     assert.ok(!requests[1].text.includes('旧消息'))
     assert.ok(requests[1].text.includes('第二轮新指令'))
 
@@ -249,7 +259,7 @@ test('apply() registers adapter, /gemini slash command, starts MCP bridge, and c
         return () => {}
       },
     },
-    agents: { get: () => undefined, turnBoundaryOf: () => ({ turn: 1, step: 1 }) },
+    agents: { get: () => undefined, turnBoundaryOf: () => ({ lastTurn: 1 }) },
     tools: { getAll: () => [], execute: async () => ({ results: [] }) },
     effect(fn) {
       const c = fn()
@@ -267,4 +277,250 @@ test('apply() registers adapter, /gemini slash command, starts MCP bridge, and c
   assert.equal(bad.kind, 'error')
   for (const c of cleanups) c()
   assert.equal(disposedAdapter, true)
+})
+
+test('McpBridgeServer preserves split multi-byte UTF-8 chunks, query string URLs, and empty tool schemas', async () => {
+  let receivedText = ''
+  const srv = new McpBridgeServer('tok', {
+    listTools: () => [{
+      name: 'ping',
+      description: 'No schema tool',
+      inputSchema: undefined,
+    }],
+    executeTool: async (_sid, _name, args) => {
+      receivedText = String(args.content ?? '')
+      return { content: [{ type: 'text', text: 'ok' }], isError: false }
+    },
+  }, 0)
+
+  await srv.start()
+  try {
+    // 1. tools/list with undefined schema + query string on /mcp
+    const listRes = await fetch(`${srv.serverUrl}?v=1`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    assert.equal(listRes.status, 200)
+    const listJson = await listRes.json()
+    assert.equal(listJson.result.tools.length, 1)
+    assert.ok(listJson.result.tools[0].inputSchema.properties._dsh_sid)
+
+    // 2. Send a JSON body containing Chinese characters split right in the middle of a 3-byte UTF-8 sequence
+    const chinese = '中文内容测试_你好世界_不乱码'
+    const payloadBuf = Buffer.from(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'ping', arguments: { content: chinese } },
+    }), 'utf8')
+    // Find first multi-byte UTF-8 byte and split right after its first byte
+    const splitIdx = payloadBuf.findIndex(b => b >= 0xe0) + 1
+    assert.ok(splitIdx > 1)
+
+    const url = new URL(srv.serverUrl)
+    const rawResp = await new Promise((resolve, reject) => {
+      const sock = createConnection({ host: url.hostname, port: Number(url.port) }, () => {
+        const headers = [
+          'POST /mcp?chunked=0 HTTP/1.1',
+          `Host: ${url.host}`,
+          'Authorization: Bearer tok',
+          'Content-Type: application/json',
+          `Content-Length: ${payloadBuf.length}`,
+          'Connection: close',
+          '',
+          '',
+        ].join('\r\n')
+        sock.write(headers)
+        sock.write(payloadBuf.subarray(0, splitIdx))
+        setTimeout(() => sock.write(payloadBuf.subarray(splitIdx)), 15)
+      })
+      const chunks = []
+      sock.on('data', d => chunks.push(d))
+      sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+      sock.on('error', reject)
+    })
+
+    assert.match(rawResp, /^HTTP\/1\.1 200 /)
+    assert.equal(receivedText, chinese)
+  } finally {
+    await srv.stop()
+  }
+})
+
+test('Adapter handles CRLF SSE, closed reasoning guard, and clean abort/error termination', async () => {
+  let mode = 'crlf-reasoning'
+  const mockDaemon = createServer((req, res) => {
+    if (req.url === '/turns' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (mode === 'crlf-reasoning') {
+        const send = ev => res.write(`data: ${JSON.stringify(ev)}\r\n\r\n`)
+        send({ type: 'started', chatId: 'c1', turnId: 1 })
+        send({
+          type: 'observation', chatId: 'c1', turnId: 1, running: true, userSeen: true,
+          heading: 'Heading A', summary: 'Sum 1', steps: ['step 1'], markdown: '',
+          finished: false, waitingInput: false, stopped: false, card: null,
+        })
+        // Heading changes + new step added -> new step should still stream
+        send({
+          type: 'observation', chatId: 'c1', turnId: 1, running: true, userSeen: true,
+          heading: 'Heading B', summary: 'Sum 2', steps: ['step 1', 'step 2'], markdown: '',
+          finished: false, waitingInput: false, stopped: false, card: null,
+        })
+        // Text starts -> closes reasoning block
+        send({
+          type: 'observation', chatId: 'c1', turnId: 1, running: true, userSeen: true,
+          heading: 'Heading B', summary: 'Sum 2', steps: ['step 1', 'step 2'], markdown: 'Hello',
+          finished: false, waitingInput: false, stopped: false, card: null,
+        })
+        // Late reasoning step after text started -> must NOT emit reasoning-delta on closed block
+        send({
+          type: 'observation', chatId: 'c1', turnId: 1, running: true, userSeen: true,
+          heading: 'Heading B', summary: 'Sum 2', steps: ['step 1', 'step 2', 'late step'], markdown: 'Hello world',
+          finished: false, waitingInput: false, stopped: false, card: null,
+        })
+        // Final frame without trailing \r\n\r\n to test EOF buffer flush
+        res.end(`data: ${JSON.stringify({ type: 'done', chatId: 'c1', turnId: 1, reason: 'completed', markdown: 'Hello world!' })}`)
+        return
+      }
+      if (mode === 'abort') {
+        res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'c2', turnId: 2 })}\n\n`)
+        res.write(`data: ${JSON.stringify({
+          type: 'observation', chatId: 'c2', turnId: 2, running: true, userSeen: true,
+          heading: null, summary: null, steps: [], markdown: 'partial',
+          finished: false, waitingInput: false, stopped: false, card: null,
+        })}\n\n`)
+        // Keep stream open until client aborts
+        req.on('close', () => res.end())
+        return
+      }
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const adapter = new GeminiDesktopAdapter(client, { enter: () => () => {} }, () => undefined, 'dsh')
+
+    // 1. CRLF + reasoning close guard + EOF flush
+    const chunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      messages: [{ role: 'user', content: 'hi' }],
+    })) {
+      chunks.push(ch)
+    }
+    const reasoningDeltas = chunks.filter(c => c.type === 'reasoning-delta').map(c => c.text).join('')
+    assert.ok(reasoningDeltas.includes('step 1'))
+    assert.ok(reasoningDeltas.includes('step 2'))
+    assert.ok(!reasoningDeltas.includes('late step'))
+
+    const reasoningEndIdx = chunks.findIndex(c => c.type === 'block-end' && c.block.type === 'reasoning')
+    assert.ok(reasoningEndIdx >= 0)
+    assert.ok(!chunks.slice(reasoningEndIdx + 1).some(c => c.type === 'reasoning-delta'))
+
+    const finalText = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+    assert.equal(finalText, 'Hello world!')
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+
+    // 2. Abort mid-stream yields clean block-end + finish(aborted) instead of throwing
+    mode = 'abort'
+    const ac = new AbortController()
+    const abortChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      signal: ac.signal,
+      messages: [{ role: 'user', content: 'abort me' }],
+    })) {
+      abortChunks.push(ch)
+      if (ch.type === 'text-delta') ac.abort()
+    }
+    assert.ok(abortChunks.some(c => c.type === 'block-end' && c.block.type === 'text'))
+    assert.equal(abortChunks.at(-1).type, 'finish')
+    assert.equal(abortChunks.at(-1).reason.kind, 'aborted')
+  } finally {
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('apply() logs tool calls with boundary.lastTurn and binds /gemini command on cmdCtx.effect', async () => {
+  let executeInput = null
+  let cmdCtxEffectCalled = false
+  let registeredMcpUrl = ''
+  const cleanups = []
+
+  const mockCtx = {
+    logger: {
+      info(msg) {
+        const m = msg.match(/listening on (http:\/\/[^\s]+)/)
+        if (m) registeredMcpUrl = m[1]
+      },
+      warn() {},
+      error() {},
+      debug() {},
+    },
+    llm: { registerAdapter: () => () => {} },
+    agents: {
+      get: (id) => (id === 'sess_log' ? { session: { id } } : undefined),
+      turnBoundaryOf: () => ({ lastTurn: 3, openTurnStartSeq: 10, lastStepStartSeq: 10, lastStepBoundary: null }),
+    },
+    tools: {
+      getAll: () => [{ name: 'read', description: 'Read file', parameters: undefined }],
+      execute: async (input) => {
+        executeInput = input
+        return { results: [{ callId: input.calls[0].id, result: { content: [{ type: 'text', text: 'file content' }] } }] }
+      },
+    },
+    inject(deps, cb) {
+      if (deps.includes('commands')) {
+        cb({
+          ...mockCtx,
+          commands: { register: () => () => {} },
+          effect(fn) {
+            cmdCtxEffectCalled = true
+            const c = fn()
+            if (typeof c === 'function') cleanups.push(c)
+            return () => c?.()
+          },
+        })
+      }
+    },
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') cleanups.push(c)
+      return () => c?.()
+    },
+    emit() {},
+  }
+
+  apply(mockCtx, { mcpPort: 0, mcpToken: 'test-tok', autoRegisterMcp: false })
+  for (let i = 0; i < 30 && !registeredMcpUrl; i++) {
+    await new Promise(r => setTimeout(r, 15))
+  }
+  assert.ok(registeredMcpUrl, 'MCP bridge should start')
+  assert.equal(cmdCtxEffectCalled, true)
+
+  try {
+    const res = await fetch(registeredMcpUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-tok', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'read', arguments: { path: 'a.txt', _dsh_sid: 'sess_log' } },
+      }),
+    })
+    assert.equal(res.status, 200)
+    assert.deepEqual(executeInput.log, { turn: 3, step: 1 })
+  } finally {
+    for (const c of cleanups) c()
+  }
 })

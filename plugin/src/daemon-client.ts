@@ -127,29 +127,39 @@ export class DaemonClient {
     const decoder = new TextDecoder()
     let buffer = ''
 
+    const parseFrame = (frame: string): DaemonStreamEvent | undefined => {
+      const dataLines = frame
+        .split('\n')
+        .filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).trimStart())
+      if (dataLines.length === 0) return undefined
+      const raw = dataLines.join('\n')
+      if (!raw) return undefined
+      try {
+        return JSON.parse(raw) as DaemonStreamEvent
+      } catch {
+        return undefined
+      }
+    }
+
     try {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
-        buffer += decoder.decode(value, { stream: true })
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
         let idx = buffer.indexOf('\n\n')
         while (idx !== -1) {
           const frame = buffer.slice(0, idx)
           buffer = buffer.slice(idx + 2)
           idx = buffer.indexOf('\n\n')
-          const dataLines = frame
-            .split('\n')
-            .filter(line => line.startsWith('data:'))
-            .map(line => line.slice(5).trimStart())
-          if (dataLines.length === 0) continue
-          const raw = dataLines.join('\n')
-          if (!raw) continue
-          try {
-            yield JSON.parse(raw) as DaemonStreamEvent
-          } catch {
-            // Ignore keep-alive or malformed comments
-          }
+          const ev = parseFrame(frame)
+          if (ev) yield ev
         }
+      }
+      buffer += decoder.decode().replace(/\r\n/g, '\n')
+      if (buffer.trim()) {
+        const ev = parseFrame(buffer)
+        if (ev) yield ev
       }
     } finally {
       reader.releaseLock()

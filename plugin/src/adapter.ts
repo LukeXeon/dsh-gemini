@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { mkdir, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -132,7 +133,8 @@ function buildDeltaPrompt(
   const imageRefs = extractImageRefs(userMessages)
 
   const sid = options.sessionId ? String(options.sessionId) : 'default'
-  const headerLines: string[] = [`[DSH sid=${sid}]`]
+  const nonce = randomBytes(4).toString('hex')
+  const headerLines: string[] = [`[DSH sid=${sid} turn=${nonce}]`]
   if (!canReuse) {
     headerLines.push(
       `你正在通过 DeepSeek Harness (DSH) 的本地 MCP 服务器 "${mcpServerName}" 为用户执行本地编码任务。` +
@@ -247,12 +249,26 @@ export class GeminiDesktopAdapter {
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
     let reasoningBlockIndex: number | null = null
+    let reasoningClosed = false
     let textBlockIndex: number | null = null
     let nextBlockIndex = 0
     let emittedReasoning = ''
+    let emittedStepsCount = 0
     let emittedText = ''
     let finishedReason: 'stop' | 'aborted' | 'error' = 'stop'
     let errorMessage: string | undefined
+
+    const computeDelta = (prev: string, next: string): string => {
+      if (!next || next === prev) return ''
+      if (!prev) return next
+      if (next.startsWith(prev)) return next.slice(prev.length)
+      // Minor mid-stream edit in prefix: find longest common prefix and emit the new tail
+      // if the new text has actually grown beyond what we already streamed.
+      if (next.length > prev.length) {
+        return next.slice(prev.length)
+      }
+      return ''
+    }
 
     try {
       for await (const ev of this.daemon.sendTurnStream({ chatId, text, images, model }, options.signal)) {
@@ -267,21 +283,35 @@ export class GeminiDesktopAdapter {
         }
         if (ev.type === 'observation') {
           activeChatId = ev.chatId
-          const reasoningText = [ev.heading, ev.summary, ...ev.steps].filter(Boolean).join('\n')
-          if (reasoningText.length > emittedReasoning.length && reasoningText.startsWith(emittedReasoning)) {
-            const delta = reasoningText.slice(emittedReasoning.length)
-            emittedReasoning = reasoningText
-            if (reasoningBlockIndex === null) {
-              reasoningBlockIndex = nextBlockIndex++
-              yield { type: 'block-start', index: reasoningBlockIndex, blockType: 'reasoning' }
+          // Only stream reasoning before the reasoning block has been closed by text output.
+          if (!reasoningClosed) {
+            let reasoningDelta = ''
+            if (ev.steps.length > emittedStepsCount) {
+              const newSteps = ev.steps.slice(emittedStepsCount).filter(Boolean)
+              emittedStepsCount = ev.steps.length
+              if (newSteps.length > 0) {
+                const prefix = emittedReasoning ? '\n' : ''
+                reasoningDelta = prefix + newSteps.join('\n')
+              }
+            } else if (!emittedReasoning) {
+              const initial = [ev.heading, ev.summary].filter(Boolean).join('\n')
+              if (initial) reasoningDelta = initial
             }
-            yield { type: 'reasoning-delta', index: reasoningBlockIndex, text: delta }
+            if (reasoningDelta) {
+              emittedReasoning += reasoningDelta
+              if (reasoningBlockIndex === null) {
+                reasoningBlockIndex = nextBlockIndex++
+                yield { type: 'block-start', index: reasoningBlockIndex, blockType: 'reasoning' }
+              }
+              yield { type: 'reasoning-delta', index: reasoningBlockIndex, text: reasoningDelta }
+            }
           }
 
-          if (ev.markdown.length > emittedText.length && ev.markdown.startsWith(emittedText)) {
-            const delta = ev.markdown.slice(emittedText.length)
+          const textDelta = computeDelta(emittedText, ev.markdown)
+          if (textDelta) {
             emittedText = ev.markdown
-            if (reasoningBlockIndex !== null && textBlockIndex === null) {
+            if (reasoningBlockIndex !== null && !reasoningClosed) {
+              reasoningClosed = true
               yield {
                 type: 'block-end',
                 index: reasoningBlockIndex,
@@ -292,16 +322,17 @@ export class GeminiDesktopAdapter {
               textBlockIndex = nextBlockIndex++
               yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
             }
-            yield { type: 'text-delta', index: textBlockIndex, text: delta }
+            yield { type: 'text-delta', index: textBlockIndex, text: textDelta }
           }
           continue
         }
         if (ev.type === 'done') {
           activeChatId = ev.chatId
-          if (ev.markdown.length > emittedText.length && ev.markdown.startsWith(emittedText)) {
-            const delta = ev.markdown.slice(emittedText.length)
+          const finalDelta = computeDelta(emittedText, ev.markdown)
+          if (finalDelta) {
             emittedText = ev.markdown
-            if (reasoningBlockIndex !== null && textBlockIndex === null) {
+            if (reasoningBlockIndex !== null && !reasoningClosed) {
+              reasoningClosed = true
               yield {
                 type: 'block-end',
                 index: reasoningBlockIndex,
@@ -312,19 +343,7 @@ export class GeminiDesktopAdapter {
               textBlockIndex = nextBlockIndex++
               yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
             }
-            yield { type: 'text-delta', index: textBlockIndex, text: delta }
-          } else if (!emittedText && ev.markdown) {
-            emittedText = ev.markdown
-            if (reasoningBlockIndex !== null && textBlockIndex === null) {
-              yield {
-                type: 'block-end',
-                index: reasoningBlockIndex,
-                block: { type: 'reasoning', text: emittedReasoning },
-              }
-            }
-            textBlockIndex = nextBlockIndex++
-            yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
-            yield { type: 'text-delta', index: textBlockIndex, text: ev.markdown }
+            yield { type: 'text-delta', index: textBlockIndex, text: finalDelta }
           }
           if (ev.reason === 'stopped') {
             finishedReason = 'aborted'
@@ -332,58 +351,16 @@ export class GeminiDesktopAdapter {
           break
         }
       }
-
-      if (reasoningBlockIndex !== null && textBlockIndex === null) {
-        yield {
-          type: 'block-end',
-          index: reasoningBlockIndex,
-          block: { type: 'reasoning', text: emittedReasoning },
-        }
-      }
-      if (textBlockIndex !== null) {
-        yield {
-          type: 'block-end',
-          index: textBlockIndex,
-          block: { type: 'text', text: emittedText },
-        }
-      }
-
-      if (finishedReason === 'error') {
-        yield {
-          type: 'finish',
-          reason: {
-            kind: 'error',
-            failure: { message: errorMessage ?? 'Gemini Desktop error', code: 'PROVIDER_ERROR' },
-          },
-        }
-        return
-      }
-
-      if (finishedReason === 'aborted' || options.signal?.aborted) {
-        yield {
-          type: 'finish',
-          reason: {
-            kind: 'aborted',
-            failure: { message: 'Aborted by user', code: 'ABORTED' },
-          },
-        }
-        return
-      }
-
-      const replayState = (!isAuxiliary && activeChatId)
-        ? {
-          response: {
-            geminiChatId: activeChatId,
-            // +1 accounts for the assistant message DSH is about to commit for this turn.
-            syncedCount: options.messages.length + 1,
-          } satisfies GeminiReplayState,
-        }
-        : undefined
-
-      yield {
-        type: 'finish',
-        reason: { kind: 'stop' },
-        ...(replayState ? { replayState } : {}),
+    } catch (err: unknown) {
+      const isAbort = Boolean(
+        options.signal?.aborted
+        || (err instanceof Error && err.name === 'AbortError'),
+      )
+      if (isAbort) {
+        finishedReason = 'aborted'
+      } else {
+        finishedReason = 'error'
+        errorMessage = err instanceof Error ? err.message : String(err)
       }
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
@@ -392,6 +369,64 @@ export class GeminiDesktopAdapter {
       if (isAuxiliary && activeChatId) {
         void this.daemon.deleteChat(activeChatId)
       }
+      // Clean up temporary materialized images so ~/.dsh-gemini/tmp-images does not accumulate.
+      for (const imgPath of images) {
+        void unlink(imgPath).catch(() => undefined)
+      }
+    }
+
+    if (reasoningBlockIndex !== null && !reasoningClosed) {
+      reasoningClosed = true
+      yield {
+        type: 'block-end',
+        index: reasoningBlockIndex,
+        block: { type: 'reasoning', text: emittedReasoning },
+      }
+    }
+    if (textBlockIndex !== null) {
+      yield {
+        type: 'block-end',
+        index: textBlockIndex,
+        block: { type: 'text', text: emittedText },
+      }
+    }
+
+    if (finishedReason === 'error') {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: { message: errorMessage ?? 'Gemini Desktop error', code: 'PROVIDER_ERROR' },
+        },
+      }
+      return
+    }
+
+    if (finishedReason === 'aborted' || options.signal?.aborted) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'aborted',
+          failure: { message: 'Aborted by user', code: 'ABORTED' },
+        },
+      }
+      return
+    }
+
+    const replayState = (!isAuxiliary && activeChatId)
+      ? {
+        response: {
+          geminiChatId: activeChatId,
+          // +1 accounts for the assistant message DSH is about to commit for this turn.
+          syncedCount: options.messages.length + 1,
+        } satisfies GeminiReplayState,
+      }
+      : undefined
+
+    yield {
+      type: 'finish',
+      reason: { kind: 'stop' },
+      ...(replayState ? { replayState } : {}),
     }
   }
 }

@@ -56,6 +56,17 @@ impl AppState {
                 *self.status.lock() = s;
             }
             DriverEvent::Sidebar { .. } => {}
+            DriverEvent::DriverReset { reason } => {
+                let drained: Vec<ActiveTurn> = {
+                    let mut map = self.active_turns.lock();
+                    map.drain().map(|(_, v)| v).collect()
+                };
+                for active in drained {
+                    let _ = active.tx.send(StreamEvent::Error {
+                        message: reason.clone(),
+                    });
+                }
+            }
             DriverEvent::Observation {
                 chat_id,
                 turn_id,
@@ -64,9 +75,13 @@ impl AppState {
                 row,
             } => {
                 let mut done_chat: Option<String> = None;
+                let mut disconnected_chat: Option<String> = None;
                 {
                     let mut map = self.active_turns.lock();
                     if let Some(active) = map.get_mut(&turn_id) {
+                        if active.chat_id.is_empty() {
+                            active.chat_id = chat_id.clone();
+                        }
                         if user_seen {
                             active.user_seen = true;
                         }
@@ -88,22 +103,26 @@ impl AppState {
                                     })
                                     .collect(),
                             });
-                            let _ = active.tx.send(StreamEvent::Observation {
-                                chat_id: chat_id.clone(),
-                                turn_id,
-                                running,
-                                user_seen: active.user_seen,
-                                summary: r.summary,
-                                heading: r.heading,
-                                steps: r.steps,
-                                markdown: md,
-                                finished: r.finished,
-                                waiting_input: r.waiting_input,
-                                stopped: r.stopped,
-                                card,
-                            });
-
-                            if r.stopped {
+                            if active
+                                .tx
+                                .send(StreamEvent::Observation {
+                                    chat_id: chat_id.clone(),
+                                    turn_id,
+                                    running,
+                                    user_seen: active.user_seen,
+                                    summary: r.summary,
+                                    heading: r.heading,
+                                    steps: r.steps,
+                                    markdown: md,
+                                    finished: r.finished,
+                                    waiting_input: r.waiting_input,
+                                    stopped: r.stopped,
+                                    card,
+                                })
+                                .is_err()
+                            {
+                                disconnected_chat = Some(chat_id.clone());
+                            } else if r.stopped {
                                 let _ = active.tx.send(StreamEvent::Done {
                                     chat_id: chat_id.clone(),
                                     turn_id,
@@ -144,12 +163,14 @@ impl AppState {
                                 });
                                 done_chat = Some(chat_id.clone());
                             }
+                        } else if active.tx.is_closed() {
+                            disconnected_chat = Some(chat_id.clone());
                         } else {
                             active.idle_since = None;
                         }
                     }
                 }
-                if let Some(cid) = done_chat {
+                if let Some(cid) = done_chat.or(disconnected_chat) {
                     self.active_turns.lock().remove(&turn_id);
                     self.gemini.unwatch(&cid);
                 }
@@ -203,6 +224,19 @@ async fn send_turn_stream(
     let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
     let st_clone = st.clone();
 
+    // Register before calling send_turn so early observations are never dropped.
+    st.active_turns.lock().insert(
+        turn_id,
+        ActiveTurn {
+            tx: tx.clone(),
+            chat_id: req.chat_id.clone().unwrap_or_default(),
+            last_markdown: String::new(),
+            idle_since: None,
+            user_seen: false,
+            started_at: Instant::now(),
+        },
+    );
+
     tokio::spawn(async move {
         let images: Vec<PathBuf> = req.images.into_iter().map(PathBuf::from).collect();
         match st_clone
@@ -211,23 +245,22 @@ async fn send_turn_stream(
             .await
         {
             Ok(chat_id) => {
-                let _ = tx.send(StreamEvent::Started {
-                    chat_id: chat_id.clone(),
-                    turn_id,
-                });
-                st_clone.active_turns.lock().insert(
-                    turn_id,
-                    ActiveTurn {
-                        tx,
-                        chat_id,
-                        last_markdown: String::new(),
-                        idle_since: None,
-                        user_seen: false,
-                        started_at: Instant::now(),
-                    },
-                );
+                if let Some(active) = st_clone.active_turns.lock().get_mut(&turn_id) {
+                    active.chat_id = chat_id.clone();
+                }
+                if tx
+                    .send(StreamEvent::Started {
+                        chat_id: chat_id.clone(),
+                        turn_id,
+                    })
+                    .is_err()
+                {
+                    st_clone.active_turns.lock().remove(&turn_id);
+                    st_clone.gemini.unwatch(&chat_id);
+                }
             }
             Err(message) => {
+                st_clone.active_turns.lock().remove(&turn_id);
                 let _ = tx.send(StreamEvent::Error { message });
             }
         }

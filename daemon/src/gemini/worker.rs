@@ -50,6 +50,7 @@ pub enum Event {
         row: Option<AssistantRow>,
     },
     Sidebar { chat_id: String, title: String, badge: Option<Badge> },
+    DriverReset { reason: String },
 }
 
 struct Watch {
@@ -390,12 +391,12 @@ impl Worker {
             }
             self.set_phase(
                 DriverPhase::NeedsAccessibility,
-                Some("GCode 需要“辅助功能”权限来操作 Gemini。请在“系统设置 › 隐私与安全性 › 辅助功能”中勾选 GCode。".into()),
+                Some("dsh-gemini 需要“辅助功能”权限来操作 Gemini。请在“系统设置 › 隐私与安全性 › 辅助功能”中授权。".into()),
             );
             return;
         }
         if self.restart_needed && app::is_running() {
-            self.set_phase(DriverPhase::Launching, Some("正在重启 Gemini 以加载 GCode 工具…".into()));
+            self.set_phase(DriverPhase::Launching, Some("正在重启 Gemini 以加载 DSH MCP 工具…".into()));
             app::quit(Duration::from_secs(8));
             std::thread::sleep(Duration::from_millis(800));
         }
@@ -462,7 +463,7 @@ impl Worker {
     fn load_models(&mut self) -> Result<(), String> {
         self.d.press_new_chat().map_err(|e| e.to_string())?;
         if self.d.ensure_task_mode().is_err() {
-            return Err("当前 Gemini 账号无法使用任务模式（新对话里没有“任务”选项）。GCode 依赖任务模式工作。".into());
+            return Err("当前 Gemini 账号无法使用任务模式（新对话里没有“任务”选项）。dsh-gemini 依赖任务模式工作。".into());
         }
         self.status.task_mode_available = Some(true);
         let models = self.d.list_models().map_err(|e| e.to_string())?;
@@ -549,6 +550,8 @@ impl Worker {
                 self.models_loaded = false;
                 self.restart_needed = true;
                 self.d.sel = None;
+                self.watches.clear();
+                let _ = self.tx.send(Event::DriverReset { reason: "Gemini 正在重启".into() });
                 self.set_phase(DriverPhase::Launching, Some("正在重启 Gemini…".into()));
             }
             Cmd::RefreshModels(reply) => {
@@ -602,6 +605,8 @@ impl Worker {
             self.ready = false;
             self.models_loaded = false;
             self.d.sel = None;
+            self.watches.clear();
+            let _ = self.tx.send(Event::DriverReset { reason: "Gemini 已意外退出，正在重新启动".into() });
             self.set_phase(DriverPhase::Launching, Some("Gemini 已退出，正在重新启动…".into()));
             return;
         }
@@ -697,18 +702,23 @@ impl Worker {
     fn observe(&mut self, chat_id: &str) {
         let Some(w) = self.watches.get(chat_id) else { return };
         let expect = norm(&w.expect);
-        let expect_head: String = expect.chars().take(48).collect();
+        let expect_head: String = expect.chars().take(120).collect();
         let Ok(pane) = self.d.pane() else { return };
         let running = pane.stop.is_some();
-        let rows = match self.d.transcript_from(&pane, 4) {
+        let rows = match self.d.transcript_from(&pane, 6) {
             Ok(r) => r,
             Err(_) => return,
         };
-        // Our message is the last user row whose text starts like what we sent.
+        // Our message is the last non-empty user row whose normalized text matches what we sent
+        // (comparing up to 120 chars covers the unique `[DSH sid=... turn=...]` header + body).
         let user_idx = rows.iter().rposition(|r| match r {
             Row::User(t) => {
                 let n = norm(t);
-                n.starts_with(&expect_head) || expect.starts_with(&n.chars().take(48).collect::<String>())
+                if n.is_empty() || expect_head.is_empty() {
+                    return false;
+                }
+                let n_head: String = n.chars().take(120).collect();
+                n.starts_with(&expect_head) || (n_head.len() >= 16 && expect.starts_with(&n_head))
             }
             _ => false,
         });

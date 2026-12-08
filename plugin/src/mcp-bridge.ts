@@ -33,6 +33,7 @@ interface JsonRpcRequest {
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
+const MAX_BODY_BYTES = 16 * 1024 * 1024
 
 /**
  * Lightweight Streamable HTTP MCP Server embedded directly in the DSH plugin process.
@@ -89,7 +90,8 @@ export class McpBridgeServer {
       return
     }
 
-    if (req.url !== '/mcp') {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+    if (pathname !== '/mcp') {
       res.writeHead(404)
       res.end()
       return
@@ -107,10 +109,19 @@ export class McpBridgeServer {
       return
     }
 
-    let body = ''
+    const chunks: Buffer[] = []
+    let totalBytes = 0
     for await (const chunk of req) {
-      body += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      totalBytes += buf.byteLength
+      if (totalBytes > MAX_BODY_BYTES) {
+        res.writeHead(413, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large' } }))
+        return
+      }
+      chunks.push(buf)
     }
+    const body = Buffer.concat(chunks).toString('utf8')
 
     let msg: JsonRpcRequest
     try {
@@ -187,9 +198,10 @@ export class McpBridgeServer {
   }
 }
 
-function withSessionIdParam(schema: Record<string, unknown>): Record<string, unknown> {
-  const properties = (schema.properties && typeof schema.properties === 'object')
-    ? { ...(schema.properties as Record<string, unknown>) }
+function withSessionIdParam(schema: Record<string, unknown> | undefined | null): Record<string, unknown> {
+  const base = (schema && typeof schema === 'object') ? schema : {}
+  const properties = (base.properties && typeof base.properties === 'object')
+    ? { ...(base.properties as Record<string, unknown>) }
     : {}
   if (!('_dsh_sid' in properties)) {
     properties._dsh_sid = {
@@ -199,7 +211,7 @@ function withSessionIdParam(schema: Record<string, unknown>): Record<string, unk
   }
   return {
     type: 'object',
-    ...schema,
+    ...base,
     properties,
   }
 }
