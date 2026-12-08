@@ -126,6 +126,8 @@ window.__ModuleLoader__.load({
       const isBlocking = BLOCKING_PHASES.has(phase);
       const showWindow = Boolean(status?.showWindow);
       const mcp = status?.mcp;
+      const tokenUsage = status?.tokenUsage;
+      const fmtTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n || 0));
 
       const btnStyle = (primary, accent) => ({
         padding: '6px 11px',
@@ -478,6 +480,12 @@ window.__ModuleLoader__.load({
               ? `${mcp.clientConnected ? '已连通' : '待连接'} · ${mcp.toolCount} 工具 · ${mcp.totalCalls} 次调用${mcp.failedCalls ? `（${mcp.failedCalls} 失败）` : ''}`
               : '未知',
             mcp?.clientConnected ? '#16a34a' : '#d97706',
+          ),
+          kvRow(
+            'Token 估算',
+            tokenUsage && tokenUsage.turns > 0
+              ? `入 ${fmtTok(tokenUsage.totalInputTokens + tokenUsage.totalCacheReadTokens)} · 出 ${fmtTok(tokenUsage.totalOutputTokens)} · 共 ${fmtTok(tokenUsage.totalTokens)}`
+              : '暂无记录（ai-tokenizer）',
           ),
         ),
 

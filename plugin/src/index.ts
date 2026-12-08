@@ -3,6 +3,7 @@ import type { AttachmentStoreLike, ConnectionServiceLike, DshContext } from './d
 import { DaemonClient } from './daemon-client.js'
 import { McpBridgeServer, type McpToolSchema } from './mcp-bridge.js'
 import { GeminiDesktopAdapter } from './adapter.js'
+import { TokenUsageTracker } from './tokenizer.js'
 
 export const name = 'dsh-gemini'
 export const inject = ['llm', 'agents', 'tools'] as const
@@ -137,7 +138,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   }
   const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
 
-  const adapter = new GeminiDesktopAdapter(daemon, activeRegistry, getAttachments, config.mcpServerName)
+  const tokenTracker = new TokenUsageTracker()
+  const adapter = new GeminiDesktopAdapter(daemon, activeRegistry, getAttachments, config.mcpServerName, tokenTracker)
 
   const jsonResponse = (data: unknown, status = 200): Response => new Response(JSON.stringify(data), {
     status,
@@ -154,7 +156,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           fetch: async (request) => {
             try {
               const status = await daemon.health(request.signal)
-              return jsonResponse({ ...status, mcp: mcp.getStats() })
+              return jsonResponse({ ...status, mcp: mcp.getStats(), tokenUsage: tokenTracker.getStats() })
             } catch (err: unknown) {
               const message = err instanceof Error ? err.message : String(err)
               return jsonResponse({
@@ -173,6 +175,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
                 quota: 'unknown',
                 selftest: [],
                 mcp: mcp.getStats(),
+                tokenUsage: tokenTracker.getStats(),
               })
             }
           },

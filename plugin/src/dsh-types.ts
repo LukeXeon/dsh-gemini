@@ -82,11 +82,21 @@ export interface GenerateOptions {
   purpose?: string
 }
 
+export interface TokenUsage {
+  inputTokens: number
+  outputTokens: number
+  totalTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number
+}
+
 export type StreamChunk =
   | { type: 'block-start'; index: number; blockType: 'text' | 'reasoning' | 'tool-call' }
   | { type: 'text-delta'; index: number; text: string }
   | { type: 'reasoning-delta'; index: number; text: string }
   | { type: 'block-end'; index: number; block: ContentBlock }
+  | { type: 'usage'; usage: TokenUsage }
   | {
     type: 'finish'
     reason:

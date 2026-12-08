@@ -16,6 +16,7 @@ import type {
   StreamChunk,
 } from './dsh-types.js'
 import type { DaemonClient } from './daemon-client.js'
+import { estimateTurnUsage, type TokenUsageTracker } from './tokenizer.js'
 
 export interface ActiveSessionRegistry {
   enter(sessionId: string, signal?: AbortSignal): () => void
@@ -162,6 +163,7 @@ export class GeminiDesktopAdapter {
     private readonly activeRegistry: ActiveSessionRegistry,
     private readonly getAttachments: () => AttachmentStoreLike | undefined,
     private readonly mcpServerName: string,
+    private readonly tokenTracker?: TokenUsageTracker,
   ) {}
 
   providerInfo(provider: string): LlmProviderInfo {
@@ -406,6 +408,19 @@ export class GeminiDesktopAdapter {
         index: textBlockIndex,
         block: { type: 'text', text: emittedText },
       }
+    }
+
+    // Emit estimated token usage (via ai-tokenizer calibrated for Gemini) right before `finish`.
+    if (finishedReason === 'stop' && !options.signal?.aborted) {
+      const usage = estimateTurnUsage({
+        system: options.system,
+        messages: options.messages,
+        syncedCount: !isAuxiliary ? replay?.syncedCount : 0,
+        reasoningText: emittedReasoning,
+        outputText: emittedText,
+      })
+      this.tokenTracker?.record(usage)
+      yield { type: 'usage', usage }
     }
 
     if (finishedReason === 'error') {

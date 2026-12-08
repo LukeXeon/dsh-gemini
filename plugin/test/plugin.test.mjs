@@ -8,7 +8,9 @@ import { DaemonClient } from '../dist/daemon-client.js'
 import { GeminiDesktopAdapter } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 
-test('dist output has zero third-party runtime imports', async () => {
+test('dist output only imports node builtins, relative modules, or declared dependencies', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const allowedDeps = new Set(Object.keys(pkg.dependencies ?? {}))
   const distDir = new URL('../dist/', import.meta.url)
   const files = (await readdir(distDir)).filter(f => f.endsWith('.js'))
   assert.ok(files.length >= 4)
@@ -16,10 +18,12 @@ test('dist output has zero third-party runtime imports', async () => {
     const code = await readFile(new URL(file, distDir), 'utf8')
     const imports = [...code.matchAll(/from\s+['"]([^'"]+)['"]/g)].map(m => m[1])
     for (const spec of imports) {
+      const rootPkg = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]
       assert.ok(
-        spec.startsWith('node:') || spec.startsWith('./') || spec.startsWith('../'),
-        `Unexpected external runtime import "${spec}" in ${file}`,
+        spec.startsWith('node:') || spec.startsWith('./') || spec.startsWith('../') || allowedDeps.has(rootPkg),
+        `Unexpected undeclared external runtime import "${spec}" in ${file}`,
       )
+      assert.ok(!spec.startsWith('@deepseek-ai/'), `Must not import @deepseek-ai runtime package: ${spec}`)
     }
   }
 })
@@ -188,6 +192,13 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     assert.equal(finish1.type, 'finish')
     assert.equal(finish1.reason.kind, 'stop')
     assert.deepEqual(finish1.replayState.response, { geminiChatId: 'chat_1', syncedCount: 2 })
+
+    // Verify estimated usage chunk is emitted right before finish
+    const usage1 = chunks1.at(-2)
+    assert.equal(usage1.type, 'usage')
+    assert.ok(usage1.usage.inputTokens >= 258, 'inputTokens should include image estimate + text')
+    assert.ok(usage1.usage.outputTokens > 0)
+    assert.equal(usage1.usage.totalTokens, usage1.usage.inputTokens + usage1.usage.outputTokens)
 
     // Verify chunk ordering: reasoning block -> text block -> finish
     assert.equal(chunks1[0].type, 'block-start')
@@ -609,6 +620,7 @@ test('apply() registers web permission routes (/api/dsh-gemini.*) and client.js 
     const stJson = await stRes.json()
     assert.equal(stJson.phase, 'needsAccessibility')
     assert.equal(typeof stJson.mcp.clientConnected, 'boolean')
+    assert.match(stJson.tokenUsage.tokenizer, /ai-tokenizer/)
 
     const refRes = await routes.get('/api/dsh-gemini.models.refresh').fetch(
       new Request('http://127.0.0.1/api/dsh-gemini.models.refresh', { method: 'POST' }),

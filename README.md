@@ -47,8 +47,8 @@ DeepSeek Harness (Web/Desktop UI · Session Log · 沙箱 · 审批 · Diff · �
 - **上下文压缩（Compaction）无法真正改写云端历史**：
   - Gemini 对话的上下文由 Gemini 客户端/云端持有，本地无法通过 AX API 直接编辑、删减或替换已有对话里的历史消息。
   - 当 DSH 发起辅助摘要请求（例如标题生成或压缩总结，`purpose` 属于辅助任务）时，插件会开一个临时 Gemini 对话完成生成后自动删除它；**但主会话对应的云端 Gemini 对话历史不会被同步裁剪**。如果上下文过长，实际需要开启新会话才能彻底脱离旧上下文。
-- **无精确 Token 用量统计**：
-  - Gemini 桌面版界面不暴露 prompt/completion token 计数，因此 DSH 无法拿到真实 token 用量，也无法基于精确 token 阈值做上下文窗口管理。
+- **Token 用量为本地估算值**：
+  - Gemini 桌面版界面不暴露服务端计费的精确 prompt/completion token 计数；插件通过开源库 [ai-tokenizer](https://github.com/coder/ai-tokenizer)（采用 Gemini 3 Pro 校准系数）在本地估算每轮输入、缓存复用、推理与输出 token，并上报给 DSH `usage` 通道及控制面板展示。
 - **工具循环由 Gemini 主导，而非 DSH LLM 循环主导**：
   - DSH 对接常规 API 模型时，是 DSH 自己驱动 `LLM -> tool-call -> tool-result -> LLM`；而在 `dsh-gemini` 中，多步工具调用循环在 Gemini 云端任务模式内完成，本地工具通过 MCP 桥反向回调 DSH 执行。
   - 单次 MCP 工具调用受 Gemini 云端约 ~20 秒的超时限制（长时间运行的命令需转后台或分步读取）。

@@ -29,5 +29,8 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"
+  },
+  "dependencies": {
+    "ai-tokenizer": "^1.0.7"
   }
 }
