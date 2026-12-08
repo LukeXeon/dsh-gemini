@@ -35,26 +35,29 @@ DSH_CWD="${DSH_CWD:-$ROOT}"
 
 perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; exec @ARGV' -- bash -c '
   sleep 2
-  if [[ -n "$1" ]]; then
-    kill $1 2>/dev/null || true
-  fi
-  if [[ -n "$2" ]]; then
-    kill $2 2>/dev/null || true
-  fi
+  for pid in $1 $2; do
+    kill "$pid" 2>/dev/null || true
+  done
   for _ in $(seq 1 30); do
+    alive=0
+    for pid in $1 $2; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
     d_up="$(lsof -tiTCP:41936 -sTCP:LISTEN 2>/dev/null || true)"
     w_up="$(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true)"
-    if [[ -z "$d_up" && -z "$w_up" ]]; then
+    if [[ "$alive" -eq 0 && -z "$d_up" && -z "$w_up" ]]; then
       break
     fi
     sleep 0.3
   done
-  if [[ -n "$1" ]]; then
-    kill -9 $1 2>/dev/null || true
-  fi
-  if [[ -n "$2" ]]; then
-    kill -9 $2 2>/dev/null || true
-  fi
+  for pid in $1 $2; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  done
   sleep 0.3
 
   open -g -j -a "$3" --args --background
@@ -72,6 +75,8 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/
   cd "$6"
   if command -v pnpm >/dev/null 2>&1 && [[ -f package.json ]]; then
     exec pnpm dsh web --patch "$4" --no-open </dev/null >"$5" 2>&1
+  elif command -v dsh >/dev/null 2>&1; then
+    exec dsh web --patch "$4" --no-open </dev/null >"$5" 2>&1
   else
     exec npx --yes @deepseek-ai/dsh web --patch "$4" --no-open </dev/null >"$5" 2>&1
   fi

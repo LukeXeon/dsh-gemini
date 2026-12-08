@@ -84,12 +84,6 @@ pub struct Node {
     pub enabled: bool,
 }
 
-impl Node {
-    pub fn is(&self, role: &str) -> bool {
-        self.role == role
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Tree {
     pub node: Node,
@@ -130,39 +124,6 @@ impl Tree {
         for k in &self.kids {
             k.walk(f, depth + 1);
         }
-    }
-
-    /// Human-readable dump for diagnostics.
-    pub fn dump(&self) -> String {
-        let mut out = String::new();
-        self.walk(
-            &mut |t, d| {
-                let n = &t.node;
-                let mut line = format!("{}{}", "  ".repeat(d), n.role);
-                if !n.subrole.is_empty() {
-                    line.push_str(&format!("/{}", n.subrole));
-                }
-                if !n.id.is_empty() {
-                    line.push_str(&format!(" #{}", n.id));
-                }
-                for (k, v) in [("t", &n.title), ("d", &n.desc), ("v", &n.value), ("h", &n.help)] {
-                    if !v.is_empty() {
-                        let s: String = v.chars().take(100).collect::<String>().replace('\n', "⏎");
-                        line.push_str(&format!(" {k}={s}"));
-                    }
-                }
-                if n.selected {
-                    line.push_str(" SELECTED");
-                }
-                if !n.enabled {
-                    line.push_str(" DISABLED");
-                }
-                out.push_str(&line);
-                out.push('\n');
-            },
-            0,
-        );
-        out
     }
 }
 
@@ -384,16 +345,6 @@ impl El {
         t
     }
 
-    pub fn actions(&self) -> Vec<String> {
-        let mut arr: CFArrayRef = ptr::null();
-        let err = unsafe { AXUIElementCopyActionNames(self.0, &mut arr) };
-        if err != kAXErrorSuccess || arr.is_null() {
-            return vec![];
-        }
-        let a: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(arr) };
-        a.iter().map(|s| s.to_string()).collect()
-    }
-
     pub fn perform(&self, action: &str) -> Result<(), i32> {
         let a = cfstr(action);
         let err = unsafe { AXUIElementPerformAction(self.0, a.as_concrete_TypeRef()) };
@@ -425,11 +376,6 @@ impl El {
 
     pub fn set_bool(&self, attr: &str, value: bool) -> Result<(), i32> {
         let v = if value { CFBoolean::true_value() } else { CFBoolean::false_value() };
-        self.set_raw(attr, v.as_CFTypeRef())
-    }
-
-    pub fn set_num(&self, attr: &str, value: f64) -> Result<(), i32> {
-        let v = CFNumber::from(value);
         self.set_raw(attr, v.as_CFTypeRef())
     }
 

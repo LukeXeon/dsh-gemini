@@ -110,7 +110,7 @@ async fn list_chats(state: State<'_, ManagedState>) -> Result<serde_json::Value,
 
 #[tauri::command]
 async fn delete_chat(state: State<'_, ManagedState>, chat_id: String) -> Result<(), String> {
-    state.app_state.gemini.unwatch(&chat_id);
+    state.app_state.gemini.unwatch(&chat_id, None);
     state.app_state.gemini.delete_chat(&chat_id).await
 }
 
@@ -169,8 +169,16 @@ fn main() {
         *slot.borrow_mut() = vdisp_owner;
     });
 
+    let daemon_token = match types::ensure_daemon_token() {
+        Ok(tok) => Some(tok),
+        Err(e) => {
+            log::error!("failed to initialize daemon auth token: {e}");
+            None
+        }
+    };
+
     let (gemini, mut events) = GeminiHandle::spawn(false, keep_hidden, vdisp_handle);
-    let app_state = AppState::new(gemini.clone());
+    let app_state = AppState::new(gemini.clone(), daemon_token);
     let server_state = app_state.clone();
     let shutdown_gemini = gemini.clone();
 

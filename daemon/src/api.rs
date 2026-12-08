@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use parking_lot::Mutex;
@@ -71,20 +72,33 @@ fn should_complete_on_idle(c: IdleCheck) -> bool {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub struct AppState {
     pub gemini: GeminiHandle,
     pub status: Mutex<GeminiStatus>,
     pub telemetry: Mutex<serde_json::Value>,
+    pub auth_token: Option<String>,
     active_turns: Mutex<HashMap<i64, ActiveTurn>>,
     next_turn_id: AtomicI64,
 }
 
 impl AppState {
-    pub fn new(gemini: GeminiHandle) -> Arc<Self> {
+    pub fn new(gemini: GeminiHandle, auth_token: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             gemini,
             status: Mutex::new(GeminiStatus::default()),
             telemetry: Mutex::new(json!({})),
+            auth_token,
             active_turns: Mutex::new(HashMap::new()),
             next_turn_id: AtomicI64::new(1),
         })
@@ -95,7 +109,16 @@ impl AppState {
             DriverEvent::Status(s) => {
                 *self.status.lock() = s;
             }
-            DriverEvent::Sidebar { .. } => {}
+            DriverEvent::TurnSuperseded { chat_id, turn_id } => {
+                if let Some(active) = self.active_turns.lock().remove(&turn_id) {
+                    let _ = active.tx.send(StreamEvent::Done {
+                        chat_id,
+                        turn_id,
+                        reason: "stopped".into(),
+                        markdown: active.last_markdown,
+                    });
+                }
+            }
             DriverEvent::DriverReset { reason } => {
                 let drained: Vec<ActiveTurn> = {
                     let mut map = self.active_turns.lock();
@@ -133,6 +156,7 @@ impl AppState {
                             let card = r.card.map(|c| ConfirmCardEvent {
                                 key: c.key(),
                                 title: c.title,
+                                tool_display: c.tool_display,
                                 details: c.details,
                                 buttons: c
                                     .buttons
@@ -240,11 +264,48 @@ impl AppState {
                 }
                 if let Some(cid) = done_chat.or(disconnected_chat) {
                     self.active_turns.lock().remove(&turn_id);
-                    self.gemini.unwatch(&cid);
+                    self.gemini.unwatch(&cid, Some(turn_id));
                 }
             }
         }
     }
+}
+
+async fn guard_http_request(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // Reject all browser cross-origin / CSRF requests unconditionally (Tauri UI uses IPC invoke).
+    if req.headers().contains_key(header::ORIGIN) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cross-origin requests are forbidden" })),
+        )
+            .into_response();
+    }
+
+    // Require local bearer token on every route except read-only loopback `/health` probes.
+    if req.uri().path() != "/health" {
+        if let Some(expected) = st.auth_token.as_deref() {
+            let authorized = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(|got| constant_time_eq(got.trim().as_bytes(), expected.as_bytes()))
+                .unwrap_or(false);
+            if !authorized {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "unauthorized" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(req).await
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -264,6 +325,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/selftest", post(run_selftest))
         .route("/accessibility/open", post(open_accessibility))
         .route("/mcp/register", post(register_mcp))
+        .layer(middleware::from_fn_with_state(state.clone(), guard_http_request))
         .with_state(state)
 }
 
@@ -334,7 +396,28 @@ async fn send_turn_stream(
         },
     );
 
+    // Immediately clean up `active_turns` and `watches` as soon as the SSE client disconnects,
+    // even if no new `DriverEvent::Observation` arrives.
+    let st_disconnect = st.clone();
+    let tx_disconnect = tx.clone();
     tokio::spawn(async move {
+        tx_disconnect.closed().await;
+        let orphaned_chat = st_disconnect
+            .active_turns
+            .lock()
+            .remove(&turn_id)
+            .map(|a| a.chat_id)
+            .filter(|c| !c.is_empty());
+        if let Some(cid) = orphaned_chat {
+            st_disconnect.gemini.unwatch(&cid, Some(turn_id));
+        }
+    });
+
+    tokio::spawn(async move {
+        if tx.is_closed() {
+            st_clone.active_turns.lock().remove(&turn_id);
+            return;
+        }
         let images: Vec<PathBuf> = req.images.into_iter().map(PathBuf::from).collect();
         match st_clone
             .gemini
@@ -353,7 +436,7 @@ async fn send_turn_stream(
                     .is_err()
                 {
                     st_clone.active_turns.lock().remove(&turn_id);
-                    st_clone.gemini.unwatch(&chat_id);
+                    st_clone.gemini.unwatch(&chat_id, Some(turn_id));
                 }
             }
             Err(message) => {
@@ -394,7 +477,7 @@ async fn stop_chat(
         }
         ids
     };
-    st.gemini.unwatch(&chat_id);
+    st.gemini.unwatch(&chat_id, None);
     match st.gemini.stop(&chat_id).await {
         Ok(()) => (
             StatusCode::OK,
@@ -420,7 +503,7 @@ async fn delete_chat(
     State(st): State<Arc<AppState>>,
     Path(chat_id): Path<String>,
 ) -> impl IntoResponse {
-    st.gemini.unwatch(&chat_id);
+    st.gemini.unwatch(&chat_id, None);
     match st.gemini.delete_chat(&chat_id).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
@@ -487,6 +570,22 @@ async fn register_mcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn send_raw_http(addr: std::net::SocketAddr, raw_req: &str) -> u16 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf);
+        let status_line = head.lines().next().unwrap_or("");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
 
     #[test]
     fn idle_fallback_does_not_fire_while_waiting_input_or_showing_card() {
@@ -536,5 +635,58 @@ mod tests {
             started_elapsed: Duration::from_secs(20),
             idle_elapsed: Some(Duration::from_secs(13)),
         }));
+    }
+
+    #[tokio::test]
+    async fn http_guard_blocks_cross_origin_and_enforces_bearer_token() {
+        let gemini = GeminiHandle::detached_for_test();
+        let state = AppState::new(gemini, Some("secret-daemon-tok".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        // 1. `/health` without Origin works for loopback readiness checks.
+        let s1 = send_raw_http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(s1, 200);
+
+        // 2. `/health` WITH Origin header (browser cross-origin probe) is rejected with 403.
+        let s2 = send_raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s2, 403);
+
+        // 3. Protected endpoint without Bearer token returns 401.
+        let s3 = send_raw_http(addr, "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(s3, 401);
+
+        // 4. Protected endpoint with wrong Bearer token returns 401.
+        let s4 = send_raw_http(
+            addr,
+            "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s4, 401);
+
+        // 5. Protected endpoint with valid Bearer token succeeds.
+        let s5 = send_raw_http(
+            addr,
+            "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-daemon-tok\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s5, 200);
+
+        // 6. Protected endpoint WITH valid Bearer token AND Origin header is still rejected with 403.
+        let s6 = send_raw_http(
+            addr,
+            "POST /restart HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer secret-daemon-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(s6, 403);
+
+        srv.abort();
     }
 }

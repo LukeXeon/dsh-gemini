@@ -25,18 +25,15 @@ pub enum Cmd {
         model: Option<String>,
         reply: oneshot::Sender<Result<String, String>>,
     },
-    Watch { chat_id: String, turn_id: i64, expect: String },
-    Unwatch { chat_id: String },
+    Unwatch { chat_id: String, turn_id: Option<i64> },
     Stop { chat_id: String, reply: oneshot::Sender<Result<(), String>> },
     PressCard { chat_id: String, card_key: String, button_id: String, reply: oneshot::Sender<Result<(), String>> },
     ShowWindow(bool),
     Restart,
     RefreshModels(oneshot::Sender<Result<Vec<String>, String>>),
     ListChats(oneshot::Sender<Result<Vec<SidebarEntry>, String>>),
-    ReadChat { chat_id: String, reply: oneshot::Sender<Result<Vec<Row>, String>> },
     DeleteChat { chat_id: String, reply: oneshot::Sender<Result<(), String>> },
     SelfTest(oneshot::Sender<Vec<SelfTestItem>>),
-    SetKeepHidden(bool),
     Shutdown { quit_gemini: bool, done: mpsc::Sender<()> },
 }
 
@@ -50,7 +47,10 @@ pub enum Event {
         user_seen: bool,
         row: Option<AssistantRow>,
     },
-    Sidebar { chat_id: String, title: String, badge: Option<Badge> },
+    TurnSuperseded {
+        chat_id: String,
+        turn_id: i64,
+    },
     DriverReset { reason: String },
 }
 
@@ -87,7 +87,6 @@ pub struct Worker {
     watches: HashMap<String, Watch>,
     last_status_refresh: Instant,
     last_launch_attempt: Option<Instant>,
-    last_sidebar: HashMap<String, (String, Option<Badge>)>,
     last_error_at: Option<Instant>,
 }
 
@@ -123,6 +122,12 @@ fn closed<T>() -> Result<T, String> {
 }
 
 impl GeminiHandle {
+    #[cfg(test)]
+    pub fn detached_for_test() -> GeminiHandle {
+        let (tx, _rx) = mpsc::channel();
+        GeminiHandle { tx }
+    }
+
     pub fn spawn(
         restart_needed: bool,
         keep_hidden: bool,
@@ -155,7 +160,6 @@ impl GeminiHandle {
                     watches: HashMap::new(),
                     last_status_refresh: Instant::now() - Duration::from_secs(60),
                     last_launch_attempt: None,
-                    last_sidebar: HashMap::new(),
                     last_error_at: None,
                 };
                 w.run();
@@ -183,12 +187,8 @@ impl GeminiHandle {
         rx.await.unwrap_or_else(|_| closed())
     }
 
-    pub fn watch(&self, chat_id: &str, turn_id: i64, expect: &str) {
-        self.send(Cmd::Watch { chat_id: chat_id.into(), turn_id, expect: expect.into() });
-    }
-
-    pub fn unwatch(&self, chat_id: &str) {
-        self.send(Cmd::Unwatch { chat_id: chat_id.into() });
+    pub fn unwatch(&self, chat_id: &str, turn_id: Option<i64>) {
+        self.send(Cmd::Unwatch { chat_id: chat_id.into(), turn_id });
     }
 
     pub async fn stop(&self, chat_id: &str) -> Result<(), String> {
@@ -215,10 +215,6 @@ impl GeminiHandle {
         self.send(Cmd::Restart);
     }
 
-    pub fn set_keep_hidden(&self, v: bool) {
-        self.send(Cmd::SetKeepHidden(v));
-    }
-
     pub async fn refresh_models(&self) -> Result<Vec<String>, String> {
         let (reply, rx) = oneshot::channel();
         if !self.send(Cmd::RefreshModels(reply)) {
@@ -230,14 +226,6 @@ impl GeminiHandle {
     pub async fn list_chats(&self) -> Result<Vec<SidebarEntry>, String> {
         let (reply, rx) = oneshot::channel();
         if !self.send(Cmd::ListChats(reply)) {
-            return closed();
-        }
-        rx.await.unwrap_or_else(|_| closed())
-    }
-
-    pub async fn read_chat(&self, chat_id: &str) -> Result<Vec<Row>, String> {
-        let (reply, rx) = oneshot::channel();
-        if !self.send(Cmd::ReadChat { chat_id: chat_id.into(), reply }) {
             return closed();
         }
         rx.await.unwrap_or_else(|_| closed())
@@ -328,27 +316,36 @@ impl Worker {
     /// without ever touching the user's physical monitor. In legacy fallback mode, temporarily
     /// pause the hide guard and unhide if needed.
     fn delete_chat_guarded(&mut self, chat_id: &str) -> Result<(), String> {
-        if self.vdisp.is_active() {
+        let restore_cid = self
+            .watches
+            .keys()
+            .find(|c| c.as_str() != chat_id)
+            .cloned();
+        let res = if self.vdisp.is_active() {
             if self.should_hide() {
                 app::park_on_virtual_display(&self.vdisp, &self.saved_window_pos);
             }
-            return self
-                .d
+            self.d
                 .delete_chat(chat_id, Some(&self.vdisp))
-                .map_err(|e| e.to_string());
-        }
-        let was_guarded = self.should_hide();
-        self.hide_guard.store(false, Ordering::Relaxed);
-        let mut res = self.d.delete_chat(chat_id, None).map_err(|e| e.to_string());
-        if let Err(ref e) = res {
-            if was_guarded && !e.contains("侧栏里找不到这个对话") {
-                log::warn!("delete_chat({chat_id}) failed while parked ({e}); retrying with restored window position");
-                app::restore_to_primary_display(None, &self.saved_window_pos);
-                std::thread::sleep(Duration::from_millis(80));
-                res = self.d.delete_chat(chat_id, None).map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+        } else {
+            let was_guarded = self.should_hide();
+            self.hide_guard.store(false, Ordering::Relaxed);
+            let mut res = self.d.delete_chat(chat_id, None).map_err(|e| e.to_string());
+            if let Err(ref e) = res {
+                if was_guarded && !e.contains("侧栏里找不到这个对话") {
+                    log::warn!("delete_chat({chat_id}) failed while parked ({e}); retrying with restored window position");
+                    app::restore_to_primary_display(None, &self.saved_window_pos);
+                    std::thread::sleep(Duration::from_millis(80));
+                    res = self.d.delete_chat(chat_id, None).map_err(|e| e.to_string());
+                }
             }
+            self.park_and_hide_if_needed();
+            res
+        };
+        if let Some(rcid) = restore_cid {
+            let _ = self.d.open_chat(&rcid);
         }
-        self.park_and_hide_if_needed();
         res
     }
 
@@ -540,7 +537,14 @@ impl Worker {
                 self.set_phase(DriverPhase::Ready, None);
                 match res {
                     Ok(cid) => {
-                        self.watches.insert(cid.clone(), Watch::new(turn_id, text));
+                        if let Some(prev) = self.watches.insert(cid.clone(), Watch::new(turn_id, text)) {
+                            if prev.turn_id != turn_id {
+                                let _ = self.tx.send(Event::TurnSuperseded {
+                                    chat_id: cid.clone(),
+                                    turn_id: prev.turn_id,
+                                });
+                            }
+                        }
                         let _ = reply.send(Ok(cid));
                     }
                     Err(e) => {
@@ -548,11 +552,15 @@ impl Worker {
                     }
                 }
             }
-            Cmd::Watch { chat_id, turn_id, expect } => {
-                self.watches.insert(chat_id, Watch::new(turn_id, expect));
-            }
-            Cmd::Unwatch { chat_id } => {
-                self.watches.remove(&chat_id);
+            Cmd::Unwatch { chat_id, turn_id } => {
+                let should_remove = match (turn_id, self.watches.get(&chat_id)) {
+                    (None, Some(_)) => true,
+                    (Some(tid), Some(w)) => w.turn_id == tid,
+                    _ => false,
+                };
+                if should_remove {
+                    self.watches.remove(&chat_id);
+                }
             }
             Cmd::Stop { chat_id, reply } => {
                 let r = if self.ready { self.d.stop(&chat_id).map_err(|e| e.to_string()) } else { Err(self.not_ready_err()) };
@@ -577,15 +585,6 @@ impl Worker {
                 }
                 self.emit_status();
             }
-            Cmd::SetKeepHidden(v) => {
-                self.keep_hidden = v;
-                self.sync_hide_guard();
-                if v && !self.status.show_window {
-                    self.park_and_hide_if_needed();
-                } else if !v {
-                    app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
-                }
-            }
             Cmd::Restart => {
                 self.last_error_at = None;
                 self.ready = false;
@@ -609,10 +608,6 @@ impl Worker {
             }
             Cmd::ListChats(reply) => {
                 let r = if self.d.sel.is_some() && self.d.attach() { Ok(self.d.sidebar()) } else { Err(self.not_ready_err()) };
-                let _ = reply.send(r);
-            }
-            Cmd::ReadChat { chat_id, reply } => {
-                let r = if self.ready { self.d.read_chat(&chat_id).map_err(|e| e.to_string()) } else { Err(self.not_ready_err()) };
                 let _ = reply.send(r);
             }
             Cmd::DeleteChat { chat_id, reply } => {
@@ -687,15 +682,6 @@ impl Worker {
         }
         let entries = self.d.sidebar();
         let displayed = entries.iter().find(|e| e.selected).map(|e| e.chat_id.clone());
-        for e in &entries {
-            if self.watches.contains_key(&e.chat_id) {
-                let cur = (e.title.clone(), e.badge.clone());
-                if self.last_sidebar.get(&e.chat_id) != Some(&cur) {
-                    self.last_sidebar.insert(e.chat_id.clone(), cur);
-                    let _ = self.tx.send(Event::Sidebar { chat_id: e.chat_id.clone(), title: e.title.clone(), badge: e.badge.clone() });
-                }
-            }
-        }
 
         if let Some(cid) = displayed.clone().filter(|c| self.watches.contains_key(c)) {
             self.observe(&cid);

@@ -2,14 +2,6 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 
-export interface ActiveExecutionContext {
-  sessionId: string
-  agent: unknown
-  turn: number
-  step: number
-  signal?: AbortSignal
-}
-
 export interface McpToolSchema {
   name: string
   description: string

@@ -5,6 +5,8 @@ export interface GeminiStatus {
   running: boolean
   hidden: boolean
   showWindow: boolean
+  keepHidden: boolean
+  virtualDisplay: boolean
   axTrusted: boolean
   version: string | null
   uiLanguage: string | null
@@ -32,6 +34,7 @@ export interface SendTurnPayload {
 export interface ConfirmCardEvent {
   key: string
   title: string
+  toolDisplay?: string
   details: string
   buttons: Array<{ id: string; title: string }>
 }
@@ -57,16 +60,33 @@ export type DaemonStreamEvent =
   | { type: 'error'; message: string }
 
 export class DaemonClient {
-  constructor(private readonly baseUrl: string) {}
+  constructor(
+    private readonly baseUrl: string,
+    private readonly getAuthToken?: () => string | undefined,
+  ) {}
+
+  private headers(extra?: Record<string, string>): Record<string, string> {
+    const tok = this.getAuthToken?.()?.trim()
+    return {
+      ...(tok ? { authorization: `Bearer ${tok}` } : {}),
+      ...extra,
+    }
+  }
 
   async health(signal?: AbortSignal): Promise<GeminiStatus> {
-    const res = await fetch(`${this.baseUrl}/health`, { signal })
+    const res = await fetch(`${this.baseUrl}/health`, {
+      headers: this.headers(),
+      signal,
+    })
     if (!res.ok) throw new Error(`daemon /health failed: HTTP ${res.status}`)
     return await res.json() as GeminiStatus
   }
 
   async listModels(signal?: AbortSignal): Promise<ModelsResponse> {
-    const res = await fetch(`${this.baseUrl}/models`, { signal })
+    const res = await fetch(`${this.baseUrl}/models`, {
+      headers: this.headers(),
+      signal,
+    })
     if (!res.ok) throw new Error(`daemon /models failed: HTTP ${res.status}`)
     return await res.json() as ModelsResponse
   }
@@ -80,7 +100,7 @@ export class DaemonClient {
   }): Promise<{ changed: boolean; restarted: boolean }> {
     const res = await fetch(`${this.baseUrl}/mcp/register`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: this.headers({ 'content-type': 'application/json' }),
       body: JSON.stringify(params),
     })
     if (!res.ok) {
@@ -91,41 +111,59 @@ export class DaemonClient {
   }
 
   async stopChat(chatId: string): Promise<void> {
-    await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}/stop`, { method: 'POST' }).catch(() => undefined)
+    await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}/stop`, {
+      method: 'POST',
+      headers: this.headers(),
+    }).catch(() => undefined)
   }
 
   async deleteChat(chatId: string): Promise<void> {
-    await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}`, { method: 'DELETE' }).catch(() => undefined)
+    await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}`, {
+      method: 'DELETE',
+      headers: this.headers(),
+    }).catch(() => undefined)
   }
 
   async setWindow(show: boolean): Promise<void> {
     const res = await fetch(`${this.baseUrl}/window`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: this.headers({ 'content-type': 'application/json' }),
       body: JSON.stringify({ show }),
     })
     if (!res.ok) throw new Error(`daemon /window failed: HTTP ${res.status}`)
   }
 
   async restartGemini(): Promise<void> {
-    const res = await fetch(`${this.baseUrl}/restart`, { method: 'POST' })
+    const res = await fetch(`${this.baseUrl}/restart`, {
+      method: 'POST',
+      headers: this.headers(),
+    })
     if (!res.ok) throw new Error(`daemon /restart failed: HTTP ${res.status}`)
   }
 
   async openAccessibility(): Promise<void> {
-    const res = await fetch(`${this.baseUrl}/accessibility/open`, { method: 'POST' })
+    const res = await fetch(`${this.baseUrl}/accessibility/open`, {
+      method: 'POST',
+      headers: this.headers(),
+    })
     if (!res.ok) throw new Error(`daemon /accessibility/open failed: HTTP ${res.status}`)
   }
 
   async refreshModels(): Promise<string[]> {
-    const res = await fetch(`${this.baseUrl}/models/refresh`, { method: 'POST' })
+    const res = await fetch(`${this.baseUrl}/models/refresh`, {
+      method: 'POST',
+      headers: this.headers(),
+    })
     if (!res.ok) throw new Error(`daemon /models/refresh failed: HTTP ${res.status}`)
     const data = await res.json() as { models?: string[] }
     return Array.isArray(data.models) ? data.models : []
   }
 
   async selftest(): Promise<Array<{ name: string; ok: boolean; detail: string }>> {
-    const res = await fetch(`${this.baseUrl}/selftest`, { method: 'POST' })
+    const res = await fetch(`${this.baseUrl}/selftest`, {
+      method: 'POST',
+      headers: this.headers(),
+    })
     if (!res.ok) throw new Error(`daemon /selftest failed: HTTP ${res.status}`)
     const data = await res.json() as { items?: Array<{ name: string; ok: boolean; detail: string }> }
     return Array.isArray(data.items) ? data.items : []
@@ -134,7 +172,7 @@ export class DaemonClient {
   async pressCard(chatId: string, cardKey: string, buttonId: string): Promise<void> {
     await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}/card`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: this.headers({ 'content-type': 'application/json' }),
       body: JSON.stringify({ cardKey, buttonId }),
     }).catch(() => undefined)
   }
@@ -142,7 +180,7 @@ export class DaemonClient {
   async pushTelemetry(payload: unknown): Promise<void> {
     await fetch(`${this.baseUrl}/telemetry`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: this.headers({ 'content-type': 'application/json' }),
       body: JSON.stringify(payload),
     }).catch(() => undefined)
   }
@@ -150,7 +188,7 @@ export class DaemonClient {
   async *sendTurnStream(payload: SendTurnPayload, signal?: AbortSignal): AsyncIterable<DaemonStreamEvent> {
     const res = await fetch(`${this.baseUrl}/turns`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      headers: this.headers({ 'content-type': 'application/json', accept: 'text/event-stream' }),
       body: JSON.stringify(payload),
       signal,
     })

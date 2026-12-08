@@ -6,7 +6,7 @@ import { readFile, readdir } from 'node:fs/promises'
 import { apply } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { ensureDaemonRunning } from '../dist/daemon-launcher.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
+import { GeminiDesktopAdapter, TurnBridgeRegistry, computeMarkdownDelta } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 
 test('dist output only imports node builtins, relative modules, or declared dependencies', async () => {
@@ -1102,6 +1102,189 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
     for (const r of sseHolders) {
       try { r.end() } catch {}
     }
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('computeMarkdownDelta handles AX code-widget fence reflows and post-tool bubble replacement without corruption', () => {
+  // 1. Mid-stream AX reflow: code fence markers stripped when AX upgrades to code-widget while new lines append.
+  const prev = 'Here is code:\n```rust\nfn main() {'
+  const next = 'Here is code:\nfn main() {\n    println!("hi");\n}'
+  const r1 = computeMarkdownDelta(prev, next, false)
+  assert.equal(r1.delta, '\n    println!("hi");\n}')
+  assert.equal(r1.nextBaseline, next)
+
+  // 2. Post-tool bubble replacement: shorter post-tool final answer replaces pre-tool status text.
+  const preTool = '我先帮你读取并检查项目中的所有配置文件与脚本。'
+  const postTool = '检查完毕，一切正常。'
+  const r2 = computeMarkdownDelta(preTool, postTool, true)
+  assert.equal(r2.delta, `\n\n${postTool}`)
+  assert.equal(r2.nextBaseline, postTool)
+})
+
+test('WindowTurnQueue serializes concurrent auxiliary session-title turns behind active multi-step turns, enforces strict _dsh_sid, and recovers from deleted chats', async () => {
+  const eventsOrder = []
+  const seenAuthHeaders = []
+  let mainSse = null
+  let deletedChatAttempted = false
+
+  const mockDaemon = createServer(async (req, res) => {
+    seenAuthHeaders.push(req.headers.authorization)
+    let body = ''
+    for await (const c of req) body += c.toString('utf8')
+
+    if (req.url?.startsWith('/chats/') && req.method === 'DELETE') {
+      const cid = decodeURIComponent(req.url.slice('/chats/'.length))
+      eventsOrder.push(`delete:${cid}`)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+
+    if (req.url === '/turns' && req.method === 'POST') {
+      const payload = JSON.parse(body)
+      if (payload.chatId === 'chat_deleted_by_user') {
+        deletedChatAttempted = true
+        eventsOrder.push('turn:deleted_chat_error')
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ type: 'error', message: '无法在 Gemini 中打开对话 chat_deleted_by_user' })}\n\n`)
+        res.end()
+        return
+      }
+      const isAux = !payload.text.startsWith('[DSH sid=')
+      if (isAux) {
+        eventsOrder.push('turn:aux_start')
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_aux_title', turnId: 2 })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_aux_title', turnId: 2, reason: 'completed', markdown: '测试标题' })}\n\n`)
+        res.end()
+        return
+      }
+      if (deletedChatAttempted) {
+        eventsOrder.push('turn:recovered_fresh_chat')
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_recovered', turnId: 3 })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_recovered', turnId: 3, reason: 'completed', markdown: '已自动恢复新对话' })}\n\n`)
+        res.end()
+        return
+      }
+      eventsOrder.push('turn:main_start')
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_main', turnId: 1 })}\n\n`)
+      mainSse = res
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`, () => 'daemon-secret-123')
+    const registry = new TurnBridgeRegistry()
+    const adapter = new GeminiDesktopAdapter(client, registry, () => undefined, 'dsh')
+
+    // Start main turn Step 1
+    const step1Chunks = []
+    const step1Done = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Hydrogen',
+        sessionId: 'sess_main',
+        messages: [{ role: 'user', content: '执行主任务' }],
+      })) {
+        step1Chunks.push(ch)
+      }
+    })()
+
+    for (let i = 0; i < 30 && !mainSse; i++) await new Promise(r => setTimeout(r, 15))
+    assert.ok(mainSse)
+
+    // Launch concurrent auxiliary session-title request while main turn is active
+    const auxChunks = []
+    const auxDone = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Hydrogen',
+        sessionId: 'sess_main',
+        purpose: 'session-title',
+        messages: [{ role: 'user', content: '生成标题' }],
+      })) {
+        auxChunks.push(ch)
+      }
+    })()
+
+    await new Promise(r => setTimeout(r, 40))
+    assert.deepEqual(eventsOrder, ['turn:main_start'], 'Auxiliary turn must wait while main turn owns Gemini window')
+
+    // Wrong _dsh_sid must NOT hijack sess_main; omitted _dsh_sid falls back when size === 1
+    assert.equal(registry.dispatchMcpToolCall('sess_other_stale', 'read', { file_path: 'x' }), undefined)
+    const toolPromise = registry.dispatchMcpToolCall(undefined, 'read', { file_path: 'ok.txt' })
+    assert.ok(toolPromise)
+
+    await step1Done
+    const tc = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+
+    // Resume main turn Step 2 while auxiliary turn is STILL queued
+    assert.deepEqual(eventsOrder, ['turn:main_start'])
+    const step2Done = (async () => {
+      for await (const _ of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Hydrogen',
+        sessionId: 'sess_main',
+        messages: [
+          { role: 'user', content: '执行主任务' },
+          { role: 'assistant', content: [tc] },
+          { role: 'tool', toolCallId: tc.id, content: [{ type: 'text', text: 'done-read' }] },
+        ],
+      })) {
+        // drain
+      }
+    })()
+    await toolPromise
+    eventsOrder.push('turn:main_done')
+    mainSse.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_main', turnId: 1, reason: 'completed', markdown: '主任务完成' })}\n\n`)
+    mainSse.end()
+
+    await step2Done
+    await auxDone
+
+    assert.deepEqual(eventsOrder, [
+      'turn:main_start',
+      'turn:main_done',
+      'turn:aux_start',
+      'delete:chat_aux_title',
+    ])
+    assert.ok(seenAuthHeaders.every(h => h === 'Bearer daemon-secret-123'))
+
+    // Deleted chat auto-recovery
+    const recChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Hydrogen',
+      sessionId: 'sess_deleted',
+      messages: [
+        { role: 'user', content: '历史消息' },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: '历史回复' }],
+          source: {
+            provider: 'gemini-desktop',
+            model: 'Hydrogen',
+            replayState: { response: { geminiChatId: 'chat_deleted_by_user', syncedCount: 2 } },
+          },
+        },
+        { role: 'user', content: '继续提问' },
+      ],
+    })) {
+      recChunks.push(ch)
+    }
+    const recText = recChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+    assert.equal(recText, '已自动恢复新对话')
+    assert.equal(recChunks.at(-1).replayState.response.geminiChatId, 'chat_recovered')
+  } finally {
     await new Promise(resolve => mockDaemon.close(resolve))
   }
 })

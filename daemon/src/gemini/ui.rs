@@ -7,7 +7,6 @@ use super::ax::{El, Node, Tree};
 use super::strings::GeminiStrings;
 
 pub mod ids {
-    pub const MODE_TOGGLE: &str = "chat-input-mode-toggle";
     pub const MODE_ASK: &str = "chat-input-mode-ask";
     pub const MODE_TASK: &str = "chat-input-mode-assign";
     pub const MODEL_SELECTOR: &str = "tab_stop_model_selector";

@@ -1,5 +1,5 @@
 // Pure compile-time structural types matching DeepSeek Harness (dsh) v0.2.x runtime contracts.
-// The plugin intentionally has ZERO runtime third-party imports so it loads cleanly under any
+// The plugin intentionally has ZERO runtime @deepseek-ai/* imports so it loads cleanly under any
 // dsh installation (npx @deepseek-ai/dsh, global dsh, or local source checkout).
 
 export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
@@ -122,17 +122,6 @@ export interface DshToolDefinition {
   parameters: Record<string, unknown>
 }
 
-export interface ConnectionServiceLike {
-  readonly fetch: {
-    register(route: {
-      readonly path: string
-      readonly methods: readonly ('GET' | 'HEAD' | 'POST')[]
-      readonly requestBody: 'buffered'
-      readonly fetch: (request: Request) => Promise<Response>
-    }): () => void | Promise<void>
-  }
-}
-
 export interface AgentPresetScopeLease {
   readonly key: unknown
   [Symbol.asyncDispose]?: () => Promise<void>
@@ -155,7 +144,7 @@ export interface DshContext {
   agents: {
     get(id: string): { session: unknown } | undefined
     list?(): readonly unknown[]
-    turnBoundaryOf(session: unknown): {
+    turnBoundaryOf?(session: unknown): {
       lastTurn: number
       openTurnStartSeq?: number | null
       lastStepStartSeq?: number | null
@@ -181,7 +170,6 @@ export interface DshContext {
     }>
   }
   attachments?: AttachmentStoreLike
-  connection?: ConnectionServiceLike
   get?(key: string): unknown
   inject?(deps: readonly string[], callback: (ctx: DshContext) => void): unknown
   effect(fn: () => (() => void) | void, label?: string): () => void

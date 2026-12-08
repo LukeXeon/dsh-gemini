@@ -4,9 +4,10 @@
 //! presents a native `NSDraggingSource` tile for `DSH Gemini.app` so the user can
 //! drag the app icon directly into the Accessibility permission list.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use objc2::rc::Retained;
@@ -19,17 +20,25 @@ use objc2_app_kit::{
     NSScreen, NSTextAlignment, NSTextField, NSView, NSWindowCollectionBehavior,
     NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSBundle, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSBundle, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+};
 
 const WIN_WIDTH: f64 = 350.0;
 const WIN_HEIGHT: f64 = 330.0;
+/// Minimum pointer movement squared (3pt) before starting an AppKit drag session.
+const DRAG_THRESHOLD_SQ: f64 = 9.0;
 
 thread_local! {
     static GUIDE_PANEL: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
     static ACTION_TARGET: RefCell<Option<Retained<GuideActionTarget>>> = const { RefCell::new(None) };
+    /// Tracks `(down_x, down_y, session_started)` on the main thread so `mouseDragged:` initiates
+    /// at most one `NSDraggingSession` per mouse press.
+    static DRAG_PRESS_STATE: Cell<Option<(f64, f64, bool)>> = const { Cell::new(None) };
 }
 
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+static GUIDE_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 pub fn register_app_handle(handle: tauri::AppHandle) {
     let _ = APP_HANDLE.set(handle);
@@ -46,6 +55,9 @@ pub fn show_async() {
 }
 
 pub fn close_async() {
+    if !GUIDE_VISIBLE.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(handle) = APP_HANDLE.get() {
         let _ = handle.run_on_main_thread(|| {
             if let Some(mtm) = MainThreadMarker::new() {
@@ -69,6 +81,14 @@ pub fn app_bundle_path() -> PathBuf {
     let sys_app = PathBuf::from("/Applications/DSH Gemini.app");
     if sys_app.exists() {
         return sys_app;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.extension().map(|e| e == "app").unwrap_or(false) && anc.exists() {
+                return anc.to_path_buf();
+            }
+        }
+        return exe;
     }
     p
 }
@@ -112,11 +132,40 @@ define_class!(
         }
 
         #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, _event: &NSEvent) {}
+        fn mouse_down(&self, event: &NSEvent) {
+            let loc = self.convertPoint_fromView(event.locationInWindow(), None);
+            DRAG_PRESS_STATE.with(|s| s.set(Some((loc.x, loc.y, false))));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            DRAG_PRESS_STATE.with(|s| s.set(None));
+        }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
+            let loc = self.convertPoint_fromView(event.locationInWindow(), None);
+            let should_start = DRAG_PRESS_STATE.with(|s| match s.get() {
+                Some((sx, sy, false)) => {
+                    let dx = loc.x - sx;
+                    let dy = loc.y - sy;
+                    if dx * dx + dy * dy >= DRAG_THRESHOLD_SQ {
+                        s.set(Some((sx, sy, true)));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            });
+            if !should_start {
+                return;
+            }
+
             let path = app_bundle_path();
+            if !path.exists() {
+                return;
+            }
             let ns_path = NSString::from_str(&path.to_string_lossy());
             let url = NSURL::fileURLWithPath(&ns_path);
             let mtm = self.mtm();
@@ -128,7 +177,6 @@ define_class!(
             let icon = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
             icon.setSize(NSSize::new(64.0, 64.0));
 
-            let loc = self.convertPoint_fromView(event.locationInWindow(), None);
             let drag_rect = NSRect::new(
                 NSPoint::new(loc.x - 32.0, loc.y - 32.0),
                 NSSize::new(64.0, 64.0),
@@ -283,10 +331,15 @@ fn build_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
     card_content.addSubview(&icon_view);
 
     // App name label
-    let app_name = app_path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "DSH Gemini.app".to_string());
+    let is_app_bundle = app_path.extension().map(|e| e == "app").unwrap_or(false);
+    let app_name = if is_app_bundle {
+        app_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "DSH Gemini.app".to_string())
+    } else {
+        "DSH Gemini（建议先运行 build-app.sh）".to_string()
+    };
     let name_lbl = NSTextField::labelWithString(&NSString::from_str(&app_name), mtm);
     name_lbl.setFrame(NSRect::new(
         NSPoint::new(12.0, 30.0),
@@ -365,6 +418,7 @@ pub fn show(mtm: MainThreadMarker) {
     GUIDE_PANEL.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let panel = borrow.get_or_insert_with(|| build_panel(mtm));
+        GUIDE_VISIBLE.store(true, Ordering::Release);
         panel.orderFrontRegardless();
     });
 }
@@ -372,6 +426,7 @@ pub fn show(mtm: MainThreadMarker) {
 /// Close/hide the floating Accessibility drag window once permission is granted.
 /// Must be called on the macOS main thread.
 pub fn close(_mtm: MainThreadMarker) {
+    GUIDE_VISIBLE.store(false, Ordering::Release);
     GUIDE_PANEL.with(|slot| {
         if let Some(panel) = slot.borrow().as_ref() {
             panel.orderOut(None);

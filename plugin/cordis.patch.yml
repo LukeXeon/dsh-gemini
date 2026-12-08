@@ -1,11 +1,11 @@
-# Merge into ~/.dsh/profiles/web/cordis.patch.yml (or pass via `dsh web --patch ...`)
+# Pass directly via `dsh web --patch ./plugin/cordis.patch.yml` or install `plugin/` as a DSH bundle.
+# Relative plugin paths are resolved beside this patch file; MCP & daemon tokens are managed in ~/.dsh-gemini/*.token (0600).
 - insert:
     - id: dsh-gemini
-      name: '/Volumes/External/code2/dsh-gemini/plugin/dist/index.js'
+      name: './dist/index.js'
       config:
         daemonUrl: 'http://127.0.0.1:41936'
         provider: 'gemini-desktop'
         mcpServerName: 'dsh'
         mcpPort: 41937
-        mcpToken: 'dsh-gemini-local-dev-token'
         autoRegisterMcp: true

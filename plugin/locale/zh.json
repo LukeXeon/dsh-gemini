@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Gemini Desktop",
+    "description": "通过 macOS 虚拟显示器与辅助功能 API 在后台驱动 Gemini 桌面版任务模式，并将原生 MCP 工具调用接入 DSH 审批、沙箱与会话日志链路。"
+  }
+}

@@ -167,23 +167,6 @@ pub fn park_and_hide(saved_pos: &Mutex<Option<(f64, f64)>>) -> bool {
     hide()
 }
 
-/// Restore Gemini's main window from the 1px corner back to its normal screen position.
-pub fn restore_window_position(saved_pos: &Mutex<Option<(f64, f64)>>) {
-    let Some(p) = pid() else { return };
-    let Some(w) = primary_window(p) else { return };
-    let corner = offscreen_corner();
-    let cur = w.point_attr("AXPosition");
-    let target = saved_pos
-        .lock()
-        .take()
-        .filter(|pos| !is_near_corner(*pos, corner));
-    if let Some((x, y)) = target {
-        let _ = w.set_point("AXPosition", x, y);
-    } else if cur.map(|c| is_near_corner(c, corner)).unwrap_or(false) {
-        let _ = w.set_point("AXPosition", 120.0, 80.0);
-    }
-}
-
 pub const BUNDLE_ID: &str = "com.google.GeminiMacOS";
 
 static LAST_PID: AtomicI32 = AtomicI32::new(0);

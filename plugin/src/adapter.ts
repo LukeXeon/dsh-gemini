@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, unlink, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
   AssistantMessage,
@@ -38,16 +38,137 @@ type TurnQueueItem =
   | { kind: 'sse-error'; message: string; isAbort: boolean }
   | { kind: 'sse-end' }
 
+const MAX_SYNC_SESSIONS = 200
+const ANCHOR_SIZES = [32, 20, 12, 8] as const
+
+/**
+ * FIFO mutex serializing turns across Gemini.app's single desktop window.
+ *
+ * Prevents background auxiliary requests (e.g. `purpose: 'session-title'`) from clicking
+ * "New Chat" or opening delete confirmation menus while an active multi-step turn is streaming.
+ */
+class WindowTurnQueue {
+  private locked = false
+  private readonly waiters: Array<{ grant: (release: () => void) => void; cancel: () => void }> = []
+
+  async acquire(signal?: AbortSignal): Promise<(() => void) | 'aborted'> {
+    if (signal?.aborted) return 'aborted'
+    if (!this.locked) {
+      this.locked = true
+      return this.makeRelease()
+    }
+    return await new Promise<(() => void) | 'aborted'>((resolve) => {
+      const entry = {
+        grant: (release: () => void) => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve(release)
+        },
+        cancel: () => {
+          resolve('aborted')
+        },
+      }
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(entry)
+        if (idx !== -1) this.waiters.splice(idx, 1)
+        entry.cancel()
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.waiters.push(entry)
+    })
+  }
+
+  private makeRelease(): () => void {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = this.waiters.shift()
+      if (next) {
+        next.grant(this.makeRelease())
+      } else {
+        this.locked = false
+      }
+    }
+  }
+}
+
+/**
+ * Computes incremental Markdown text delta across AX tree observations.
+ *
+ * Handles:
+ * 1. Normal prefix growth (`next.startsWith(prev)`).
+ * 2. Mid-stream AX reflows (e.g. fenced code blocks converting into `code-widget` buttons
+ *    where earlier fence markers shrink/normalize while new lines stream at the tail).
+ * 3. Post-tool bubble replacement (`allowReplacement`), where Gemini replaces pre-tool
+ *    transitional prose with a fresh final answer.
+ */
+export function computeMarkdownDelta(
+  prev: string,
+  next: string,
+  allowReplacement = false,
+): { delta: string; nextBaseline: string } {
+  if (!next) return { delta: '', nextBaseline: prev }
+  if (next === prev) return { delta: '', nextBaseline: next }
+  if (!prev) return { delta: next, nextBaseline: next }
+  if (next.startsWith(prev)) {
+    return { delta: next.slice(prev.length), nextBaseline: next }
+  }
+
+  // Suffix-anchor alignment: locate the tail of `prev` inside `next` so earlier AX fence/whitespace
+  // normalization neither drops nor duplicates newly appended characters.
+  for (const size of ANCHOR_SIZES) {
+    if (prev.length < size) continue
+    const anchor = prev.slice(prev.length - size)
+    const idx = next.lastIndexOf(anchor)
+    if (idx !== -1) {
+      return {
+        delta: next.slice(idx + anchor.length),
+        nextBaseline: next,
+      }
+    }
+  }
+
+  if (allowReplacement) {
+    return {
+      delta: `\n\n${next}`,
+      nextBaseline: next,
+    }
+  }
+
+  // Surrogate-safe longest common prefix fallback.
+  const limit = Math.min(prev.length, next.length)
+  let lcp = 0
+  while (lcp < limit && prev.charCodeAt(lcp) === next.charCodeAt(lcp)) {
+    lcp++
+  }
+  if (lcp > 0) {
+    const prevCode = prev.charCodeAt(lcp - 1)
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      lcp--
+    }
+  }
+
+  if (next.length > prev.length && lcp > 0) {
+    return {
+      delta: next.slice(Math.max(lcp, prev.length)),
+      nextBaseline: next,
+    }
+  }
+
+  // `next` shrank due to AX normalization with no new tail yet; realign baseline for future frames.
+  if (lcp >= Math.floor(limit * 0.5)) {
+    return { delta: '', nextBaseline: next }
+  }
+  return { delta: '', nextBaseline: prev }
+}
+
+function isMissingChatError(message: string | undefined): boolean {
+  if (!message) return false
+  return /无法在 Gemini 中打开对话|侧栏里找不到这个对话/.test(message)
+}
+
 /**
  * Keeps a single Gemini daemon SSE stream alive across multiple DSH `step`s within one DSH turn.
- *
- * When Gemini invokes an MCP tool mid-turn, the MCP bridge enqueues a `PendingToolCall` here.
- * `GeminiDesktopAdapter.stream()` yields native `tool-call` blocks and finishes the current step
- * with `{ kind: 'tool-calls' }`. DSH's `agent-loop` then commits a 100% valid Session Log v4
- * `assistant/message` + `tool/call` + `tool/result`, renders native `ToolCallTree` cards (with
- * approvals & diffs), and invokes `adapter.stream()` for `step + 1` carrying the `role: 'tool'`
- * messages. This controller delivers those results back to the pending MCP Promises and resumes
- * draining the same live Gemini SSE stream.
  */
 class ActiveTurnController {
   private readonly queue: TurnQueueItem[] = []
@@ -70,9 +191,16 @@ class ActiveTurnController {
     initialChatId: string | undefined,
     readonly initialMessageCount: number,
     payload: { chatId?: string; text: string; images: string[]; model?: string },
+    private releaseWindowLock?: () => void,
   ) {
     this.activeChatId = initialChatId
     void this.pumpSse(payload)
+  }
+
+  detachWindowLock(): (() => void) | undefined {
+    const fn = this.releaseWindowLock
+    this.releaseWindowLock = undefined
+    return fn
   }
 
   private push(item: TurnQueueItem): void {
@@ -199,8 +327,15 @@ class ActiveTurnController {
     })
   }
 
-  dispose(abortGemini: boolean): void {
-    if (this.disposed) return
+  dispose(abortGemini: boolean, releaseWindow = true): void {
+    if (this.disposed) {
+      if (releaseWindow) {
+        const rel = this.releaseWindowLock
+        this.releaseWindowLock = undefined
+        rel?.()
+      }
+      return
+    }
     this.disposed = true
     this.sseAbort.abort()
     if (abortGemini && this.activeChatId) {
@@ -226,12 +361,16 @@ class ActiveTurnController {
     for (const imgPath of this.images) {
       void unlink(imgPath).catch(() => undefined)
     }
+    if (releaseWindow) {
+      const rel = this.releaseWindowLock
+      this.releaseWindowLock = undefined
+      rel?.()
+    }
   }
 }
 
 export interface ActiveSessionRegistry {
-  enter(sessionId: string, signal?: AbortSignal): () => void
-  drainToolLogs?(sessionId: string): string[]
+  enter?(sessionId: string, signal?: AbortSignal): () => void
   registerTurn?(sessionId: string, controller: ActiveTurnController): void
   getTurn?(sessionId: string): ActiveTurnController | undefined
   deleteTurn?(sessionId: string, controller: ActiveTurnController): void
@@ -243,10 +382,6 @@ export interface ActiveSessionRegistry {
  */
 export class TurnBridgeRegistry implements ActiveSessionRegistry {
   private readonly turns = new Map<string, ActiveTurnController>()
-
-  enter(_sessionId: string, _signal?: AbortSignal): () => void {
-    return () => {}
-  }
 
   registerTurn(sessionId: string, controller: ActiveTurnController): void {
     const prev = this.turns.get(sessionId)
@@ -269,18 +404,23 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
   /**
    * Called by `McpBridgeServer` on `tools/call`. Returns a Promise if an active DSH turn
    * owns this session (so DSH will execute the tool natively), or `undefined` if no turn is active.
+   *
+   * When `sid` is explicitly provided, it must match `this.turns.get(sid)` so late tool calls
+   * from an ended session can never leak into a different active session.
    */
   dispatchMcpToolCall(
     sid: string | undefined,
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<McpToolResult> | undefined {
-    let turn = sid ? this.turns.get(sid) : undefined
-    if (!turn && this.turns.size === 1) {
-      turn = this.turns.values().next().value
+    if (sid) {
+      const exact = this.turns.get(sid)
+      return exact ? exact.enqueueToolCall(toolName, args) : undefined
     }
-    if (!turn) return undefined
-    return turn.enqueueToolCall(toolName, args)
+    if (this.turns.size === 1) {
+      return this.turns.values().next().value?.enqueueToolCall(toolName, args)
+    }
+    return undefined
   }
 
   disposeAll(): void {
@@ -360,13 +500,14 @@ async function materializeImages(
   signal?: AbortSignal,
 ): Promise<string[]> {
   if (refs.length === 0 || !attachments) return []
-  const dir = join(homedir(), '.dsh-gemini', 'tmp-images')
-  await mkdir(dir, { recursive: true })
+  const baseDir = process.env.DSH_GEMINI_TMP_DIR?.trim() || join(tmpdir(), 'dsh-gemini-images')
+  await mkdir(baseDir, { recursive: true })
+  const nonce = randomUUID()
   const paths: string[] = []
   for (const ref of refs) {
     const stored = await attachments.readImage(ref, signal)
     const safeId = ref.attachmentId.replace(/[^a-zA-Z0-9._-]/g, '_')
-    const filePath = join(dir, `${safeId}.${extForMediaType(stored.ref.mediaType)}`)
+    const filePath = join(baseDir, `${nonce}_${safeId}.${extForMediaType(stored.ref.mediaType)}`)
     await writeFile(filePath, stored.data)
     paths.push(filePath)
   }
@@ -432,6 +573,8 @@ export class GeminiDesktopAdapter {
    * did not commit a `replayState` onto an `assistant/message`.
    */
   private readonly sessionSyncState = new Map<string, GeminiReplayState>()
+  private readonly deletedChatIds = new Set<string>()
+  private readonly windowQueue = new WindowTurnQueue()
 
   constructor(
     private readonly daemon: DaemonClient,
@@ -443,14 +586,27 @@ export class GeminiDesktopAdapter {
     private readonly onToolsObserved?: (tools: readonly DshToolDefinition[]) => void,
   ) {}
 
+  private setSessionSync(sid: string, state: GeminiReplayState): void {
+    if (this.sessionSyncState.has(sid)) {
+      this.sessionSyncState.delete(sid)
+    } else if (this.sessionSyncState.size >= MAX_SYNC_SESSIONS) {
+      const oldest = this.sessionSyncState.keys().next().value
+      if (oldest !== undefined) this.sessionSyncState.delete(oldest)
+    }
+    this.sessionSyncState.set(sid, state)
+  }
+
   private resolveReplayState(
     sid: string | undefined,
     messages: readonly RequestMessage[],
   ): GeminiReplayState | undefined {
-    const persisted = findLastReplayState(messages)
+    const rawPersisted = findLastReplayState(messages)
+    const persisted = (rawPersisted && !this.deletedChatIds.has(rawPersisted.geminiChatId))
+      ? rawPersisted
+      : undefined
     if (!sid) return persisted
     const mem = this.sessionSyncState.get(sid)
-    if (!mem || mem.syncedCount <= 0 || mem.syncedCount >= messages.length) {
+    if (!mem || this.deletedChatIds.has(mem.geminiChatId) || mem.syncedCount <= 0 || mem.syncedCount >= messages.length) {
       return persisted
     }
     if (!persisted) return mem
@@ -532,7 +688,6 @@ export class GeminiDesktopAdapter {
 
     const isAuxiliary = options.purpose !== undefined
     const sid = options.sessionId ? String(options.sessionId) : undefined
-    const replay = isAuxiliary ? undefined : this.resolveReplayState(sid, options.messages)
 
     // Check if we are resuming an active Gemini turn after DSH executed tool-calls for step N.
     let turn: ActiveTurnController | undefined
@@ -554,26 +709,51 @@ export class GeminiDesktopAdapter {
       }
     }
 
-    const leaveSession = (!isAuxiliary && sid && !resumed)
-      ? this.activeRegistry.enter(sid, options.signal)
-      : undefined
+    let replay: GeminiReplayState | undefined
+    let reusedChatId: string | undefined
+    const model = options.model === 'default' ? undefined : options.model
 
     if (!turn) {
-      const { text, imageRefs, chatId } = buildDeltaPrompt(options, replay, this.mcpServerName)
-      const images = await materializeImages(imageRefs, this.getAttachments(), options.signal)
-      const model = options.model === 'default' ? undefined : options.model
-      turn = new ActiveTurnController(
-        sid ?? 'default',
-        this.daemon,
-        images,
-        chatId,
-        options.messages.length,
-        { chatId, text, images, model },
-      )
-      if (!isAuxiliary && sid) {
-        this.activeRegistry.registerTurn?.(sid, turn)
+      const acquired = await this.windowQueue.acquire(options.signal)
+      if (acquired === 'aborted') {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'aborted',
+            failure: { message: 'Aborted by user', code: 'ABORTED' },
+          },
+        }
+        return
       }
+      let releaseWindowLock: (() => void) | undefined = acquired
+      try {
+        replay = isAuxiliary ? undefined : this.resolveReplayState(sid, options.messages)
+        const built = buildDeltaPrompt(options, replay, this.mcpServerName)
+        reusedChatId = built.chatId
+        const images = await materializeImages(built.imageRefs, this.getAttachments(), options.signal)
+        turn = new ActiveTurnController(
+          sid ?? 'default',
+          this.daemon,
+          images,
+          built.chatId,
+          options.messages.length,
+          { chatId: built.chatId, text: built.text, images, model },
+          releaseWindowLock,
+        )
+        releaseWindowLock = undefined
+        if (!isAuxiliary && sid) {
+          this.activeRegistry.registerTurn?.(sid, turn)
+        }
+      } finally {
+        releaseWindowLock?.()
+      }
+    } else {
+      replay = isAuxiliary ? undefined : this.resolveReplayState(sid, options.messages)
     }
+
+    const leaveSession = (!isAuxiliary && sid && !resumed)
+      ? this.activeRegistry.enter?.(sid, options.signal)
+      : undefined
 
     let reasoningBlockIndex: number | null = null
     let reasoningClosed = false
@@ -584,14 +764,7 @@ export class GeminiDesktopAdapter {
     let finishedReason: 'stop' | 'tool-calls' | 'aborted' | 'error' = 'stop'
     let completedNormally = false
     let errorMessage: string | undefined
-
-    const computeDelta = (prev: string, next: string): string => {
-      if (!next || next === prev) return ''
-      if (!prev) return next
-      if (next.startsWith(prev)) return next.slice(prev.length)
-      if (next.length > prev.length) return next.slice(prev.length)
-      return ''
-    }
+    let allowPostToolReplacement = resumed && turn.emittedText.length > 0
 
     const closeOpenBlocks = function* (): Generator<StreamChunk> {
       if (reasoningBlockIndex !== null && !reasoningClosed) {
@@ -613,6 +786,35 @@ export class GeminiDesktopAdapter {
       }
     }
 
+    const retryWithFreshChat = async (): Promise<boolean> => {
+      if (!reusedChatId || isAuxiliary || nextBlockIndex > 0 || turn!.deliveredToGemini || options.signal?.aborted) {
+        return false
+      }
+      this.deletedChatIds.add(reusedChatId)
+      if (sid) this.sessionSyncState.delete(sid)
+      const heldLock = turn!.detachWindowLock()
+      if (sid) this.activeRegistry.deleteTurn?.(sid, turn!)
+      turn!.dispose(false, false)
+
+      reusedChatId = undefined
+      replay = undefined
+      const built = buildDeltaPrompt(options, undefined, this.mcpServerName)
+      const images = await materializeImages(built.imageRefs, this.getAttachments(), options.signal)
+      turn = new ActiveTurnController(
+        sid ?? 'default',
+        this.daemon,
+        images,
+        undefined,
+        options.messages.length,
+        { text: built.text, images, model },
+        heldLock,
+      )
+      if (sid) {
+        this.activeRegistry.registerTurn?.(sid, turn)
+      }
+      return true
+    }
+
     try {
       while (true) {
         const item = await turn.nextEvent(options.signal)
@@ -625,6 +827,9 @@ export class GeminiDesktopAdapter {
           break
         }
         if (item.kind === 'sse-error') {
+          if (!item.isAbort && isMissingChatError(item.message) && await retryWithFreshChat()) {
+            continue
+          }
           finishedReason = item.isAbort ? 'aborted' : 'error'
           errorMessage = item.message
           break
@@ -674,7 +879,7 @@ export class GeminiDesktopAdapter {
           turn.activeChatId = ev.chatId
           turn.deliveredToGemini = true
           if (!isAuxiliary && sid && ev.chatId) {
-            this.sessionSyncState.set(sid, {
+            this.setSessionSync(sid, {
               geminiChatId: ev.chatId,
               syncedCount: turn.initialMessageCount,
             })
@@ -682,6 +887,9 @@ export class GeminiDesktopAdapter {
           continue
         }
         if (ev.type === 'error') {
+          if (isMissingChatError(ev.message) && await retryWithFreshChat()) {
+            continue
+          }
           finishedReason = 'error'
           errorMessage = ev.message
           break
@@ -691,7 +899,7 @@ export class GeminiDesktopAdapter {
           if (!turn.deliveredToGemini && ev.chatId) {
             turn.deliveredToGemini = true
             if (!isAuxiliary && sid) {
-              this.sessionSyncState.set(sid, {
+              this.setSessionSync(sid, {
                 geminiChatId: ev.chatId,
                 syncedCount: turn.initialMessageCount,
               })
@@ -709,11 +917,6 @@ export class GeminiDesktopAdapter {
 
           if (!reasoningClosed) {
             const parts: string[] = []
-            if (sid && this.activeRegistry.drainToolLogs) {
-              for (const line of this.activeRegistry.drainToolLogs(sid)) {
-                if (line) parts.push(line)
-              }
-            }
             if (ev.steps.length > turn.emittedStepsCount) {
               const newSteps = ev.steps.slice(turn.emittedStepsCount).filter(Boolean)
               turn.emittedStepsCount = ev.steps.length
@@ -735,9 +938,16 @@ export class GeminiDesktopAdapter {
             }
           }
 
-          const textDelta = computeDelta(turn.emittedText, ev.markdown)
+          const { delta: textDelta, nextBaseline } = computeMarkdownDelta(
+            turn.emittedText,
+            ev.markdown,
+            allowPostToolReplacement,
+          )
+          turn.emittedText = nextBaseline
+          if (ev.markdown) {
+            allowPostToolReplacement = false
+          }
           if (textDelta) {
-            turn.emittedText = ev.markdown
             stepText += textDelta
             if (reasoningBlockIndex !== null && !reasoningClosed) {
               reasoningClosed = true
@@ -757,9 +967,13 @@ export class GeminiDesktopAdapter {
         }
         if (ev.type === 'done') {
           turn.activeChatId = ev.chatId
-          const finalDelta = computeDelta(turn.emittedText, ev.markdown)
+          const { delta: finalDelta, nextBaseline } = computeMarkdownDelta(
+            turn.emittedText,
+            ev.markdown,
+            allowPostToolReplacement,
+          )
+          turn.emittedText = nextBaseline
           if (finalDelta) {
-            turn.emittedText = ev.markdown
             stepText += finalDelta
             if (reasoningBlockIndex !== null && !reasoningClosed) {
               reasoningClosed = true
@@ -791,9 +1005,16 @@ export class GeminiDesktopAdapter {
           this.activeRegistry.deleteTurn?.(sid, turn)
         }
         const shouldAbortGemini = finishedReason === 'aborted' || !completedNormally
-        turn.dispose(shouldAbortGemini)
         if (chatToDelete) {
-          void this.daemon.deleteChat(chatToDelete)
+          const releaseLock = turn.detachWindowLock()
+          turn.dispose(shouldAbortGemini, false)
+          try {
+            await this.daemon.deleteChat(chatToDelete)
+          } finally {
+            releaseLock?.()
+          }
+        } else {
+          turn.dispose(shouldAbortGemini, true)
         }
       }
     }
@@ -859,7 +1080,7 @@ export class GeminiDesktopAdapter {
       }
       : undefined
     if (!isAuxiliary && sid && replayState) {
-      this.sessionSyncState.set(sid, replayState.response)
+      this.setSessionSync(sid, replayState.response)
     }
 
     yield {

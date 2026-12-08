@@ -1,4 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type {
   AgentPresetRegistryLike,
   AgentPresetScopeLease,
@@ -18,6 +21,8 @@ export const inject = ['llm', 'agents', 'tools'] as const
 export interface PluginConfig {
   /** Base URL of the local Rust/Tauri DSH Gemini daemon. */
   daemonUrl?: string
+  /** Optional bearer token for authenticating with `dsh-gemini-daemon` (defaults to `~/.dsh-gemini/daemon.token`). */
+  daemonToken?: string
   /** Optional path to the standalone `DSH Gemini.app` bundle for auto-start. */
   daemonAppPath?: string
   /** Whether to automatically launch `DSH Gemini.app` / daemon when DSH starts. */
@@ -28,15 +33,58 @@ export interface PluginConfig {
   mcpServerName?: string
   /** Fixed port for the local MCP bridge (0 = ephemeral, fixed avoids unnecessary Gemini restarts). */
   mcpPort?: number
-  /** Stable bearer token for MCP auth (auto-generated if omitted). */
+  /** Stable bearer token for MCP auth (persisted in `~/.dsh-gemini/mcp.token` if omitted). */
   mcpToken?: string
   /** Whether to automatically register the MCP server in ~/.gemini/config/mcp_config.json on startup. */
   autoRegisterMcp?: boolean
 }
 
+function dataDir(): string {
+  return join(homedir(), '.dsh-gemini')
+}
+
+function readDaemonToken(explicit?: string): string | undefined {
+  const direct = explicit?.trim() || process.env.DSH_GEMINI_DAEMON_TOKEN?.trim()
+  if (direct) return direct
+  try {
+    const tok = readFileSync(join(dataDir(), 'daemon.token'), 'utf8').trim()
+    return tok.length >= 16 ? tok : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function loadOrCreateMcpToken(explicit?: string): string {
+  const direct = explicit?.trim()
+  if (direct) return direct
+  const dir = dataDir()
+  const path = join(dir, 'mcp.token')
+  try {
+    const existing = readFileSync(path, 'utf8').trim()
+    if (existing.length >= 16) {
+      try { chmodSync(path, 0o600) } catch {}
+      return existing
+    }
+  } catch {
+    // Generate new token below.
+  }
+
+  const generated = randomBytes(24).toString('hex')
+  try {
+    mkdirSync(dir, { recursive: true })
+    const tmp = `${path}.tmp.${process.pid}`
+    writeFileSync(tmp, `${generated}\n`, { mode: 0o600 })
+    renameSync(tmp, path)
+  } catch {
+    // Sandboxed / ephemeral test runs fall back to the in-memory random token.
+  }
+  return generated
+}
+
 export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const config = {
     daemonUrl: rawConfig.daemonUrl ?? 'http://127.0.0.1:41936',
+    daemonToken: rawConfig.daemonToken,
     daemonAppPath: rawConfig.daemonAppPath,
     autoStartDaemon: rawConfig.autoStartDaemon ?? true,
     provider: rawConfig.provider ?? 'gemini-desktop',
@@ -46,8 +94,11 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     autoRegisterMcp: rawConfig.autoRegisterMcp ?? true,
   }
 
-  const daemon = new DaemonClient(config.daemonUrl.replace(/\/+$/, ''))
-  const token = config.mcpToken || randomBytes(24).toString('hex')
+  const daemon = new DaemonClient(
+    config.daemonUrl.replace(/\/+$/, ''),
+    () => readDaemonToken(config.daemonToken),
+  )
+  const token = loadOrCreateMcpToken(config.mcpToken)
   const turnBridge = new TurnBridgeRegistry()
   const tokenTracker = new TokenUsageTracker()
 

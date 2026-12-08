@@ -13,6 +13,11 @@ if [[ ! -d "$APP_PATH" ]]; then
   "$ROOT/scripts/build-app.sh"
 fi
 
+if [[ ! -f "$ROOT/plugin/dist/index.js" ]]; then
+  echo "[dsh-gemini] Building DSH plugin..."
+  (cd "$ROOT/plugin" && pnpm build)
+fi
+
 if ! curl -sf http://127.0.0.1:41936/health >/dev/null 2>&1; then
   echo "[dsh-gemini] Launching $APP_PATH ..."
   open -g -j -a "$APP_PATH" --args --background
@@ -29,9 +34,17 @@ if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
   nvm use 24 >/dev/null 2>&1 || true
 fi
 
+DSH_CWD="${DSH_REPO_DIR:-}"
+if [[ -z "$DSH_CWD" && -f "$(dirname "$ROOT")/deepseek-harness/package.json" ]]; then
+  DSH_CWD="$(dirname "$ROOT")/deepseek-harness"
+fi
+
 echo "[dsh-gemini] Daemon ready. Starting DeepSeek Harness Web UI..."
-if command -v pnpm >/dev/null 2>&1; then
+if [[ -n "$DSH_CWD" && -f "$DSH_CWD/package.json" ]] && command -v pnpm >/dev/null 2>&1; then
+  cd "$DSH_CWD"
   exec pnpm dsh web --patch "$PATCH_FILE" "$@"
+elif command -v dsh >/dev/null 2>&1; then
+  exec dsh web --patch "$PATCH_FILE" "$@"
 else
   exec npx --yes @deepseek-ai/dsh web --patch "$PATCH_FILE" "$@"
 fi

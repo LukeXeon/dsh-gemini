@@ -1,5 +1,8 @@
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 pub fn home_dir() -> PathBuf {
@@ -8,6 +11,46 @@ pub fn home_dir() -> PathBuf {
 
 pub fn data_dir() -> PathBuf {
     home_dir().join(".dsh-gemini")
+}
+
+pub fn daemon_token_path() -> PathBuf {
+    data_dir().join("daemon.token")
+}
+
+/// Load or atomically generate a 24-byte hex bearer secret in `~/.dsh-gemini/daemon.token` (mode 0600).
+pub fn ensure_daemon_token() -> anyhow::Result<String> {
+    if let Ok(env_tok) = std::env::var("DSH_GEMINI_DAEMON_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = daemon_token_path();
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 16 {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let mut raw = [0u8; 24];
+    let mut urandom = std::fs::File::open("/dev/urandom").context("open /dev/urandom")?;
+    urandom.read_exact(&mut raw).context("read /dev/urandom")?;
+    let mut token = String::with_capacity(48);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut token, "{b:02x}");
+    }
+
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, format!("{token}\n"))?;
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    std::fs::rename(&tmp, &path)?;
+    Ok(token)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -145,6 +188,8 @@ pub enum StreamEvent {
 pub struct ConfirmCardEvent {
     pub key: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_display: Option<String>,
     pub details: String,
     pub buttons: Vec<ConfirmButtonEvent>,
 }

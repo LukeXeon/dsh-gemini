@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Gemini Desktop",
+    "description": "Drives macOS Gemini.app task mode off-screen via virtual display + Accessibility API, bridging native MCP tool calls into the DSH tool execution pipeline."
+  }
+}

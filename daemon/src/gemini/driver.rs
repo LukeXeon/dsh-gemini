@@ -100,10 +100,6 @@ impl Driver {
         fallback
     }
 
-    pub fn window_title(&self) -> Option<String> {
-        self.main_window().map(|w| w.node().title)
-    }
-
     /// Identify the UI language. Prefers the system preference, verified against the live menu bar.
     pub fn load_selectors(&mut self) -> Result<()> {
         let app_path = self.app_path.clone().context("没有找到 Gemini.app")?;
@@ -177,12 +173,6 @@ impl Driver {
 
     pub fn selected_chat(&self) -> Option<String> {
         self.sidebar().into_iter().find(|e| e.selected).map(|e| e.chat_id)
-    }
-
-    /// Parse the last `n` rows of the transcript.
-    pub fn transcript(&self, n: usize) -> Result<Vec<Row>> {
-        let pane = self.pane()?;
-        self.transcript_from(&pane, n)
     }
 
     pub fn transcript_from(&self, pane: &ChatPane, n: usize) -> Result<Vec<Row>> {
@@ -324,7 +314,7 @@ impl Driver {
             return;
         };
         let pb = NSPasteboard::generalPasteboard();
-        // Snapshot current pasteboard items so we can restore them afterwards.
+        // Snapshot current pasteboard items so we can restore them afterwards if untouched by user.
         let backup: Vec<Vec<(String, Vec<u8>)>> = pb
             .pasteboardItems()
             .map(|items| {
@@ -343,6 +333,7 @@ impl Driver {
             })
             .unwrap_or_default();
 
+        let mut expected_change_count = pb.changeCount();
         for path in images {
             let Ok(bytes) = std::fs::read(path) else {
                 log::warn!("读取待粘贴图片失败：{}", path.display());
@@ -353,6 +344,7 @@ impl Driver {
             let ns_type = NSString::from_str(uti);
             let ns_data = NSData::with_bytes(&bytes);
             pb.setData_forType(Some(&ns_data), &ns_type);
+            expected_change_count = pb.changeCount();
             let _ = input.set_bool("AXFocused", true);
             sleep_ms(60);
             if let Err(e) = paste_item.press() {
@@ -362,26 +354,28 @@ impl Driver {
             }
         }
 
-        // Restore previous clipboard contents.
-        pb.clearContents();
-        if !backup.is_empty() {
-            let mut restored: Vec<objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
-                Vec::with_capacity(backup.len());
-            for entries in backup {
-                if entries.is_empty() {
-                    continue;
+        // Only restore previous clipboard contents if the user didn't copy something new meanwhile.
+        if pb.changeCount() == expected_change_count {
+            pb.clearContents();
+            if !backup.is_empty() {
+                let mut restored: Vec<objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                    Vec::with_capacity(backup.len());
+                for entries in backup {
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    let item = NSPasteboardItem::new();
+                    for (ty, bytes) in entries {
+                        let ns_type = NSString::from_str(&ty);
+                        let ns_data = NSData::with_bytes(&bytes);
+                        let _ = item.setData_forType(&ns_data, &ns_type);
+                    }
+                    restored.push(ProtocolObject::from_retained(item));
                 }
-                let item = NSPasteboardItem::new();
-                for (ty, bytes) in entries {
-                    let ns_type = NSString::from_str(&ty);
-                    let ns_data = NSData::with_bytes(&bytes);
-                    let _ = item.setData_forType(&ns_data, &ns_type);
+                if !restored.is_empty() {
+                    let arr = NSArray::from_retained_slice(&restored);
+                    let _ = pb.writeObjects(&arr);
                 }
-                restored.push(ProtocolObject::from_retained(item));
-            }
-            if !restored.is_empty() {
-                let arr = NSArray::from_retained_slice(&restored);
-                let _ = pb.writeObjects(&arr);
             }
         }
     }
@@ -399,9 +393,12 @@ impl Driver {
         }
         input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
         let want = norm(text);
-        wait_for(Duration::from_secs(3), Duration::from_millis(80), || {
-            let p = self.pane().ok()?;
-            (norm(&p.input_value) == want).then_some(())
+        let min_chars = want.chars().count().saturating_sub(4);
+        wait_for(Duration::from_secs(3), Duration::from_millis(60), || {
+            let cur = input.str_attr("AXValue")?;
+            let cur_norm = norm(&cur);
+            (cur_norm == want || (!want.is_empty() && !cur_norm.is_empty() && cur_norm.chars().count() >= min_chars))
+                .then_some(())
         })
         .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
         let send_wait = if images.is_empty() { Duration::from_secs(4) } else { Duration::from_secs(15) };
@@ -681,13 +678,6 @@ impl Driver {
             (!self.sidebar().iter().any(|e| e.chat_id == chat_id)).then_some(())
         })
         .ok_or_else(|| anyhow!("删除后对话仍在侧栏中"))
-    }
-
-    /// Read a whole conversation (for importing). Returns rows in order.
-    pub fn read_chat(&self, chat_id: &str) -> Result<Vec<Row>> {
-        self.open_chat(chat_id)?;
-        sleep_ms(400);
-        self.transcript(400)
     }
 }
 
