@@ -22,10 +22,10 @@ DeepSeek Harness (Web/Desktop UI · Session Log · 沙箱 · 审批 · Diff · �
         │     ├── 物化粘贴图片附件传给 Gemini，结束后自动清理临时文件
         │     ├── 辅助请求（如会话标题生成）自动新建临时对话并在结束后删除
         │     └── 消费 daemon SSE，输出 reasoning-delta / text-delta
-        ├── /gemini 斜杠命令（show | hide | toggle | status | restart）
+        ├── Gemini 控制面板（右下角状态胶囊：显示/隐藏窗口 · 重启 · 刷新模型 · 自检 · 权限引导 · MCP 调用记录）
         └── McpBridgeServer (http://127.0.0.1:41937/mcp, Bearer 认证)
               └── 动态暴露 DSH ctx.tools 给 Gemini.app；每次调用回落到
-                  ctx.tools.execute()（完整走 DSH 审批、沙箱与 Session Log 工具卡片）
+                  ctx.tools.execute()（完整走 DSH 审批与沙箱，执行摘要写入推理流与控制面板）
                       ▲
                       │ 原生 MCP (Streamable HTTP JSON-RPC)
                       │
@@ -36,9 +36,9 @@ DeepSeek Harness (Web/Desktop UI · Session Log · 沙箱 · 审批 · Diff · �
         dsh-gemini-daemon (Rust HTTP/SSE 守护进程 @127.0.0.1:41936)
 ```
 
-1. 启动后，插件在 `127.0.0.1:41937/mcp` 拉起本地 MCP 桥，向 `dsh-gemini-daemon` 注册 `~/.gemini/config/mcp_config.json` 中的 `dsh` 条目，并在 DSH 中注册 `Gemini Desktop` 提供方与 `/gemini` 命令。
+1. 启动后，插件在 `127.0.0.1:41937/mcp` 拉起本地 MCP 桥，向 `dsh-gemini-daemon` 注册 `~/.gemini/config/mcp_config.json` 中的 `dsh` 条目，并在 DSH 中注册 `Gemini Desktop` 提供方与 Web 控制面板。
 2. 你在 DSH 中发送消息时，插件把增量消息加上 `[DSH sid=<sessionId> turn=<nonce>]` 头发送给 daemon；daemon 通过 AX 操作 Gemini.app（新建或复用对话 → 切到「任务」→ 选模型 → 粘贴文本/图片 → 发送）并持续通过 SSE 推送思考步骤、Markdown 增量和完成状态。
-3. Gemini 在执行任务时通过 `client:execute_mcp` 回调本地 MCP 桥，携带 `_dsh_sid`；插件据此定位到对应的 DSH Agent 与当前轮次（`turnBoundaryOf(session).lastTurn`），调用 `ctx.tools.execute()` 执行工具并将 `tool/call`、`tool/result` 写入 DSH Session Log，前端即可正常展示工具调用卡片。
+3. Gemini 在执行任务时通过 `client:execute_mcp` 回调本地 MCP 桥，携带 `_dsh_sid`；插件据此定位到对应的 DSH Agent，调用 `ctx.tools.execute()` 走 DSH 原生审批与沙箱执行，并将执行摘要实时写入推理流与控制面板调用记录（完全符合 DSH Session Log v4 完整性校验，历史记录永不损坏）。
 
 ## 架构边界与已知限制
 
@@ -80,14 +80,13 @@ cd ../plugin && ./node_modules/.bin/tsc -p tsconfig.json
 
 启动后在 DSH 界面右上角模型选择器中选择 **Gemini Desktop** 即可使用。
 
-### DSH 内置 `/gemini` 命令
+### Web 控制面板
 
-- `/gemini show` — 显示 Gemini.app 窗口
-- `/gemini hide` — 隐藏 Gemini.app 窗口（停放至右下角 1px）
-- `/gemini toggle`（或直接 `/gemini`）— 切换显示/隐藏
-- `/gemini status` — 查看 daemon 阶段、窗口状态、当前模型与可用模型列表
-- `/gemini permission` — 打开 macOS「系统设置 › 隐私与安全性 › 辅助功能」授权页
-- `/gemini restart` — 重启 Gemini.app（用于重新加载 MCP 工具列表）
+启动后，DSH Web 右下角会常驻一个 **Gemini 状态胶囊**，点击即可展开完整控制面板（缺少权限、未登录或守护进程离线时会自动弹出引导）：
+
+- **一键控制**：显示 / 隐藏 Gemini 窗口、重启 Gemini（重新加载 MCP 工具）、刷新模型列表、运行自检、打开 macOS 辅助功能设置
+- **状态总览**：驱动阶段、辅助功能授权、窗口停放状态、当前/可用模型、Gemini 版本与语言、任务模式与额度
+- **MCP 诊断**：实时显示桥接连通状态、工具数量、调用/失败计数及最近工具调用记录
 
 ### 开发重启接力脚本
 

@@ -107,22 +107,6 @@ export interface DshToolDefinition {
   parameters: Record<string, unknown>
 }
 
-export interface CommandResult {
-  kind: 'success' | 'error'
-  text?: string
-}
-
-export interface CommandDefinitionLike {
-  name: string
-  description: string
-  input?: { hint?: string }
-  handler: (invocation: { rawInput: string; signal: AbortSignal }) => CommandResult | Promise<CommandResult>
-}
-
-export interface CommandServiceLike {
-  register(def: CommandDefinitionLike): () => void
-}
-
 export interface ConnectionServiceLike {
   readonly fetch: {
     register(route: {
@@ -171,7 +155,6 @@ export interface DshContext {
     }>
   }
   attachments?: AttachmentStoreLike
-  commands?: CommandServiceLike
   connection?: ConnectionServiceLike
   get?(key: string): unknown
   inject?(deps: readonly string[], callback: (ctx: DshContext) => void): unknown

@@ -40,6 +40,15 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024
  * Exposes DSH's native `ctx.tools` to Gemini.app so Gemini's task mode executes every
  * tool call through DSH's permission, sandbox, diff tracking, and session logging pipeline.
  */
+export interface McpToolCallRecord {
+  toolName: string
+  argsSummary: string
+  ok: boolean
+  durationMs: number
+  error?: string
+  timestamp: number
+}
+
 export interface McpBridgeStats {
   listening: boolean
   serverUrl: string
@@ -48,7 +57,10 @@ export interface McpBridgeStats {
   toolCount: number
   totalCalls: number
   failedCalls: number
+  recentCalls: McpToolCallRecord[]
 }
+
+const MAX_RECENT_CALLS = 20
 
 export class McpBridgeServer {
   private server: Server | null = null
@@ -58,6 +70,7 @@ export class McpBridgeServer {
   private _toolCount = 0
   private _totalCalls = 0
   private _failedCalls = 0
+  private _recentCalls: McpToolCallRecord[] = []
 
   constructor(
     private readonly token: string,
@@ -86,6 +99,14 @@ export class McpBridgeServer {
       toolCount: this._toolCount || this.hooks.listTools().length,
       totalCalls: this._totalCalls,
       failedCalls: this._failedCalls,
+      recentCalls: this._recentCalls.slice(),
+    }
+  }
+
+  private recordCall(rec: McpToolCallRecord): void {
+    this._recentCalls.unshift(rec)
+    if (this._recentCalls.length > MAX_RECENT_CALLS) {
+      this._recentCalls.length = MAX_RECENT_CALLS
     }
   }
 
@@ -229,10 +250,32 @@ export class McpBridgeServer {
         delete rawArgs._dsh_sid
         if (!name) {
           this._failedCalls++
+          this.recordCall({
+            toolName: '(empty)',
+            argsSummary: '',
+            ok: false,
+            durationMs: 0,
+            error: 'Missing tool name',
+            timestamp: Date.now(),
+          })
           return { content: [{ type: 'text', text: 'Missing tool name' }], isError: true }
         }
+        const started = Date.now()
+        const rawSummary = JSON.stringify(rawArgs)
+        const argsSummary = rawSummary.length > 100 ? `${rawSummary.slice(0, 100)}…` : rawSummary
         const res = await this.hooks.executeTool(sid, name, rawArgs)
-        if (res.isError) this._failedCalls++
+        const durationMs = Date.now() - started
+        const ok = !res.isError
+        if (!ok) this._failedCalls++
+        const errText = !ok ? res.content.map(c => c.text).join(' ').slice(0, 120) : undefined
+        this.recordCall({
+          toolName: name,
+          argsSummary,
+          ok,
+          durationMs,
+          ...(errText ? { error: errText } : {}),
+          timestamp: Date.now(),
+        })
         return res
       }
       default:

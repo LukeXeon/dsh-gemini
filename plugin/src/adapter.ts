@@ -19,6 +19,7 @@ import type { DaemonClient } from './daemon-client.js'
 
 export interface ActiveSessionRegistry {
   enter(sessionId: string, signal?: AbortSignal): () => void
+  drainToolLogs?(sessionId: string): string[]
 }
 
 interface GeminiReplayState {
@@ -297,19 +298,23 @@ export class GeminiDesktopAdapter {
           }
           // Only stream reasoning before the reasoning block has been closed by text output.
           if (!reasoningClosed) {
-            let reasoningDelta = ''
+            const parts: string[] = []
+            if (sid && this.activeRegistry.drainToolLogs) {
+              for (const line of this.activeRegistry.drainToolLogs(sid)) {
+                if (line) parts.push(line)
+              }
+            }
             if (ev.steps.length > emittedStepsCount) {
               const newSteps = ev.steps.slice(emittedStepsCount).filter(Boolean)
               emittedStepsCount = ev.steps.length
-              if (newSteps.length > 0) {
-                const prefix = emittedReasoning ? '\n' : ''
-                reasoningDelta = prefix + newSteps.join('\n')
-              }
-            } else if (!emittedReasoning) {
+              if (newSteps.length > 0) parts.push(...newSteps)
+            } else if (!emittedReasoning && parts.length === 0) {
               const initial = [ev.heading, ev.summary].filter(Boolean).join('\n')
-              if (initial) reasoningDelta = initial
+              if (initial) parts.push(initial)
             }
-            if (reasoningDelta) {
+            if (parts.length > 0) {
+              const prefix = emittedReasoning ? '\n' : ''
+              const reasoningDelta = prefix + parts.join('\n')
               emittedReasoning += reasoningDelta
               if (reasoningBlockIndex === null) {
                 reasoningBlockIndex = nextBlockIndex++

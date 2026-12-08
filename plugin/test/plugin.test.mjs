@@ -242,7 +242,7 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
   }
 })
 
-test('apply() registers adapter, /gemini slash command, starts MCP bridge, and cleans up on dispose', async () => {
+test('apply() registers adapter without slash commands, starts MCP bridge, and cleans up on dispose', async () => {
   let registered = null
   let registeredCmd = null
   let disposedAdapter = false
@@ -274,9 +274,7 @@ test('apply() registers adapter, /gemini slash command, starts MCP bridge, and c
   apply(mockCtx, { mcpPort: 0, autoRegisterMcp: false })
   assert.deepEqual(registered.providers, ['gemini-desktop'])
   assert.equal(registered.adapter.providerInfo('gemini-desktop').name, 'Gemini Desktop')
-  assert.equal(registeredCmd.name, 'gemini')
-  const bad = await registeredCmd.handler({ rawInput: 'unknown', signal: new AbortController().signal })
-  assert.equal(bad.kind, 'error')
+  assert.equal(registeredCmd, null)
   for (const c of cleanups) c()
   assert.equal(disposedAdapter, true)
 })
@@ -452,9 +450,8 @@ test('Adapter handles CRLF SSE, closed reasoning guard, and clean abort/error te
   }
 })
 
-test('apply() logs tool calls with boundary.lastTurn and binds /gemini command on cmdCtx.effect', async () => {
+test('apply() omits orphan session log on MCP tools/call to keep Session Log v4 valid and records call stats', async () => {
   let executeInput = null
-  let cmdCtxEffectCalled = false
   let registeredMcpUrl = ''
   const cleanups = []
 
@@ -480,20 +477,6 @@ test('apply() logs tool calls with boundary.lastTurn and binds /gemini command o
         return { results: [{ callId: input.calls[0].id, result: { content: [{ type: 'text', text: 'file content' }] } }] }
       },
     },
-    inject(deps, cb) {
-      if (deps.includes('commands')) {
-        cb({
-          ...mockCtx,
-          commands: { register: () => () => {} },
-          effect(fn) {
-            cmdCtxEffectCalled = true
-            const c = fn()
-            if (typeof c === 'function') cleanups.push(c)
-            return () => c?.()
-          },
-        })
-      }
-    },
     effect(fn) {
       const c = fn()
       if (typeof c === 'function') cleanups.push(c)
@@ -507,7 +490,6 @@ test('apply() logs tool calls with boundary.lastTurn and binds /gemini command o
     await new Promise(r => setTimeout(r, 15))
   }
   assert.ok(registeredMcpUrl, 'MCP bridge should start')
-  assert.equal(cmdCtxEffectCalled, true)
 
   try {
     const res = await fetch(registeredMcpUrl, {
@@ -521,7 +503,7 @@ test('apply() logs tool calls with boundary.lastTurn and binds /gemini command o
       }),
     })
     assert.equal(res.status, 200)
-    assert.deepEqual(executeInput.log, { turn: 3, step: 1 })
+    assert.equal(executeInput.log, undefined)
   } finally {
     for (const c of cleanups) c()
   }

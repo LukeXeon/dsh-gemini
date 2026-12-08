@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import type { AttachmentStoreLike, CommandServiceLike, ConnectionServiceLike, DshContext } from './dsh-types.js'
+import type { AttachmentStoreLike, ConnectionServiceLike, DshContext } from './dsh-types.js'
 import { DaemonClient } from './daemon-client.js'
 import { McpBridgeServer, type McpToolSchema } from './mcp-bridge.js'
 import { GeminiDesktopAdapter } from './adapter.js'
@@ -25,6 +25,7 @@ export interface PluginConfig {
 interface ActiveRun {
   sessionId: string
   signal?: AbortSignal
+  toolLogs: string[]
 }
 
 export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
@@ -43,10 +44,15 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
 
   const activeRegistry = {
     enter(sessionId: string, signal?: AbortSignal): () => void {
-      activeRuns.set(sessionId, { sessionId, signal })
+      activeRuns.set(sessionId, { sessionId, signal, toolLogs: [] })
       return () => {
         activeRuns.delete(sessionId)
       }
+    },
+    drainToolLogs(sessionId: string): string[] {
+      const run = activeRuns.get(sessionId)
+      if (!run || run.toolLogs.length === 0) return []
+      return run.toolLogs.splice(0, run.toolLogs.length)
     },
   }
 
@@ -73,10 +79,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         }
         const sessionId = run?.sessionId ?? sid
         const agent = sessionId ? ctx.agents.get(sessionId) : undefined
-        const boundary = agent ? ctx.agents.turnBoundaryOf(agent.session) : undefined
         const callId = `gemini-mcp-${randomUUID()}`
         const signal = run?.signal ?? new AbortController().signal
+        const started = Date.now()
 
+        // Do NOT pass `log: { turn, step }` here: DSH Session Log v4 requires every `tool/call`
+        // to be advertised by a preceding `assistant/message` with a matching `tool-call` block,
+        // otherwise reloading the stored session fails with `has no advertised tool lifecycle`.
+        // Instead, we surface tool activity in the reasoning stream and the Web control panel.
         const batch = await ctx.tools.execute({
           calls: [{
             type: 'tool-call',
@@ -86,13 +96,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           }],
           signal,
           ...(agent ? { agent } : {}),
-          ...(agent && boundary && boundary.lastTurn > 0
-            ? { log: { turn: boundary.lastTurn, step: 1 } }
-            : {}),
         })
 
         const first = batch.results[0]?.result
+        const durationMs = Date.now() - started
+        const argPreview = JSON.stringify(args)
+        const shortArgs = argPreview.length > 80 ? `${argPreview.slice(0, 80)}…` : argPreview
         if (!first) {
+          run?.toolLogs.push(`[工具] ${toolName}(${shortArgs}) → 无返回 (${durationMs}ms)`)
           return { content: [{ type: 'text', text: 'Tool returned no result' }], isError: true }
         }
         const texts = first.content
@@ -101,9 +112,15 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             return JSON.stringify(block)
           })
           .join('\n')
+        const isError = Boolean(first.isError)
+        run?.toolLogs.push(
+          isError
+            ? `[工具] ${toolName}(${shortArgs}) → 失败 (${durationMs}ms): ${texts.slice(0, 100)}`
+            : `[工具] ${toolName}(${shortArgs}) → 完成 (${durationMs}ms)`,
+        )
         return {
           content: [{ type: 'text', text: texts || '(empty output)' }],
-          isError: Boolean(first.isError),
+          isError,
         }
       },
     },
@@ -121,71 +138,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
 
   const adapter = new GeminiDesktopAdapter(daemon, activeRegistry, getAttachments, config.mcpServerName)
-
-  const registerGeminiCommand = (targetCtx: DshContext, commands: CommandServiceLike) => {
-    targetCtx.effect(() => commands.register({
-      name: 'gemini',
-      description: '显示/隐藏 Gemini.app 窗口，查看状态、打开辅助功能授权或重启（show | hide | toggle | status | permission | restart）',
-      input: { hint: '[show|hide|toggle|status|permission|restart]' },
-      async handler({ rawInput, signal }) {
-        const sub = rawInput.trim().toLowerCase() || 'toggle'
-        try {
-          if (sub === 'show') {
-            await daemon.setWindow(true)
-            return { kind: 'success', text: '已显示 Gemini.app 窗口。' }
-          }
-          if (sub === 'hide') {
-            await daemon.setWindow(false)
-            return { kind: 'success', text: '已隐藏 Gemini.app 窗口（停放至右下角 1px）。' }
-          }
-          if (sub === 'toggle') {
-            const st = await daemon.health(signal)
-            const nextShow = !st.showWindow
-            await daemon.setWindow(nextShow)
-            return {
-              kind: 'success',
-              text: nextShow ? '已显示 Gemini.app 窗口。' : '已隐藏 Gemini.app 窗口（停放至右下角 1px）。',
-            }
-          }
-          if (sub === 'status') {
-            const st = await daemon.health(signal)
-            const lines = [
-              `阶段: ${st.phase}${st.message ? `（${st.message}）` : ''}`,
-              `辅助功能权限: ${st.axTrusted ? '已授权' : '未授权（可运行 /gemini permission 打开系统设置）'}`,
-              `窗口: ${st.showWindow ? '已显示' : '已隐藏（1px 防闪烁停放）'}`,
-              `当前模型: ${st.currentModel ?? '未知'}`,
-              `可用模型: ${st.models.length ? st.models.join(', ') : '暂无'}`,
-            ]
-            return { kind: 'success', text: lines.join('\n') }
-          }
-          if (sub === 'permission' || sub === 'accessibility' || sub === 'open-accessibility') {
-            await daemon.openAccessibility()
-            return {
-              kind: 'success',
-              text: '已打开「系统设置 › 隐私与安全性 › 辅助功能」。勾选授权后会自动生效，无需重启。',
-            }
-          }
-          if (sub === 'restart') {
-            await daemon.restartGemini()
-            return { kind: 'success', text: '已触发 Gemini.app 重启（重新加载 MCP 工具列表）。' }
-          }
-          return { kind: 'error', text: `未知子命令 "${sub}"，可用：show | hide | toggle | status | permission | restart` }
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err)
-          return { kind: 'error', text: `操作 Gemini 失败：${msg}` }
-        }
-      },
-    }), 'dsh-gemini.command()')
-  }
-
-  if (ctx.inject) {
-    ctx.inject(['commands'], (cmdCtx) => {
-      if (cmdCtx.commands) registerGeminiCommand(cmdCtx, cmdCtx.commands)
-    })
-  } else {
-    const commands = ctx.commands ?? (ctx.get?.('commands') as CommandServiceLike | undefined)
-    if (commands) registerGeminiCommand(ctx, commands)
-  }
 
   const jsonResponse = (data: unknown, status = 200): Response => new Response(JSON.stringify(data), {
     status,

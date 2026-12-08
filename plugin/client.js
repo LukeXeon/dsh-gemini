@@ -470,6 +470,7 @@ window.__ModuleLoader__.load({
           kvRow('辅助功能权限', status?.axTrusted ? '已授权' : '未授权', status?.axTrusted ? '#16a34a' : '#d97706'),
           kvRow('窗口状态', showWindow ? '已显示' : '已隐藏（1px 防闪烁停放）'),
           kvRow('当前模型', status?.currentModel || '未获取'),
+          kvRow('任务模式 / 额度', `${status?.taskModeAvailable === true ? '可用' : status?.taskModeAvailable === false ? '不可用' : '未知'} · ${status?.quota || 'unknown'}`),
           kvRow('Gemini 版本 / 语言', `${status?.version || '未知'} · ${status?.uiLanguage || '-'}`),
           kvRow(
             'MCP 桥接',
@@ -479,6 +480,45 @@ window.__ModuleLoader__.load({
             mcp?.clientConnected ? '#16a34a' : '#d97706',
           ),
         ),
+
+        Array.isArray(mcp?.recentCalls) && mcp.recentCalls.length > 0 ? h('div', {
+          style: {
+            borderTop: '1px solid var(--dsw-alias-border-default, rgba(127,127,127,0.2))',
+            paddingTop: '8px',
+            marginBottom: '10px',
+          },
+        },
+          h('div', { style: { fontSize: '11.5px', fontWeight: 600, marginBottom: '6px', color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, `最近工具调用（${mcp.recentCalls.length}）`),
+          h('div', { style: { maxHeight: '130px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' } },
+            mcp.recentCalls.slice(0, 10).map((c, idx) => h('div', {
+              key: `${c.timestamp}-${idx}`,
+              style: {
+                fontSize: '11px',
+                padding: '4px 6px',
+                borderRadius: '6px',
+                background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.08))',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '2px',
+              },
+            },
+              h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: '6px' } },
+                h('span', { style: { fontWeight: 600, color: c.ok ? 'var(--dsw-alias-label-primary, #111827)' : '#dc2626' } },
+                  `${c.ok ? '✓' : '✗'} ${c.toolName}`),
+                h('span', { style: { color: 'var(--dsw-alias-label-secondary, #6b7280)' } }, `${c.durationMs}ms`),
+              ),
+              c.argsSummary ? h('div', {
+                style: {
+                  color: 'var(--dsw-alias-label-secondary, #6b7280)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                },
+              }, c.argsSummary) : null,
+              c.error ? h('div', { style: { color: '#dc2626', wordBreak: 'break-word' } }, c.error) : null,
+            )),
+          ),
+        ) : null,
 
         Array.isArray(status?.models) && status.models.length > 0 ? h('div', {
           style: {
