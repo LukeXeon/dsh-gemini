@@ -30,6 +30,15 @@ interface JsonRpcRequest {
 
 const PROTOCOL_VERSION = '2025-03-26'
 const MAX_BODY_BYTES = 16 * 1024 * 1024
+/**
+ * Upper bound for tools that block while waiting (`wait_agent`, `job_output` with `wait: true`).
+ * Gemini's client gives up on an MCP tool call after about 20 seconds, so a longer wait would
+ * end as a client-side timeout and drop the DSH result.
+ */
+const MAX_BLOCKING_WAIT_MS = 15_000
+/** DSH `wait_agent` rejects a `timeout_ms` below this value. */
+const MIN_WAIT_AGENT_MS = 10_000
+const BLOCKING_WAIT_TOOLS = new Set(['wait_agent', 'job_output'])
 
 /**
  * Lightweight Streamable HTTP MCP Server embedded directly in the DSH plugin process.
@@ -70,6 +79,7 @@ export class McpBridgeServer {
   private _totalCalls = 0
   private _failedCalls = 0
   private _listChangedCount = 0
+  private _bashPromotesToJob: boolean | null = null
   private _recentCalls: McpToolCallRecord[] = []
   private readonly sseClients = new Set<ServerResponse>()
 
@@ -116,6 +126,7 @@ export class McpBridgeServer {
     this._listChangedCount++
     const currentTools = this.hooks.listTools()
     this._toolCount = currentTools.length
+    this._bashPromotesToJob = detectBashBackgroundPromotion(currentTools)
     if (this.sseClients.size === 0) return 0
     const frame = `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`
     let sent = 0
@@ -327,8 +338,17 @@ export class McpBridgeServer {
       case 'tools/list': {
         this._clientConnected = true
         this._lastToolsListAt = Date.now()
-        const tools = this.hooks.listTools().map((t) => {
-          const inputSchema = withSessionIdParam(t.inputSchema)
+        const rawTools = this.hooks.listTools()
+        const bashPromotes = detectBashBackgroundPromotion(rawTools)
+        this._bashPromotesToJob = bashPromotes
+        const tools = rawTools.map((t) => {
+          let schema: Record<string, unknown> | undefined | null = t.inputSchema
+          if (BLOCKING_WAIT_TOOLS.has(t.name)) {
+            schema = withBlockingWaitLimit(schema)
+          } else if (t.name === 'bash' && bashPromotes) {
+            schema = withBashPromotionLimit(schema)
+          }
+          const inputSchema = withSessionIdParam(schema)
           return {
             name: t.name,
             description: withParamHint(t.description, inputSchema),
@@ -351,6 +371,10 @@ export class McpBridgeServer {
           : {}
         const sid = typeof rawArgs._dsh_sid === 'string' ? rawArgs._dsh_sid : undefined
         delete rawArgs._dsh_sid
+        if (name === 'bash' && this._bashPromotesToJob === null) {
+          this._bashPromotesToJob = detectBashBackgroundPromotion(this.hooks.listTools())
+        }
+        clampBlockingWait(name, rawArgs, this._bashPromotesToJob === true)
         if (!name) {
           this._failedCalls++
           this.recordCall({
@@ -412,6 +436,82 @@ function withParamHint(description: string, schema: Record<string, unknown>): st
     .map(k => `${k} (${required.has(k) ? 'required' : 'optional'})`)
     .join(', ')
   return base ? `${base} Parameters: ${summary}.` : `Parameters: ${summary}.`
+}
+
+/**
+ * True when DSH's `bash` tool is backed by `tool-jobs` (`run_in_background` is exposed), meaning
+ * an expired `timeoutMs` promotes the command to a background job instead of killing it.
+ */
+function detectBashBackgroundPromotion(tools: readonly McpToolSchema[]): boolean {
+  const bash = tools.find(t => t.name === 'bash')
+  const props = (bash?.inputSchema?.properties && typeof bash.inputSchema.properties === 'object')
+    ? bash.inputSchema.properties as Record<string, unknown>
+    : undefined
+  return Boolean(props && 'run_in_background' in props)
+}
+
+/** Advertises `MAX_BLOCKING_WAIT_MS` on the `timeout_ms` parameter of a blocking wait tool. */
+function withBlockingWaitLimit(schema: Record<string, unknown> | undefined | null): Record<string, unknown> | undefined | null {
+  const props = (schema?.properties && typeof schema.properties === 'object')
+    ? schema.properties as Record<string, unknown>
+    : undefined
+  const timeout = props?.timeout_ms
+  if (!schema || !props || !timeout || typeof timeout !== 'object') return schema
+  const prev = timeout as Record<string, unknown>
+  const prevDesc = typeof prev.description === 'string' ? prev.description.trim() : ''
+  return {
+    ...schema,
+    properties: {
+      ...props,
+      timeout_ms: {
+        ...prev,
+        maximum: MAX_BLOCKING_WAIT_MS,
+        description: `${prevDesc} Values above ${MAX_BLOCKING_WAIT_MS} are lowered to ${MAX_BLOCKING_WAIT_MS}, which is also the default here; if the wait times out while work is still running, call the tool again.`.trim(),
+      },
+    },
+  }
+}
+
+/** Advertises `MAX_BLOCKING_WAIT_MS` on foreground `bash.timeoutMs` when expiry promotes to a background job. */
+function withBashPromotionLimit(schema: Record<string, unknown> | undefined | null): Record<string, unknown> | undefined | null {
+  const props = (schema?.properties && typeof schema.properties === 'object')
+    ? schema.properties as Record<string, unknown>
+    : undefined
+  const timeout = props?.timeoutMs
+  if (!schema || !props || !timeout || typeof timeout !== 'object') return schema
+  const prev = timeout as Record<string, unknown>
+  const prevDesc = typeof prev.description === 'string' ? prev.description.trim() : ''
+  return {
+    ...schema,
+    properties: {
+      ...props,
+      timeoutMs: {
+        ...prev,
+        maximum: MAX_BLOCKING_WAIT_MS,
+        description: `${prevDesc} Foreground calls cap timeoutMs at ${MAX_BLOCKING_WAIT_MS} (also the default here) so long commands promote to a background job before the MCP client times out; collect remaining output with job_output.`.trim(),
+      },
+    },
+  }
+}
+
+/** Keeps blocking waits below Gemini's MCP client timeout (see `MAX_BLOCKING_WAIT_MS`). */
+function clampBlockingWait(toolName: string, args: Record<string, unknown>, bashPromotes = false): void {
+  if (toolName === 'wait_agent') {
+    const raw = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)
+      ? Math.trunc(args.timeout_ms)
+      : MAX_BLOCKING_WAIT_MS
+    args.timeout_ms = Math.max(MIN_WAIT_AGENT_MS, Math.min(MAX_BLOCKING_WAIT_MS, raw))
+  } else if (toolName === 'job_output' && args.wait === true) {
+    const raw = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)
+      ? Math.trunc(args.timeout_ms)
+      : MAX_BLOCKING_WAIT_MS
+    args.timeout_ms = Math.max(1, Math.min(MAX_BLOCKING_WAIT_MS, raw))
+  } else if (toolName === 'bash' && bashPromotes && args.run_in_background !== true) {
+    const raw = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
+      ? Math.trunc(args.timeoutMs)
+      : MAX_BLOCKING_WAIT_MS
+    args.timeoutMs = Math.max(1, Math.min(MAX_BLOCKING_WAIT_MS, raw))
+  }
 }
 
 function withSessionIdParam(schema: Record<string, unknown> | undefined | null): Record<string, unknown> {

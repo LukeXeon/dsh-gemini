@@ -43,7 +43,8 @@ DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff �
 
 1. 启动后，插件先获取默认 Agent Preset 工具作用域，在 `127.0.0.1:41937/mcp` 拉起本地 MCP 桥，按需自动启动 `DSH Gemini.app`，向 daemon 注册 `~/.gemini/config/mcp_config.json` 中的 `dsh` 条目，并在 DSH 中注册 `Gemini Desktop` 模型提供方。
 2. 你在 DSH 中发送消息时，插件把增量消息加上 `[DSH sid=<sessionId> turn=<nonce>]` 头发送给 daemon；daemon 通过 AX 操作 Gemini.app（新建或复用对话 → 切到「任务」→ 选模型 → 粘贴文本/图片 → 发送）并持续通过 SSE 推送思考步骤、Markdown 增量和完成状态。
-3. Gemini 在执行任务时通过 `client:execute_mcp` 回调本地 MCP 桥，携带 `_dsh_sid`；插件通过 Step-Yielding `TurnBridge` 将工具调用原生 yield 给 DSH `agent-loop`，由 DSH 渲染原生 `ToolCallTree` 卡片、执行审批与沙箱、写入合规的 Session Log v4，并在下一步将 `tool/result` 回填给挂起的 MCP 请求，继续消费同一条 Gemini SSE 流。
+3. Gemini 在执行任务时通过 `client:execute_mcp` 回调本地 MCP 桥，携带 `_dsh_sid`；插件通过 Step-Yielding `TurnBridge` 将工具调用原生 yield 给 DSH `agent-loop`，由 DSH 渲染原生 `ToolCallTree` 卡片、执行审批与沙箱、写入合规的 Session Log v4，并在下一步将 `tool/result` 回填给挂起的 MCP 请求，继续消费同一条 Gemini SSE 流。工具执行期间到达的新输入（子代理 `send_message`、子代理完成通知、用户追加的消息、运行时提示）会以 `<dsh-new-input>` 块附在这次回填的工具结果末尾，因为 Gemini 在任务进行中只能收到工具结果。
+4. 如果 DSH 在工具执行期间取消了这一轮（用户停止、`interrupt_agent`、父会话取消），插件会立即停止对应的 Gemini 任务。
 
 ## 架构边界与已知限制
 
@@ -56,7 +57,7 @@ DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff �
   - Gemini 桌面版界面不暴露服务端计费的精确 prompt/completion token 计数；插件通过开源库 [ai-tokenizer](https://github.com/coder/ai-tokenizer)（采用 Gemini 3 Pro 校准系数）在本地估算每轮输入、缓存复用、推理与输出 token，并上报给 DSH `usage` 通道及控制面板展示。
 - **工具循环由 Gemini 主导，而非 DSH LLM 循环主导**：
   - DSH 对接常规 API 模型时，是 DSH 自己驱动 `LLM -> tool-call -> tool-result -> LLM`；而在 `dsh-gemini` 中，多步工具调用循环在 Gemini 云端任务模式内完成，本地工具通过 MCP 桥反向回调 DSH 执行。
-  - 单次 MCP 工具调用受 Gemini 云端约 ~20 秒的超时限制（长时间运行的命令需转后台或分步读取）。
+  - 单次 MCP 工具调用受 Gemini 云端约 ~20 秒的超时限制（长时间运行的命令需转后台或分步读取）。因此 MCP 桥会把 `wait_agent`、带 `wait: true` 的 `job_output` 以及支持自动转后台任务的前台 `bash` 等待上限控制在 15 秒以内（`wait_agent` 最少 10 秒），超时后转后台或由模型再次调用收集结果。
   - Gemini 自身的内置能力（如内置联网搜索、内部思考）不会作为 DSH 的本地工具卡片落盘。
   - 模型偶尔可能忽略 MCP 工具而直接回答；插件通过 MCP server 描述引导其优先使用 `dsh` 工具。
 - **macOS 与 Gemini UI 结构依赖**：

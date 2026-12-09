@@ -84,6 +84,60 @@ test('McpBridgeServer enforces auth, injects _dsh_sid, and forwards tools/call',
   }
 })
 
+test('McpBridgeServer keeps wait_agent, blocking job_output, and job-promoting foreground bash under the Gemini MCP client timeout', async () => {
+  const calls = []
+  const srv = new McpBridgeServer('t', {
+    listTools: () => [
+      { name: 'wait_agent', description: 'Wait for input', inputSchema: { type: 'object', properties: { timeout_ms: { type: 'integer', description: 'Wait duration.' } } } },
+      { name: 'job_output', description: 'Read job output', inputSchema: { type: 'object', properties: { id: { type: 'string' }, wait: { type: 'boolean' }, timeout_ms: { type: 'number' } } } },
+      { name: 'bash', description: 'Run shell', inputSchema: { type: 'object', properties: { command: { type: 'string' }, timeoutMs: { type: 'number', description: 'Timeout.' }, run_in_background: { type: 'boolean' } } } },
+    ],
+    executeTool: async (_sid, name, args) => {
+      calls.push({ name, args })
+      return { content: [{ type: 'text', text: 'ok' }] }
+    },
+  }, 0)
+  await srv.start()
+  try {
+    const rpc = async (method, params) => {
+      const r = await fetch(srv.serverUrl, {
+        method: 'POST',
+        headers: { authorization: 'Bearer t', 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      })
+      return await r.json()
+    }
+    const list = await rpc('tools/list', {})
+    const waitSchema = list.result.tools.find(t => t.name === 'wait_agent').inputSchema
+    assert.equal(waitSchema.properties.timeout_ms.maximum, 15000)
+    assert.match(waitSchema.properties.timeout_ms.description, /^Wait duration\. Values above 15000/)
+    const bashSchema = list.result.tools.find(t => t.name === 'bash').inputSchema
+    assert.equal(bashSchema.properties.timeoutMs.maximum, 15000)
+    assert.match(bashSchema.properties.timeoutMs.description, /^Timeout\. Foreground calls cap timeoutMs at 15000/)
+
+    await rpc('tools/call', { name: 'wait_agent', arguments: { _dsh_sid: 's', timeout_ms: 600000 } })
+    await rpc('tools/call', { name: 'wait_agent', arguments: { _dsh_sid: 's' } })
+    await rpc('tools/call', { name: 'wait_agent', arguments: { _dsh_sid: 's', timeout_ms: 2000 } })
+    await rpc('tools/call', { name: 'job_output', arguments: { _dsh_sid: 's', id: 'j1', wait: true } })
+    await rpc('tools/call', { name: 'job_output', arguments: { _dsh_sid: 's', id: 'j1' } })
+    await rpc('tools/call', { name: 'bash', arguments: { _dsh_sid: 's', command: 'cargo test', timeoutMs: 120000 } })
+    await rpc('tools/call', { name: 'bash', arguments: { _dsh_sid: 's', command: 'cargo test' } })
+    await rpc('tools/call', { name: 'bash', arguments: { _dsh_sid: 's', command: 'pnpm dev', run_in_background: true } })
+    assert.deepEqual(calls.map(c => c.args), [
+      { timeout_ms: 15000 },
+      { timeout_ms: 15000 },
+      { timeout_ms: 10000 },
+      { id: 'j1', wait: true, timeout_ms: 15000 },
+      { id: 'j1' },
+      { command: 'cargo test', timeoutMs: 15000 },
+      { command: 'cargo test', timeoutMs: 15000 },
+      { command: 'pnpm dev', run_in_background: true },
+    ])
+  } finally {
+    await srv.stop()
+  }
+})
+
 test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists replayState, and routes auxiliary calls to keyless free endpoints with local fallback', async () => {
   const requests = []
   const capturedImages = []
@@ -714,6 +768,116 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     assert.equal(finish2.type, 'finish')
     assert.equal(finish2.reason.kind, 'stop')
     assert.deepEqual(finish2.replayState.response, { geminiChatId: 'chat_bridge', syncedCount: 4, sessionId: 'sess_bridge' })
+  } finally {
+    try { endSse?.() } catch {}
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('Mid-turn agent messages reach Gemini through the tool result, and a turn cancelled while tools run stops Gemini', async () => {
+  let sendSse = null
+  let endSse = null
+  const cancelled = []
+
+  const mockDaemon = createServer((req, res) => {
+    if (req.url === '/turns' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      sendSse = (ev) => res.write(`data: ${JSON.stringify(ev)}\n\n`)
+      endSse = () => res.end()
+      sendSse({ type: 'started', chatId: 'chat_lead', turnId: 1 })
+      return
+    }
+    const m = /^\/turns\/([^/]+)\/cancel$/.exec(req.url ?? '')
+    if (m && req.method === 'POST') {
+      cancelled.push(m[1])
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ submitted: true, chatId: 'chat_lead', stopped: true }))
+      try { endSse?.() } catch {}
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const bridge = new TurnBridgeRegistry()
+    let entered = 0
+    let left = 0
+    bridge.enter = () => {
+      entered++
+      return () => { left++ }
+    }
+    const adapter = new GeminiDesktopAdapter(client, bridge, () => undefined, 'dsh')
+    const turnAbort = new AbortController()
+    const base = { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_lead', signal: turnAbort.signal }
+    const drain = async (opts) => {
+      const out = []
+      for await (const ch of adapter.stream(opts)) out.push(ch)
+      return out
+    }
+
+    const userMsg = { role: 'user', content: '启动子代理并等待结果', source: { kind: 'user', rpcId: 'rpc-1' } }
+    const step1 = drain({ ...base, messages: [userMsg] })
+    for (let i = 0; i < 30 && !sendSse; i++) await new Promise(r => setTimeout(r, 15))
+    const waitPromise = bridge.dispatchMcpToolCall('sess_lead', 'wait_agent', { timeout_ms: 15000 })
+    const step1Chunks = await step1
+    const waitCall = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+    assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
+    assert.equal(entered, 1)
+    assert.equal(left, 0, 'session lease must stay active while parked between tool steps')
+
+    // DSH splices the subagent message, a runtime-context snapshot, and a time reminder into step 2.
+    const step2Messages = [
+      userMsg,
+      { role: 'assistant', content: [waitCall] },
+      { role: 'tool', toolCallId: waitCall.id, content: [{ type: 'text', text: '{"timedOut":false}' }], isError: false },
+      {
+        role: 'user',
+        content: '<system-reminder>\nCurrent approval policy: never ask.\n</system-reminder>',
+        source: { kind: 'runtime-context' },
+      },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'Agent test-worker sent a message: ' }, { type: 'text', text: '顶层有 daemon、plugin 和 scripts' }],
+        source: { kind: 'agent-message', form: 'relay' },
+      },
+      {
+        role: 'user',
+        content: '<system-reminder>\nTime sampled while preparing turn 1, step 2: 2026-12-09T13:15:28+08:00\n</system-reminder>',
+        source: { kind: 'time-context' },
+      },
+    ]
+    const step2 = drain({ ...base, messages: step2Messages })
+    const waitResult = await waitPromise
+    assert.equal(waitResult.isError, false)
+    assert.equal(waitResult.content[0].text, '{"timedOut":false}')
+    assert.equal(waitResult.content.length, 3)
+    assert.match(waitResult.content[1].text, /^<dsh-runtime-context>\n<system-reminder>\nCurrent approval policy: never ask\./)
+    const appended = waitResult.content.at(-1).text
+    assert.match(appended, /^<dsh-new-input>/)
+    assert.match(appended, /Agent test-worker sent a message: \n顶层有 daemon、plugin 和 scripts\n<\/dsh-new-input>$/)
+    assert.doesNotMatch(appended, /Time sampled/)
+    assert.doesNotMatch(appended, /Current approval policy/)
+
+    // Gemini calls another tool; the step parks, then the user cancels the turn while it runs.
+    const readPromise = bridge.dispatchMcpToolCall('sess_lead', 'read', { file_path: 'README.md' })
+    const step2Chunks = await step2
+    const step2Finish = step2Chunks.at(-1)
+    assert.equal(step2Finish.reason.kind, 'tool-calls')
+    assert.equal(step2Finish.replayState.response.syncedCount, step2Messages.length)
+
+    turnAbort.abort()
+    const readResult = await readPromise
+    assert.equal(readResult.isError, true)
+    for (let i = 0; i < 30 && cancelled.length === 0; i++) await new Promise(r => setTimeout(r, 15))
+    assert.equal(cancelled.length, 1, 'cancelling a parked turn must stop the Gemini task')
+    assert.equal(left, 1, 'cancelling a parked turn must release the active session lease')
+    assert.equal(bridge.getTurn('sess_lead'), undefined)
+    assert.equal(bridge.wasRecentlyAborted('sess_lead'), true)
   } finally {
     try { endSse?.() } catch {}
     await new Promise(resolve => mockDaemon.close(resolve))

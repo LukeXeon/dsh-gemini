@@ -303,6 +303,8 @@ class ActiveTurnController {
   private readonly sseAbort = new AbortController()
   private disposed = false
   private settlePromise: Promise<void> | null = null
+  private unpark: (() => void) | undefined
+  private leaveSession: (() => void) | undefined
 
   readonly awaitingResults = new Map<string, PendingToolCall>()
   readonly pressedCards = new Set<string>()
@@ -318,10 +320,10 @@ class ActiveTurnController {
     private readonly daemon: DaemonClient,
     private readonly images: string[],
     initialChatId: string | undefined,
-    readonly initialMessageCount: number,
+    public syncedCount: number,
     payload: SendTurnPayload,
     private releaseWindowLock?: () => void,
-    private readonly onDelivered?: (chatId: string | undefined) => void,
+    private readonly onDelivered?: (chatId: string | undefined, syncedCount: number) => void,
   ) {
     this.activeChatId = initialChatId
     void this.pumpSse(payload)
@@ -330,6 +332,16 @@ class ActiveTurnController {
   detachWindowLock(): (() => void) | undefined {
     const fn = this.releaseWindowLock
     this.releaseWindowLock = undefined
+    return fn
+  }
+
+  attachSessionLeave(fn: (() => void) | undefined): void {
+    this.leaveSession = fn
+  }
+
+  detachSessionLeave(): (() => void) | undefined {
+    const fn = this.leaveSession
+    this.leaveSession = undefined
     return fn
   }
 
@@ -349,14 +361,14 @@ class ActiveTurnController {
           if (ev.chatId) {
             this.activeChatId = ev.chatId
           }
-          this.onDelivered?.(this.activeChatId)
+          this.onDelivered?.(this.activeChatId, this.syncedCount)
         } else if (ev.type === 'started' || ev.type === 'observation' || ev.type === 'done') {
           if (ev.chatId) {
             this.activeChatId = ev.chatId
           }
           if (ev.type === 'started' || ev.type === 'observation') {
             this.deliveredToGemini = true
-            this.onDelivered?.(this.activeChatId)
+            this.onDelivered?.(this.activeChatId, this.syncedCount)
           }
         }
         this.push({ kind: 'sse', ev })
@@ -400,8 +412,37 @@ class ActiveTurnController {
   }
 
   /**
+   * Called after a step yields `finish: tool-calls`. DSH runs the tools and then calls
+   * `stream()` again, unless the turn is cancelled meanwhile (user Stop, `interrupt_agent`,
+   * parent cancellation): then no next step arrives, so `onAbort` must stop the Gemini task.
+   */
+  parkUntilNextStep(signal: AbortSignal | undefined, onAbort: () => void): void {
+    this.unpark?.()
+    if (!signal || this.disposed) return
+    if (signal.aborted) {
+      onAbort()
+      return
+    }
+    const listener = (): void => {
+      this.unpark = undefined
+      if (!this.disposed) onAbort()
+    }
+    signal.addEventListener('abort', listener, { once: true })
+    this.unpark = () => {
+      this.unpark = undefined
+      signal.removeEventListener('abort', listener)
+    }
+  }
+
+  resumeStep(): void {
+    this.unpark?.()
+  }
+
+  /**
    * Matches `role: 'tool'` messages from DSH's next step against `awaitingResults`
    * and resolves the corresponding pending MCP HTTP responses (including base64 image blocks).
+   * Input that DSH spliced into this step while the tools ran is appended to the last result
+   * (see `appendNewInput`), because Gemini receives nothing else inside its running task.
    */
   async deliverToolResults(
     messages: readonly RequestMessage[],
@@ -409,7 +450,7 @@ class ActiveTurnController {
     signal?: AbortSignal,
   ): Promise<number> {
     if (this.awaitingResults.size === 0) return 0
-    let delivered = 0
+    const resolved: Array<{ pending: PendingToolCall; result: McpToolResult }> = []
     for (let i = messages.length - 1; i >= 0 && this.awaitingResults.size > 0; i--) {
       const m = messages[i]
       if (!m || m.role !== 'tool') continue
@@ -424,11 +465,14 @@ class ActiveTurnController {
         attachments,
         signal,
       )
-      pending.resolve({
-        content,
-        isError: Boolean(m.isError),
-      })
-      delivered++
+      resolved.unshift({ pending, result: { content, isError: Boolean(m.isError) } })
+    }
+    const delivered = resolved.length
+    if (delivered > 0) {
+      await appendNewInput(resolved[delivered - 1]!.result, messages, attachments, signal)
+      for (const { pending, result } of resolved) {
+        pending.resolve(result)
+      }
     }
     // Resolve any unmatched calls in this batch so Gemini's HTTP MCP request never hangs.
     if (delivered > 0 && this.awaitingResults.size > 0) {
@@ -480,6 +524,10 @@ class ActiveTurnController {
   private teardownLocalState(): void {
     if (this.disposed) return
     this.disposed = true
+    this.unpark?.()
+    const leave = this.leaveSession
+    this.leaveSession = undefined
+    leave?.()
     this.sseAbort.abort()
     const cancelResult: McpToolResult = {
       content: [{ type: 'text', text: 'Tool call cancelled because the DSH turn ended' }],
@@ -531,7 +579,7 @@ class ActiveTurnController {
             if (outcome.chatId) {
               this.activeChatId = outcome.chatId
             }
-            this.onDelivered?.(this.activeChatId)
+            this.onDelivered?.(this.activeChatId, this.syncedCount)
           }
         } else if (this.activeChatId) {
           await this.daemon.stopChat(this.activeChatId)
@@ -812,6 +860,68 @@ function extractTextFromMessage(msg: RequestMessage): string {
     }
   }
   return parts.join('\n').trim()
+}
+
+function isAmbientRuntimeReminder(msg: RequestMessage): boolean {
+  const kind = getMessageSourceKind(msg)
+  if (kind === 'runtime-context') return true
+  if (kind !== undefined) return false
+  const trimmed = extractTextFromMessage(msg)
+  return trimmed.startsWith('<system-reminder>') && trimmed.endsWith('</system-reminder>')
+}
+
+/**
+ * Appends the `user` messages that follow the last assistant message (agent messages,
+ * subagent completion notices, user steering, and runtime notices that DSH spliced into this
+ * step while the previous step's tools ran) to `result` inside a `<dsh-new-input>` block.
+ * Ephemeral time reminders and compaction checkpoints are skipped, and ambient
+ * `<system-reminder>` runtime-context snapshots are forwarded separately without labelling them
+ * as user prompts.
+ */
+async function appendNewInput(
+  result: McpToolResult,
+  messages: readonly RequestMessage[],
+  attachments?: AttachmentStoreLike,
+  signal?: AbortSignal,
+): Promise<void> {
+  let start = messages.length
+  while (start > 0 && messages[start - 1]?.role !== 'assistant') start--
+  if (start === 0) return
+  const texts: string[] = []
+  const runtimeReminders: string[] = []
+  const images: McpToolContentBlock[] = []
+  for (const m of messages.slice(start)) {
+    if (m.role !== 'user' || isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m)) continue
+    if (isAmbientRuntimeReminder(m)) {
+      const reminderText = extractTextFromMessage(m)
+      if (reminderText) runtimeReminders.push(reminderText)
+      continue
+    }
+    const blocks = await convertToolContentToMcpBlocks(
+      m.content as Parameters<typeof convertToolContentToMcpBlocks>[0],
+      attachments,
+      signal,
+    )
+    const parts: string[] = []
+    for (const b of blocks) {
+      if (b.type === 'image') images.push(b)
+      else if (b.text !== '(empty output)') parts.push(b.text)
+    }
+    if (parts.length > 0) texts.push(parts.join('\n'))
+  }
+  if (runtimeReminders.length > 0) {
+    result.content.push({
+      type: 'text',
+      text: `<dsh-runtime-context>\n${runtimeReminders.join('\n\n')}\n</dsh-runtime-context>`,
+    })
+  }
+  if (texts.length > 0 || images.length > 0) {
+    const body = texts.length > 0 ? texts.join('\n\n') : '(见附带的图片)'
+    result.content.push(
+      { type: 'text', text: `<dsh-new-input>\n以下是执行工具期间新收到的输入（用户补充消息或子代理/后台任务通知）：\n${body}\n</dsh-new-input>` },
+      ...images,
+    )
+  }
 }
 
 function summarizeHistoryMessage(msg: RequestMessage): string | undefined {
@@ -1362,6 +1472,7 @@ export class GeminiDesktopAdapter {
     if (sid && this.activeRegistry.getTurn) {
       const existing = this.activeRegistry.getTurn(sid)
       if (existing && existing.hasAwaitingResults()) {
+        existing.resumeStep()
         const delivered = await existing.deliverToolResults(
           options.messages,
           this.getAttachments(),
@@ -1370,6 +1481,11 @@ export class GeminiDesktopAdapter {
         if (delivered > 0) {
           turn = existing
           resumed = true
+          // Every message up to here, including input appended to the tool result, reached Gemini.
+          existing.syncedCount = options.messages.length
+          if (existing.deliveredToGemini) {
+            this.recordTurnDelivered(sid, existing.activeChatId, existing.syncedCount)
+          }
         } else {
           this.activeRegistry.deleteTurn?.(sid, existing)
           await existing.disposeAndSettle(true, true)
@@ -1415,7 +1531,7 @@ export class GeminiDesktopAdapter {
           { turnId, chatId: built.chatId, text: built.text, images, model },
           releaseWindowLock,
           sid
-            ? (cid) => { this.recordTurnDelivered(sid, cid, initialMsgCount) }
+            ? (cid, count) => { this.recordTurnDelivered(sid, cid, count) }
             : undefined,
         )
         releaseWindowLock = undefined
@@ -1431,9 +1547,9 @@ export class GeminiDesktopAdapter {
       replay = this.resolveReplayState(sid, options.messages).replay
     }
 
-    const leaveSession = (sid && !resumed)
-      ? this.activeRegistry.enter?.(sid, options.signal)
-      : undefined
+    if (sid && !resumed) {
+      turn.attachSessionLeave(this.activeRegistry.enter?.(sid, options.signal))
+    }
 
     let reasoningBlockIndex: number | null = null
     let reasoningClosed = false
@@ -1474,6 +1590,7 @@ export class GeminiDesktopAdapter {
       if (sid) this.sessionSyncState.delete(sid)
       this.persistSyncState()
       const heldLock = turn!.detachWindowLock()
+      const heldLeave = turn!.detachSessionLeave()
       if (sid) this.activeRegistry.deleteTurn?.(sid, turn!)
       turn!.dispose(false, false)
 
@@ -1494,9 +1611,10 @@ export class GeminiDesktopAdapter {
         { turnId: retryTurnId, text: built.text, images, model },
         heldLock,
         sid
-          ? (cid) => { this.recordTurnDelivered(sid, cid, initialMsgCount) }
+          ? (cid, count) => { this.recordTurnDelivered(sid, cid, count) }
           : undefined,
       )
+      turn.attachSessionLeave(heldLeave)
       if (sid) {
         this.activeRegistry.registerTurn?.(sid, turn)
       }
@@ -1568,13 +1686,13 @@ export class GeminiDesktopAdapter {
           if (ev.chatId) {
             turn.activeChatId = ev.chatId
           }
-          this.recordTurnDelivered(sid, turn.activeChatId, turn.initialMessageCount)
+          this.recordTurnDelivered(sid, turn.activeChatId, turn.syncedCount)
           continue
         }
         if (ev.type === 'started') {
           turn.activeChatId = ev.chatId
           turn.deliveredToGemini = true
-          this.recordTurnDelivered(sid, ev.chatId, turn.initialMessageCount)
+          this.recordTurnDelivered(sid, ev.chatId, turn.syncedCount)
           continue
         }
         if (ev.type === 'error') {
@@ -1589,7 +1707,7 @@ export class GeminiDesktopAdapter {
           turn.activeChatId = ev.chatId
           if (!turn.deliveredToGemini && ev.chatId) {
             turn.deliveredToGemini = true
-            this.recordTurnDelivered(sid, ev.chatId, turn.initialMessageCount)
+            this.recordTurnDelivered(sid, ev.chatId, turn.syncedCount)
           }
           if (ev.card && ev.card.buttons.length > 0 && !turn.pressedCards.has(ev.card.key)) {
             turn.pressedCards.add(ev.card.key)
@@ -1685,7 +1803,6 @@ export class GeminiDesktopAdapter {
       }
     } finally {
       if (finishedReason !== 'tool-calls') {
-        leaveSession?.()
         const shouldAbortGemini = finishedReason === 'aborted' || !completedNormally
         if (sid) {
           if (shouldAbortGemini) {
@@ -1698,11 +1815,19 @@ export class GeminiDesktopAdapter {
     }
 
     if (finishedReason === 'tool-calls') {
+      const parked = turn
+      parked.parkUntilNextStep(options.signal, () => {
+        if (sid) {
+          this.activeRegistry.markAborted?.(sid)
+          this.activeRegistry.deleteTurn?.(sid, parked)
+        }
+        void parked.disposeAndSettle(true, true)
+      })
       const stepReplayState = turn.activeChatId
         ? {
           response: {
             geminiChatId: turn.activeChatId,
-            syncedCount: turn.initialMessageCount,
+            syncedCount: turn.syncedCount,
             ...(sid ? { sessionId: sid } : {}),
           } satisfies GeminiReplayState,
         }
@@ -1747,7 +1872,7 @@ export class GeminiDesktopAdapter {
         ? {
           response: {
             geminiChatId: turn.activeChatId,
-            syncedCount: turn.initialMessageCount,
+            syncedCount: turn.syncedCount,
             ...(sid ? { sessionId: sid } : {}),
           } satisfies GeminiReplayState,
         }
