@@ -59,7 +59,6 @@ export interface SendTurnPayload {
   text: string
   images?: string[]
   model?: string
-  auxiliary?: boolean
 }
 
 export interface StopTurnResponse {

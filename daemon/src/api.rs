@@ -767,7 +767,6 @@ async fn send_turn_stream(
                 text: req.text,
                 images,
                 model: req.model,
-                auxiliary: req.auxiliary,
                 cancel: ctrl.cancel.clone(),
                 submitted_tx: Some(submitted_tx),
             })

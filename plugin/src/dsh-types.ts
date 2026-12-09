@@ -82,6 +82,8 @@ export interface GenerateOptions {
   tools?: readonly DshToolDefinition[]
   system?: string
   stop?: string[]
+  maxTokens?: number
+  temperature?: number
   signal?: AbortSignal
   sessionId?: string
   purpose?: string

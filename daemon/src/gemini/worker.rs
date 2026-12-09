@@ -69,7 +69,6 @@ pub struct SendTurnParams {
     pub text: String,
     pub images: Vec<PathBuf>,
     pub model: Option<String>,
-    pub auxiliary: bool,
     pub cancel: Arc<AtomicBool>,
     pub submitted_tx: Option<oneshot::Sender<Option<String>>>,
 }
@@ -81,7 +80,6 @@ pub enum Cmd {
         text: String,
         images: Vec<PathBuf>,
         model: Option<String>,
-        auxiliary: bool,
         cancel: Arc<AtomicBool>,
         submitted_tx: Option<oneshot::Sender<Option<String>>>,
         reply: oneshot::Sender<Result<SendTurnOutcome, String>>,
@@ -225,50 +223,6 @@ fn pick_round_robin_chat(
     Some((watch_order[0].clone(), false))
 }
 
-/// Routes background auxiliary turns (such as automatic `session-title` generation on Turn 1)
-/// behind interactive user turns and control commands (`Stop`, `PressCard`, etc.) so an auxiliary
-/// request can never hijack Gemini's window while a primary turn is creating or stopping a chat.
-fn partition_incoming_cmd(cmd: Cmd, urgent: &mut VecDeque<Cmd>, deferred_aux: &mut VecDeque<Cmd>) {
-    if matches!(&cmd, Cmd::SendTurn { auxiliary: true, .. }) {
-        deferred_aux.push_back(cmd);
-    } else {
-        urgent.push_back(cmd);
-    }
-}
-
-/// Settles and removes any queued auxiliary turns whose client already cancelled before UI work began.
-fn prune_cancelled_aux(deferred_aux: &mut VecDeque<Cmd>) {
-    let len = deferred_aux.len();
-    for _ in 0..len {
-        let Some(cmd) = deferred_aux.pop_front() else {
-            break;
-        };
-        let cancelled = matches!(
-            &cmd,
-            Cmd::SendTurn { cancel, .. } if cancel.load(Ordering::Acquire)
-        );
-        if cancelled {
-            if let Cmd::SendTurn { chat_id, reply, .. } = cmd {
-                let _ = reply.send(Ok(SendTurnOutcome {
-                    submitted: false,
-                    chat_id,
-                    stopped: true,
-                }));
-            }
-        } else {
-            deferred_aux.push_back(cmd);
-        }
-    }
-}
-
-fn fail_deferred_aux(deferred_aux: &mut VecDeque<Cmd>, reason: &str) {
-    while let Some(cmd) = deferred_aux.pop_front() {
-        if let Cmd::SendTurn { reply, .. } = cmd {
-            let _ = reply.send(Err(reason.to_string()));
-        }
-    }
-}
-
 pub struct Worker {
     d: Driver,
     rx: mpsc::Receiver<Cmd>,
@@ -286,7 +240,6 @@ pub struct Worker {
     models_loaded: bool,
     watches: HashMap<String, Watch>,
     watch_order: VecDeque<String>,
-    deferred_aux: VecDeque<Cmd>,
     slice_started_at: Instant,
     completed_slices: u64,
     current_slice_label: String,
@@ -415,7 +368,6 @@ impl GeminiHandle {
                     models_loaded: false,
                     watches: HashMap::new(),
                     watch_order: VecDeque::new(),
-                    deferred_aux: VecDeque::new(),
                     slice_started_at: now,
                     completed_slices: 0,
                     current_slice_label: "idle".into(),
@@ -452,7 +404,6 @@ impl GeminiHandle {
             text: params.text,
             images: params.images,
             model: params.model,
-            auxiliary: params.auxiliary,
             cancel: params.cancel,
             submitted_tx: params.submitted_tx,
             reply,
@@ -811,12 +762,9 @@ impl Worker {
             if !self.ready {
                 self.bootstrap();
             }
-            prune_cancelled_aux(&mut self.deferred_aux);
             let has_cleanup = self.cleanup_job.is_some();
             let timeout = if !self.ready {
                 Duration::from_millis(1000)
-            } else if !self.deferred_aux.is_empty() {
-                Duration::from_millis(15)
             } else if has_cleanup {
                 Duration::from_millis(40)
             } else if self.watches.len() >= 2 {
@@ -827,27 +775,25 @@ impl Worker {
                 Duration::from_millis(1200)
             };
 
-            let mut urgent = VecDeque::new();
+            let mut cmds = VecDeque::new();
             match self.rx.recv_timeout(timeout) {
                 Ok(cmd) => {
-                    partition_incoming_cmd(cmd, &mut urgent, &mut self.deferred_aux);
+                    cmds.push_back(cmd);
                     while let Ok(c) = self.rx.try_recv() {
-                        partition_incoming_cmd(c, &mut urgent, &mut self.deferred_aux);
+                        cmds.push_back(c);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
 
-            prune_cancelled_aux(&mut self.deferred_aux);
-            while let Some(cmd) = urgent.pop_front() {
+            while let Some(cmd) = cmds.pop_front() {
                 if self.handle(cmd) {
                     return;
                 }
                 while let Ok(c) = self.rx.try_recv() {
-                    partition_incoming_cmd(c, &mut urgent, &mut self.deferred_aux);
+                    cmds.push_back(c);
                 }
-                prune_cancelled_aux(&mut self.deferred_aux);
                 if self.ready
                     && !self.watches.is_empty()
                     && self.last_obs_tick.elapsed() >= Duration::from_millis(450)
@@ -858,26 +804,6 @@ impl Worker {
 
             if self.ready {
                 self.tick();
-            }
-
-            // Execute at most one deferred auxiliary turn (`session-title`, etc.) AFTER main turns
-            // and an initial observation tick have completed, yielding immediately if a main turn arrived.
-            if self.ready && !self.deferred_aux.is_empty() {
-                while let Ok(c) = self.rx.try_recv() {
-                    partition_incoming_cmd(c, &mut urgent, &mut self.deferred_aux);
-                }
-                prune_cancelled_aux(&mut self.deferred_aux);
-                if !urgent.is_empty() {
-                    while let Some(cmd) = urgent.pop_front() {
-                        if self.handle(cmd) {
-                            return;
-                        }
-                    }
-                } else if let Some(aux_cmd) = self.deferred_aux.pop_front() {
-                    if self.handle(aux_cmd) {
-                        return;
-                    }
-                }
             }
         }
     }
@@ -1512,7 +1438,6 @@ impl Worker {
                 text,
                 images,
                 model,
-                auxiliary: _,
                 cancel,
                 mut submitted_tx,
                 reply,
@@ -1713,7 +1638,6 @@ impl Worker {
                 self.d.sel = None;
                 self.watches.clear();
                 self.watch_order.clear();
-                fail_deferred_aux(&mut self.deferred_aux, "Gemini 正在重启");
                 if let Some(job) = self.cleanup_job.take() {
                     let _ = job.reply.send(Ok(job.deleted));
                 }
@@ -1859,7 +1783,6 @@ impl Worker {
                 self.hide_guard.store(false, Ordering::Release);
                 app::set_background_guard_active(false);
                 self.observer = None;
-                fail_deferred_aux(&mut self.deferred_aux, "Gemini 驱动线程已关闭");
                 if let Some(job) = self.cleanup_job.take() {
                     let _ = job.reply.send(Ok(job.deleted));
                 }
@@ -1889,7 +1812,6 @@ impl Worker {
             self.d.sel = None;
             self.watches.clear();
             self.watch_order.clear();
-            fail_deferred_aux(&mut self.deferred_aux, "Gemini 已意外退出，正在重新启动");
             if let Some(job) = self.cleanup_job.take() {
                 let _ = job.reply.send(Ok(job.deleted));
             }
@@ -2173,70 +2095,6 @@ mod tests {
         assert_eq!(
             sanitized.quota_details.and_then(|q| q.credits_remaining),
             Some(100)
-        );
-    }
-
-    #[test]
-    fn auxiliary_turns_yield_priority_to_main_turns_and_prune_on_cancel() {
-        let mut urgent = VecDeque::new();
-        let mut deferred_aux = VecDeque::new();
-
-        let aux_cancel = Arc::new(AtomicBool::new(false));
-        let (aux_tx, mut aux_rx) = oneshot::channel();
-        partition_incoming_cmd(
-            Cmd::SendTurn {
-                turn_id: 10,
-                chat_id: None,
-                text: "generate title".into(),
-                images: vec![],
-                model: None,
-                auxiliary: true,
-                cancel: aux_cancel.clone(),
-                submitted_tx: None,
-                reply: aux_tx,
-            },
-            &mut urgent,
-            &mut deferred_aux,
-        );
-
-        let main_cancel = Arc::new(AtomicBool::new(false));
-        let (main_tx, _main_rx) = oneshot::channel();
-        partition_incoming_cmd(
-            Cmd::SendTurn {
-                turn_id: 11,
-                chat_id: None,
-                text: "user first prompt".into(),
-                images: vec![],
-                model: None,
-                auxiliary: false,
-                cancel: main_cancel,
-                submitted_tx: None,
-                reply: main_tx,
-            },
-            &mut urgent,
-            &mut deferred_aux,
-        );
-
-        assert_eq!(urgent.len(), 1);
-        assert_eq!(deferred_aux.len(), 1);
-        assert!(matches!(
-            urgent.front(),
-            Some(Cmd::SendTurn { turn_id: 11, auxiliary: false, .. })
-        ));
-
-        // Cancelling the deferred auxiliary turn resolves it cleanly with `submitted: false`
-        // without ever touching the UI driver.
-        aux_cancel.store(true, Ordering::Release);
-        prune_cancelled_aux(&mut deferred_aux);
-        assert!(deferred_aux.is_empty());
-        let outcome = aux_rx.try_recv().unwrap().unwrap();
-        assert_eq!(
-            outcome,
-            SendTurnOutcome {
-                submitted: false,
-                chat_id: None,
-                stopped: true,
-            }
         );
     }
 

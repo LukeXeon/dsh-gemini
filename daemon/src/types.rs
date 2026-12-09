@@ -281,8 +281,6 @@ pub struct SendTurnRequest {
     #[serde(default)]
     pub images: Vec<String>,
     pub model: Option<String>,
-    #[serde(default)]
-    pub auxiliary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

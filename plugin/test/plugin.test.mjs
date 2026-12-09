@@ -84,16 +84,29 @@ test('McpBridgeServer enforces auth, injects _dsh_sid, and forwards tools/call',
   }
 })
 
-test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists replayState, and cleans auxiliary chats', async () => {
+test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists replayState, and routes auxiliary calls to keyless free endpoints with local fallback', async () => {
   const requests = []
   const capturedImages = []
   const deleted = []
   const stopped = []
+  const auxHits = []
 
   const mockDaemon = createServer(async (req, res) => {
     let body = ''
     for await (const c of req) body += c.toString('utf8')
 
+    if (req.url === '/free-aux-fail' && req.method === 'POST') {
+      auxHits.push('fail')
+      res.writeHead(429, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'rate limit' } }))
+      return
+    }
+    if (req.url === '/free-aux-ok' && req.method === 'POST') {
+      auxHits.push('ok')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ choices: [{ message: { content: '免Key会话短标题' } }] }))
+      return
+    }
     if (req.url === '/models') {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ phase: 'ready', models: ['Gemini 3.1 Pro', 'Gemini 3.1 Flash'], currentModel: 'Gemini 3.1 Pro' }))
@@ -160,6 +173,17 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
       },
       () => attachments,
       'dsh',
+      undefined,
+      undefined,
+      undefined,
+      {
+        auxClientOptions: {
+          endpoints: [
+            { name: 'mock-fail', url: `http://127.0.0.1:${port}/free-aux-fail`, model: 'm1' },
+            { name: 'mock-ok', url: `http://127.0.0.1:${port}/free-aux-ok`, model: 'm2' },
+          ],
+        },
+      },
     )
 
     // 1. Model discovery
@@ -242,22 +266,71 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     assert.ok(!requests[1].text.includes('旧消息'))
     assert.ok(requests[1].text.includes('第二轮新指令'))
 
-    // 4. Auxiliary call (e.g. session-title) uses fresh chat and auto-deletes it
-    for await (const _ of adapter.stream({
+    // 4. Auxiliary call (e.g. session-title) fails over across keyless free endpoints, promotes the
+    // healthy endpoint, and NEVER touches Gemini daemon `/turns` or `DELETE /chats/*`.
+    const auxTitleChunks = []
+    for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_1',
       purpose: 'session-title',
       messages: [{ role: 'user', content: 'Generate a title' }],
     })) {
+      auxTitleChunks.push(ch)
+    }
+    assert.equal(
+      auxTitleChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
+      '免Key会话短标题',
+    )
+    assert.deepEqual(auxHits, ['fail', 'ok'])
+    // Second auxiliary call hits promoted 'ok' directly without re-hitting 'fail'
+    for await (const _ of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_1',
+      purpose: 'session-title',
+      messages: [{ role: 'user', content: 'Generate another title' }],
+    })) {
       // drain
     }
-    // Let background deleteChat fire
-    await new Promise(r => setTimeout(r, 50))
-    assert.equal(requests.length, 3)
-    assert.equal(requests[2].chatId, undefined)
-    assert.deepEqual(deleted, ['chat_3'])
+    assert.deepEqual(auxHits, ['fail', 'ok', 'ok'])
+    assert.equal(requests.length, 2, 'Auxiliary requests must never create Gemini Desktop chats')
+    assert.deepEqual(deleted, [], 'Auxiliary requests must never delete Gemini Desktop chats')
     assert.deepEqual(activeEntered, ['sess_1', 'sess_1'])
+
+    // 5. Offline / all-endpoints-failed local fallback for `session-title`
+    const offlineAdapter = new GeminiDesktopAdapter(
+      client,
+      {},
+      () => undefined,
+      'dsh',
+      undefined,
+      undefined,
+      undefined,
+      {
+        auxClientOptions: {
+          endpoints: [{ name: 'mock-fail', url: `http://127.0.0.1:${port}/free-aux-fail`, model: 'm1' }],
+        },
+      },
+    )
+    const fallbackChunks = []
+    for await (const ch of offlineAdapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_1',
+      purpose: 'session-title',
+      messages: [{
+        role: 'user',
+        content: 'Generate the session title from this JSON array of human messages:\n[{"seq":2,"text":"简化压缩实现，不用搞那么麻烦"}]',
+      }],
+    })) {
+      fallbackChunks.push(ch)
+    }
+    assert.equal(
+      fallbackChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
+      '简化压缩实现，不用搞那么麻烦',
+    )
+    assert.equal(fallbackChunks.at(-1).reason.kind, 'stop')
   } finally {
     await new Promise(resolve => mockDaemon.close(resolve))
   }
@@ -1172,15 +1245,6 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
         res.end()
         return
       }
-      const isAux = !payload.text.startsWith('[DSH sid=')
-      if (isAux) {
-        eventsOrder.push('turn:aux_start')
-        res.writeHead(200, { 'content-type': 'text/event-stream' })
-        res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_aux_title', turnId: 2 })}\n\n`)
-        res.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_aux_title', turnId: 2, reason: 'completed', markdown: '测试标题' })}\n\n`)
-        res.end()
-        return
-      }
       if (deletedChatAttempted) {
         eventsOrder.push('turn:recovered_fresh_chat')
         res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -1212,7 +1276,16 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
   try {
     const client = new DaemonClient(`http://127.0.0.1:${port}`, () => 'daemon-secret-123')
     const registry = new TurnBridgeRegistry()
-    const adapter = new GeminiDesktopAdapter(client, registry, () => undefined, 'dsh')
+    const adapter = new GeminiDesktopAdapter(
+      client,
+      registry,
+      () => undefined,
+      'dsh',
+      undefined,
+      undefined,
+      undefined,
+      { auxClientOptions: { endpoints: [] } },
+    )
 
     // 1. Start Session A Step 1 (long-running task)
     const step1AChunks = []
@@ -1261,8 +1334,11 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
     assert.ok(mainBSse, 'Session B must start immediately without waiting for Session A to finish')
     await auxDone
     assert.ok(eventsOrder.includes('turn:sess_b_start'))
-    assert.ok(eventsOrder.includes('turn:aux_start'))
-    assert.ok(eventsOrder.includes('delete:chat_aux_title'))
+    assert.equal(
+      auxChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
+      '生成标题',
+      'Auxiliary session-title must resolve locally without touching Gemini daemon',
+    )
 
     // 3. When 2 sessions are concurrently active, _dsh_sid strictly isolates MCP tool calls
     assert.equal(registry.dispatchMcpToolCall('sess_other_stale', 'read', { file_path: 'x' }), undefined)
@@ -2141,15 +2217,6 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
         try { res.end() } catch {}
       })
 
-      if (payload.auxiliary) {
-        const auxCid = `chat_aux_${requests.length}`
-        res.write(`data: ${JSON.stringify({ type: 'started', chatId: auxCid, turnId: payload.turnId ?? requests.length })}\n\n`)
-        res.write(`data: ${JSON.stringify({ type: 'done', chatId: auxCid, turnId: payload.turnId ?? requests.length, reason: 'completed', markdown: '简短标题' })}\n\n`)
-        openSseResponses.delete(res)
-        res.end()
-        return
-      }
-
       if (mode === 'first-blind-spot') {
         // Simulate `send.press()` clicking in Gemini (`submitted` emitted, NO `started` yet while waiting for sidebar)
         res.write(`data: ${JSON.stringify({ type: 'submitted', turnId: payload.turnId })}\n\n`)
@@ -2190,7 +2257,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
       undefined,
       undefined,
       undefined,
-      { syncStatePath },
+      { syncStatePath, auxClientOptions: { endpoints: [] } },
     )
 
     const turn1Messages = [
@@ -2233,8 +2300,8 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
     })()
 
     await submittedSeen
-    // Main Turn 1 MUST have reached daemon `/turns` BEFORE the auxiliary `session-title` turn!
-    assert.equal(requests[0].auxiliary, false, 'Primary first message must dispatch ahead of session-title')
+    // Concurrent `session-title` never touches daemon `/turns` at all!
+    assert.equal(requests.length, 1, 'Only primary Turn 1 should hit daemon /turns')
 
     // Interrupt Turn 1 in the blind spot (before `started`) and IMMEDIATELY send Turn 2!
     ac1.abort()
@@ -2258,7 +2325,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
 
     await Promise.all([turn1Task, auxTitleTask, turn2Task])
     assert.equal(cancelledTurnIds.length, 1, 'Aborting Turn 1 must settle via /turns/:id/cancel')
-    const mainTurn2Req = requests.find(r => !r.auxiliary && r.text.includes('中断后紧接着发的第二条消息B'))
+    const mainTurn2Req = requests.find(r => r.text.includes('中断后紧接着发的第二条消息B'))
     assert.ok(mainTurn2Req, 'Turn 2 must have been dispatched')
     assert.equal(mainTurn2Req.chatId, 'chat_harvested_first', 'Turn 2 must wait for and reuse the harvested first-message chatId')
     assert.ok(!mainTurn2Req.text.includes('第一条已点发送但未出started的消息A'), 'Turn 2 must NEVER re-concatenate aborted first message A')
