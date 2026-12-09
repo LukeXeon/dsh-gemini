@@ -18,9 +18,11 @@ use super::setup::{self, DEFAULT_SERVER_NAME};
 use super::ui::{AssistantRow, Badge, ChatPane, Row, SidebarEntry};
 use super::virtual_display::VirtualDisplayHandle;
 use crate::types::{
-    load_runtime_cache, now_ms, save_runtime_cache, ActiveCardSnapshot, AxSchedulerStatus,
-    ChatSummary, ConfirmButtonEvent, DriverPhase, GeminiStatus, QuotaPoolKind, QuotaState,
-    RuntimeCache, SelfTestItem, SendTurnOutcome, RUNTIME_CACHE_SCHEMA_VERSION,
+    load_runtime_cache, now_ms, quota_exhausted_message, save_runtime_cache,
+    upgrade_required_message, ActiveCardSnapshot, AxSchedulerStatus, ChatSummary,
+    ConfirmButtonEvent, DriverPhase, GeminiStatus, QuotaDetails, QuotaPoolKind, QuotaState,
+    RuntimeCache, SelfTestItem, SendTurnOutcome,
+    RUNTIME_CACHE_SCHEMA_VERSION,
 };
 
 /// Fair viewport time slice per active session when 2+ sessions run concurrently.
@@ -126,6 +128,8 @@ pub enum Event {
         turn_id: i64,
         running: bool,
         user_seen: bool,
+        /// Gemini shows its usage-limit-reached banner in the chat pane.
+        quota_exhausted: bool,
         row: Option<Box<AssistantRow>>,
     },
     TurnSuperseded {
@@ -167,6 +171,44 @@ struct CleanupJob {
     queue: VecDeque<String>,
     deleted: usize,
     reply: oneshot::Sender<Result<usize, String>>,
+}
+
+/// True when `error` came from Gemini's composer rejecting input or refusing submission,
+/// as opposed to navigation / missing-chat / model-lookup failures.
+fn is_composer_send_blocked_error(error: &str) -> bool {
+    [
+        "找不到 Gemini 的输入框",
+        "写入输入框失败",
+        "输入框内容没有更新",
+        "发送按钮不可用",
+        "点击发送失败",
+        "消息似乎没有发出去",
+    ]
+    .iter()
+    .any(|pat| error.contains(pat))
+}
+
+/// Error text for a failed send. With the limit reached Gemini can refuse composer input
+/// without showing its banner, so a composer/submission failure while the banner is shown or
+/// the last quota sync reported an exhausted pool is reported as the quota failure without
+/// masking missing-chat (`open_chat`) or model-selection errors.
+fn send_failure_message(
+    error: &str,
+    banner: bool,
+    upgrade_banner: bool,
+    quota: QuotaState,
+    details: Option<&QuotaDetails>,
+) -> String {
+    if !is_composer_send_blocked_error(error) {
+        return error.to_string();
+    }
+    if banner || quota == QuotaState::Exhausted {
+        quota_exhausted_message(details)
+    } else if upgrade_banner {
+        upgrade_required_message(details, quota)
+    } else {
+        error.to_string()
+    }
 }
 
 /// Pure round-robin selector with urgent preemption for `NeedsAttention` / unharvested `Ready` chats.
@@ -263,11 +305,17 @@ fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn hash_obs(running: bool, user_seen: bool, row: &Option<AssistantRow>) -> u64 {
+fn hash_obs(
+    running: bool,
+    user_seen: bool,
+    quota_exhausted: bool,
+    row: &Option<AssistantRow>,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     running.hash(&mut h);
     user_seen.hash(&mut h);
+    quota_exhausted.hash(&mut h);
     if let Some(r) = row {
         r.summary.hash(&mut h);
         r.heading.hash(&mut h);
@@ -1537,7 +1585,28 @@ impl Worker {
                         if self.watches.is_empty() {
                             self.idle_since = Some(Instant::now());
                         }
-                        let _ = reply.send(Err(e.to_string()));
+                        let (banner, upgrade_banner) = self
+                            .d
+                            .pane()
+                            .map(|p| (p.quota_exhausted, p.upgrade_banner))
+                            .unwrap_or((false, false));
+                        let raw_err = e.to_string();
+                        let message = send_failure_message(
+                            &raw_err,
+                            banner,
+                            upgrade_banner,
+                            self.status.quota,
+                            self.status.quota_details.as_ref(),
+                        );
+                        if message != raw_err {
+                            log::warn!("send failed while quota is exhausted: {e}");
+                            self.quota_dirty = true;
+                            if banner && self.status.quota != QuotaState::Exhausted {
+                                self.status.quota = QuotaState::Exhausted;
+                                self.emit_status();
+                            }
+                        }
+                        let _ = reply.send(Err(message));
                     }
                 }
             }
@@ -1953,7 +2022,14 @@ impl Worker {
             }
         }
 
-        let h = hash_obs(running, user_seen, &row);
+        if pane.quota_exhausted {
+            self.quota_dirty = true;
+            if self.status.quota != QuotaState::Exhausted {
+                self.status.quota = QuotaState::Exhausted;
+                self.emit_status();
+            }
+        }
+        let h = hash_obs(running, user_seen, pane.quota_exhausted, &row);
         let w = self.watches.get_mut(chat_id).unwrap();
         if matches!(sidebar_badge, Some(Badge::Ready)) {
             w.ready_harvested = true;
@@ -1970,6 +2046,7 @@ impl Worker {
             turn_id,
             running,
             user_seen,
+            quota_exhausted: pane.quota_exhausted,
             row: row.map(Box::new),
         });
     }
@@ -1978,6 +2055,30 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_send_under_exhausted_quota_reports_the_quota_failure() {
+        let ui_error = "输入框内容没有更新";
+        let msg = |err, banner, upgrade, quota| {
+            send_failure_message(err, banner, upgrade, quota, None)
+        };
+        assert!(msg(ui_error, false, false, QuotaState::Exhausted).contains("额度已用完"));
+        assert!(msg(ui_error, true, false, QuotaState::Ok).contains("额度已用完"));
+        assert!(msg("发送按钮不可用", false, true, QuotaState::Ok).contains("升级套餐"));
+        assert_eq!(msg(ui_error, false, false, QuotaState::Low), ui_error);
+        assert_eq!(msg(ui_error, false, false, QuotaState::Ok), ui_error);
+        // Missing-chat and model errors must NOT be masked so `isMissingChatError` recovery works.
+        let missing_chat = "无法在 Gemini 中打开对话 chat_123";
+        assert_eq!(
+            msg(missing_chat, true, false, QuotaState::Exhausted),
+            missing_chat
+        );
+        let bad_model = "Gemini 里没有名为“foo”的模型";
+        assert_eq!(
+            msg(bad_model, false, false, QuotaState::Exhausted),
+            bad_model
+        );
+    }
 
     #[test]
     fn round_robin_scheduler_rotates_quantum_and_preempts_urgent_badges() {

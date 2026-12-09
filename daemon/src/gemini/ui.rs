@@ -59,6 +59,7 @@ pub struct Selectors {
     pub details_labels: Vec<String>,
     pub disclaimers: Vec<String>,
     pub quota_exhausted: Vec<String>,
+    pub upgrade_banner: Vec<String>,
     pub quota_low: Vec<String>,
     pub login_button: String,
     pub badge_in_progress: String,
@@ -153,8 +154,11 @@ impl Selectors {
             ]),
             quota_exhausted: all(&[
                 ("RemyQuotaExhaustedBannerTitle", "You've reached your current usage limit"),
-                ("CHAT_FOOTER_REMY_UPGRADE_BANNER_HEADLINE", "Upgrade to assign tasks to Gemini"),
             ]),
+            upgrade_banner: all(&[(
+                "CHAT_FOOTER_REMY_UPGRADE_BANNER_HEADLINE",
+                "Upgrade to assign tasks to Gemini",
+            )]),
             quota_low: all(&[("RemyLowQuotaBannerTitle", "You're running low on usage")]),
             login_button: t("LOGIN_BUTTON_TITLE", "Sign in"),
             badge_in_progress: t("SIDEBAR_TASK_BADGE_IN_PROGRESS", "In progress"),
@@ -568,6 +572,7 @@ pub struct ChatPane {
     pub account_tier: Option<String>,
     pub login_needed: bool,
     pub quota_exhausted: bool,
+    pub upgrade_banner: bool,
     pub quota_low: bool,
     pub code_mode_on: bool,
 }
@@ -587,6 +592,7 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
         account_tier: None,
         login_needed: false,
         quota_exhausted: false,
+        upgrade_banner: false,
         quota_low: false,
         code_mode_on: false,
     };
@@ -632,13 +638,18 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
             if n.role == "AXButton" && (n.desc == sel.login_button || n.title == sel.login_button) {
                 p.login_needed = true;
             }
-            let text = if n.value.is_empty() { &n.desc } else { &n.value };
-            if !text.is_empty() {
-                if sel.quota_exhausted.iter().any(|q| text.starts_with(q.as_str())) {
-                    p.quota_exhausted = true;
-                }
-                if sel.quota_low.iter().any(|q| text.starts_with(q.as_str())) {
-                    p.quota_low = true;
+            if !sel.is_input(n) {
+                let text = if n.value.is_empty() { &n.desc } else { &n.value };
+                if !text.is_empty() {
+                    if sel.quota_exhausted.iter().any(|q| text.starts_with(q.as_str())) {
+                        p.quota_exhausted = true;
+                    }
+                    if sel.upgrade_banner.iter().any(|q| text.starts_with(q.as_str())) {
+                        p.upgrade_banner = true;
+                    }
+                    if sel.quota_low.iter().any(|q| text.starts_with(q.as_str())) {
+                        p.quota_low = true;
+                    }
                 }
             }
         },

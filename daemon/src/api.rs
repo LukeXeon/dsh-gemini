@@ -21,9 +21,9 @@ use tokio_stream::StreamExt;
 use crate::gemini::setup::{self, DEFAULT_SERVER_NAME};
 use crate::gemini::worker::{Event as DriverEvent, GeminiHandle, SendTurnParams};
 use crate::types::{
-    data_dir, ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus, PressCardRequest,
-    RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest, SendTurnOutcome, SendTurnRequest,
-    StreamEvent, WindowRequest,
+    data_dir, quota_exhausted_message, ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus,
+    PressCardRequest, QuotaState, RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest,
+    SendTurnOutcome, SendTurnRequest, StreamEvent, WindowRequest,
 };
 
 /// Fallback idle timeout (when Gemini has not emitted an explicit `finished` marker yet).
@@ -405,6 +405,7 @@ impl AppState {
                 turn_id,
                 running,
                 user_seen,
+                quota_exhausted,
                 row,
             } => {
                 let mut done_chat: Option<String> = None;
@@ -419,7 +420,24 @@ impl AppState {
                         if user_seen {
                             active.user_seen = true;
                         }
-                        if let Some(r) = row {
+                        let row_has_text = row
+                            .as_ref()
+                            .and_then(|r| r.markdown.as_deref())
+                            .is_some_and(|m| !m.is_empty());
+                        let (pools_exhausted, quota_details) = {
+                            let st = self.status.lock();
+                            (st.quota == QuotaState::Exhausted, st.quota_details.clone())
+                        };
+                        if quota_exhausted
+                            && !running
+                            && !row_has_text
+                            && active.last_markdown.is_empty()
+                        {
+                            // Gemini stopped without an answer and actively displays its usage-limit banner.
+                            let message = quota_exhausted_message(quota_details.as_ref());
+                            let _ = active.tx.send(StreamEvent::Error { message });
+                            done_chat = Some(chat_id.clone());
+                        } else if let Some(r) = row {
                             let r = *r;
                             let md = r.markdown.unwrap_or_default();
                             if !md.is_empty() {
@@ -470,12 +488,17 @@ impl AppState {
                                 done_chat = Some(chat_id.clone());
                                 done_was_stopped = true;
                             } else if r.finished && !running {
-                                let _ = active.tx.send(StreamEvent::Done {
-                                    chat_id: chat_id.clone(),
-                                    turn_id,
-                                    reason: "completed".into(),
-                                    markdown: active.last_markdown.clone(),
-                                });
+                                if active.last_markdown.is_empty() && pools_exhausted {
+                                    let message = quota_exhausted_message(quota_details.as_ref());
+                                    let _ = active.tx.send(StreamEvent::Error { message });
+                                } else {
+                                    let _ = active.tx.send(StreamEvent::Done {
+                                        chat_id: chat_id.clone(),
+                                        turn_id,
+                                        reason: "completed".into(),
+                                        markdown: active.last_markdown.clone(),
+                                    });
+                                }
                                 done_chat = Some(chat_id.clone());
                             } else if !running
                                 && active.user_seen
@@ -494,12 +517,18 @@ impl AppState {
                                     started_elapsed: active.started_at.elapsed(),
                                     idle_elapsed: Some(idle.elapsed()),
                                 }) {
-                                    let _ = active.tx.send(StreamEvent::Done {
-                                        chat_id: chat_id.clone(),
-                                        turn_id,
-                                        reason: "completed".into(),
-                                        markdown: active.last_markdown.clone(),
-                                    });
+                                    if active.last_markdown.is_empty() && pools_exhausted {
+                                        let message =
+                                            quota_exhausted_message(quota_details.as_ref());
+                                        let _ = active.tx.send(StreamEvent::Error { message });
+                                    } else {
+                                        let _ = active.tx.send(StreamEvent::Done {
+                                            chat_id: chat_id.clone(),
+                                            turn_id,
+                                            reason: "completed".into(),
+                                            markdown: active.last_markdown.clone(),
+                                        });
+                                    }
                                     done_chat = Some(chat_id.clone());
                                 }
                             } else {
@@ -520,12 +549,17 @@ impl AppState {
                                 started_elapsed: active.started_at.elapsed(),
                                 idle_elapsed: Some(idle.elapsed()),
                             }) {
-                                let _ = active.tx.send(StreamEvent::Done {
-                                    chat_id: chat_id.clone(),
-                                    turn_id,
-                                    reason: "completed".into(),
-                                    markdown: active.last_markdown.clone(),
-                                });
+                                if active.last_markdown.is_empty() && pools_exhausted {
+                                    let message = quota_exhausted_message(quota_details.as_ref());
+                                    let _ = active.tx.send(StreamEvent::Error { message });
+                                } else {
+                                    let _ = active.tx.send(StreamEvent::Done {
+                                        chat_id: chat_id.clone(),
+                                        turn_id,
+                                        reason: "completed".into(),
+                                        markdown: active.last_markdown.clone(),
+                                    });
+                                }
                                 done_chat = Some(chat_id.clone());
                             }
                         } else if active.tx.is_closed() {
@@ -1254,5 +1288,102 @@ mod tests {
         drop(sse_102);
         srv.abort();
         let _ = worker_thread.join();
+    }
+
+    #[test]
+    fn quota_banner_without_answer_fails_turn_but_answered_turn_completes() {
+        let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
+        let state = AppState::new(gemini, None);
+        let observe = |turn_id: i64, quota_exhausted: bool, markdown: Option<&str>| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            state.active_turns.lock().insert(
+                turn_id,
+                ActiveTurn {
+                    tx,
+                    chat_id: "c_1".into(),
+                    last_markdown: String::new(),
+                    idle_since: None,
+                    user_seen: true,
+                    started_at: Instant::now(),
+                },
+            );
+            let row = markdown.map(|md| {
+                Box::new(crate::gemini::ui::AssistantRow {
+                    markdown: Some(md.into()),
+                    finished: true,
+                    ..Default::default()
+                })
+            });
+            state.on_driver_event(DriverEvent::Observation {
+                chat_id: "c_1".into(),
+                turn_id,
+                running: false,
+                user_seen: true,
+                quota_exhausted,
+                row,
+            });
+            let mut events = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(serde_json::to_value(ev).unwrap());
+            }
+            (events, state.active_turns.lock().contains_key(&turn_id))
+        };
+
+        let (events, still_active) = observe(1, true, None);
+        assert!(!still_active);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "error");
+        let message = events[0]["message"].as_str().unwrap();
+        assert!(message.contains("额度已用完"));
+
+        let (events, still_active) = observe(2, true, Some("已完成"));
+        assert!(!still_active);
+        assert_eq!(events.last().unwrap()["type"], "done");
+        assert_eq!(events.last().unwrap()["reason"], "completed");
+
+        // Cached `QuotaState::Exhausted` alone (without a live banner) must NOT kill a slow-starting
+        // turn before `user_seen` and idle fallback have settled, so post-reset turns survive; once
+        // idle fallback settles with empty output, it fails as `QUOTA` instead of empty `Done`.
+        state.status.lock().quota = QuotaState::Exhausted;
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        state.active_turns.lock().insert(
+            3,
+            ActiveTurn {
+                tx: tx3,
+                chat_id: "c_1".into(),
+                last_markdown: String::new(),
+                idle_since: None,
+                user_seen: false,
+                started_at: Instant::now() - Duration::from_secs(12),
+            },
+        );
+        state.on_driver_event(DriverEvent::Observation {
+            chat_id: "c_1".into(),
+            turn_id: 3,
+            running: false,
+            user_seen: false,
+            quota_exhausted: false,
+            row: None,
+        });
+        assert!(
+            state.active_turns.lock().contains_key(&3),
+            "slow-starting turn without user_seen or banner must not be killed by stale pool state"
+        );
+        assert!(rx3.try_recv().is_err());
+
+        state.active_turns.lock().get_mut(&3).unwrap().idle_since =
+            Some(Instant::now() - IDLE_FALLBACK_WITHOUT_ROW - Duration::from_secs(1));
+        state.on_driver_event(DriverEvent::Observation {
+            chat_id: "c_1".into(),
+            turn_id: 3,
+            running: false,
+            user_seen: true,
+            quota_exhausted: false,
+            row: None,
+        });
+        assert!(!state.active_turns.lock().contains_key(&3));
+        let settled_ev = serde_json::to_value(rx3.try_recv().unwrap()).unwrap();
+        assert_eq!(settled_ev["type"], "error");
+        assert!(settled_ev["message"].as_str().unwrap().contains("额度已用完"));
     }
 }

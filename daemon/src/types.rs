@@ -165,6 +165,38 @@ pub struct QuotaDetails {
     pub error: Option<String>,
 }
 
+/// Error text for a turn that Gemini cannot run because the task-mode usage limit is reached,
+/// naming the reset time of every exhausted pool known from `details`. The plugin maps the
+/// `额度已用完` phrase to DSH's `QUOTA` failure code.
+pub fn quota_exhausted_message(details: Option<&QuotaDetails>) -> String {
+    let resets: Vec<String> = details
+        .map(|d| {
+            d.pools
+                .iter()
+                .filter(|p| p.percent_used >= 100)
+                .filter_map(|p| p.reset_text.as_ref().map(|r| format!("{} {}", p.title, r)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if resets.is_empty() {
+        "Gemini 任务模式额度已用完（已达到当前用量限额），请等额度重置后再试".into()
+    } else {
+        format!(
+            "Gemini 任务模式额度已用完（已达到当前用量限额；{}），请等额度重置后再试",
+            resets.join("；")
+        )
+    }
+}
+
+/// Error text when Gemini shows its Task Mode upgrade upsell banner rather than a resettable usage-limit banner.
+pub fn upgrade_required_message(details: Option<&QuotaDetails>, quota: QuotaState) -> String {
+    if quota == QuotaState::Exhausted {
+        quota_exhausted_message(details)
+    } else {
+        "当前 Gemini 账号套餐无法继续分配任务（任务模式额度不足或需要升级套餐）".into()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSummary {
@@ -487,5 +519,31 @@ mod tests {
         assert_eq!(v["pools"][0]["percentRemaining"], 76);
         assert_eq!(v["pools"][1]["kind"], "weekly");
         assert_eq!(v["creditsRemaining"], 250);
+    }
+
+    #[test]
+    fn quota_exhausted_message_names_reset_time_of_exhausted_pools_only() {
+        let pool = |kind, title: &str, used, reset: &str| QuotaPool {
+            kind,
+            title: title.into(),
+            percent_used: used,
+            percent_remaining: 100 - used,
+            reset_text: Some(reset.into()),
+        };
+        let q = QuotaDetails {
+            pools: vec![
+                pool(QuotaPoolKind::FiveHour, "5 小时限额", 100, "重置时间：07:00"),
+                pool(QuotaPoolKind::Weekly, "每周限额", 41, "重置时间：周一 08:00"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            quota_exhausted_message(Some(&q)),
+            "Gemini 任务模式额度已用完（已达到当前用量限额；5 小时限额 重置时间：07:00），请等额度重置后再试"
+        );
+        assert_eq!(
+            quota_exhausted_message(None),
+            "Gemini 任务模式额度已用完（已达到当前用量限额），请等额度重置后再试"
+        );
     }
 }
