@@ -17,6 +17,17 @@ import {
 } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { TokenUsageTracker } from '../dist/tokenizer.js'
+import {
+  DEFAULT_FREE_AUX_ENDPOINTS,
+  FreeAuxClient,
+  deriveFallbackSessionTitle,
+  sanitizeAuxiliaryOutput,
+} from '../dist/aux-llm.js'
+import {
+  buildOpenCodeGatewayHeaders,
+  buildOpenCodeShapedBody,
+  mintOpenCodeSessionId,
+} from '../dist/opencode-free.js'
 
 test('dist output only imports node builtins, relative modules, or declared dependencies', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
@@ -2609,5 +2620,252 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
     }
     await new Promise(resolve => mockDaemon.close(resolve))
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+test('FreeAuxClient zero-config multi-tier cascade: L1 ctx.llm our-free-model bridge, L2 OpenCode v2, L3 Kilo SSE early-cut, L4 Pollinations cooldown, hedging, and L5 smart fallback', async () => {
+  // 0. Zero dead g4f.space endpoints and zero extra user Config knobs
+  assert.ok(
+    DEFAULT_FREE_AUX_ENDPOINTS.every(ep => !ep.url.includes('g4f.space')),
+    'Dead g4f.space 402 endpoints must never appear in DEFAULT_FREE_AUX_ENDPOINTS',
+  )
+  assert.deepEqual(
+    Object.keys(Config.dict ?? {}).sort(),
+    [
+      'autoRegisterMcp',
+      'autoStartDaemon',
+      'cleanupChatOnArchive',
+      'daemonAppPath',
+      'daemonToken',
+      'daemonUrl',
+      'mcpPort',
+      'mcpServerName',
+      'mcpToken',
+      'provider',
+    ],
+    'Plugin Config must remain strictly free of auxiliary model user-config knobs',
+  )
+
+  // 1. OpenCode v2 session ID, headers, and shaped payload invariants
+  const minted = mintOpenCodeSessionId('sess-alpha')
+  assert.match(minted, /^ses_[0-9a-f]{9}f[c-f][0-9a-f][0-9A-Za-z]{14}$/)
+  const hdrs = buildOpenCodeGatewayHeaders(minted)
+  assert.equal(hdrs.authorization, 'Bearer public')
+  assert.equal(hdrs['x-opencode-client'], 'cli')
+  assert.equal(hdrs['x-opencode-session'], minted)
+  assert.match(hdrs['x-opencode-project'], /^[0-9a-f]{40}$/)
+  const shapedBody = JSON.parse(buildOpenCodeShapedBody(
+    'deepseek-v4.1-flash-free',
+    [{ role: 'user', content: 'Generate title' }],
+    128,
+  ))
+  assert.equal(shapedBody.stream, true)
+  assert.equal(shapedBody.reasoning_effort, 'low')
+  assert.equal(shapedBody.tools.length, 13)
+  assert.ok(shapedBody.messages[0].content.includes('You are an AI agent running in OpenCode'))
+
+  // 2. Output sanitization strips <think> blocks, title labels, quotes, and rejects unclosed <think>
+  assert.equal(
+    sanitizeAuxiliaryOutput('<think>\nLet me summarize...\n</think>\n标题：「检查 Commit 改造状态。」\n第二行解释', 'session-title'),
+    '检查 Commit 改造状态',
+  )
+  assert.equal(
+    sanitizeAuxiliaryOutput('<think>truncated reasoning without close tag', 'session-title'),
+    undefined,
+  )
+
+  // 3. Smart local fallback shortens 40-char git SHAs & deep paths and never chops ASCII words mid-token
+  assert.equal(
+    deriveFallbackSessionTitle([{
+      role: 'user',
+      content: 'Generate the session title from this JSON array of human messages:\n[{"seq":8,"text":"b0c6384f6230524d4515ae3af7ea5fd2b316a8f7这个commit的改造还在工作吗？"}]',
+    }]),
+    'b0c6384这个commit的改造还在工作吗',
+  )
+  const mgFallback = deriveFallbackSessionTitle([{
+    role: 'user',
+    content: '[{"seq":1,"text":"将我们MobileGlues fork改造成原生bazel支持"}]',
+  }])
+  assert.equal(mgFallback, '将我们MobileGlues fork改造成原生')
+  assert.ok(!mgFallback.endsWith(' f'), 'Must never slice English word "fork" mid-word')
+
+  // 4. L1: Automatic borrowing of mounted `our-free-model` on `ctx.llm` (ignoring paid/custom providers)
+  const hostCalls = []
+  let hostShouldFail = false
+  const mockHostLlm = {
+    registerAdapter: () => () => {},
+    listProviders: () => [
+      { id: 'gemini-desktop', name: 'Gemini Desktop' },
+      { id: 'dian-xing', name: 'Custom Paid Provider' },
+      { id: 'our-free-model', name: 'Our Free Model' },
+    ],
+    async listModels(provider) {
+      hostCalls.push(`listModels:${provider}`)
+      return [
+        { provider, id: 'slow-model', name: 'Slow' },
+        { provider, id: 'deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free' },
+      ]
+    },
+    async *stream(opts) {
+      hostCalls.push(`stream:${opts.provider}/${opts.model}`)
+      if (hostShouldFail) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: 'rate limit', code: 'RATE_LIMIT' } } }
+        return
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: '<think>thinking</think>\n借道OFM生成的标题\n多余解释行' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+
+  const l1Client = new FreeAuxClient({
+    hostLlm: mockHostLlm,
+    selfProvider: 'gemini-desktop',
+    endpoints: [],
+  })
+  const l1Res = await l1Client.complete({
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    purpose: 'session-title',
+    messages: [{ role: 'user', content: '[{"seq":1,"text":"测试借道"}]' }],
+  })
+  assert.deepEqual(l1Res, { ok: true, text: '借道OFM生成的标题' })
+  assert.deepEqual(hostCalls, [
+    'listModels:our-free-model',
+    'stream:our-free-model/deepseek-v4.1-flash-free',
+  ])
+
+  // 5. L2 + L3 + L4 + Hedging + Cooldowns + SSE early first-line cut -> L5 fallback
+  const upstreamHits = []
+  let kiloMode = 'slow-then-ok'
+  let pollinationsMode = '402'
+
+  const mockUpstream = createServer(async (req, res) => {
+    let bodyText = ''
+    for await (const c of req) bodyText += c.toString('utf8')
+
+    if (req.url === '/kilo/models' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json', etag: '"kilo-v1"' })
+      res.end(JSON.stringify({
+        data: [
+          { id: 'kilo-auto/free', isFree: true },
+          { id: 'scaledown/toolcall:free', isFree: true },
+          { id: 'paid/model', isFree: false },
+        ],
+      }))
+      return
+    }
+
+    if (req.url === '/kilo/chat/completions' && req.method === 'POST') {
+      const parsed = JSON.parse(bodyText)
+      upstreamHits.push(`kilo:${parsed.model}`)
+      if (kiloMode === 'fail') {
+        res.writeHead(503, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'overloaded' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(': KILO PROCESSING\n\n')
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning: 'internal reasoning tokens...' } }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Kilo流式首行标题\n' } }] })}\n\n`)
+      // Delay second line: early single-line abort must cut immediately without waiting for this timer!
+      const timer = setTimeout(() => {
+        try {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '不该等待的第二行' } }] })}\n\n`)
+          res.write('data: [DONE]\n\n')
+          res.end()
+        } catch {}
+      }, 2_000)
+      timer.unref?.()
+      req.on('close', () => clearTimeout(timer))
+      return
+    }
+
+    if (req.url === '/pollinations' && req.method === 'POST') {
+      upstreamHits.push('pollinations')
+      if (pollinationsMode === '402') {
+        res.writeHead(402, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          status: 402,
+          error: { code: 'FREE_LIMIT', message: 'Free limit reached: 1 reply every 45 seconds per IP. Retry after 30s' },
+        }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ choices: [{ message: { content: 'Pollinations垫底标题' } }] }))
+      return
+    }
+
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(resolve => mockUpstream.listen(0, '127.0.0.1', resolve))
+  const uPort = mockUpstream.address().port
+
+  try {
+    let openCodeMode = 'slow'
+    const mockOpenCodeRunner = {
+      isAvailable: () => true,
+      getModels: () => ['deepseek-v4.1-flash-free'],
+      async complete({ model, signal }) {
+        upstreamHits.push(`opencode:${model}`)
+        if (openCodeMode === 'fail') {
+          return { status: 429, text: '' }
+        }
+        if (openCodeMode === 'slow') {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, 1_500)
+            signal.addEventListener('abort', () => {
+              clearTimeout(t)
+              reject(new Error('aborted by hedge winner'))
+            }, { once: true })
+          })
+          return { status: 200, text: '慢速OpenCode标题' }
+        }
+        return { status: 200, text: 'OpenCode极速标题' }
+      },
+    }
+
+    hostShouldFail = true
+    const multiClient = new FreeAuxClient({
+      kiloBaseUrl: `http://127.0.0.1:${uPort}/kilo`,
+      pollinationsUrl: `http://127.0.0.1:${uPort}/pollinations`,
+      openCodeRunner: mockOpenCodeRunner,
+      hedgeDelayMs: 60,
+      endpointTimeoutMs: 2_500,
+    })
+
+    // 5a. OpenCode is slow (1500ms) -> after 60ms hedgeDelay, Kilo fires concurrently, streams first line,
+    // cuts SSE stream early (well under 2000ms!), aborts slow OpenCode, and promotes Kilo!
+    const t0 = Date.now()
+    const hedgedWin = await multiClient.complete({
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      purpose: 'session-title',
+      messages: [{ role: 'user', content: '[{"seq":1,"text":"测试多路竞速降级"}]' }],
+    })
+    const elapsed = Date.now() - t0
+    assert.deepEqual(hedgedWin, { ok: true, text: 'Kilo流式首行标题' })
+    assert.ok(elapsed < 1_000, `Early SSE line cut + hedging must finish fast (took ${elapsed}ms)`)
+    assert.ok(upstreamHits.includes('opencode:deepseek-v4.1-flash-free'))
+    assert.ok(upstreamHits.includes('kilo:kilo-auto/free'))
+
+    // 5b. When ALL online lanes fail (OpenCode 429 + Kilo 503 + Pollinations 402), L5 smart local fallback guarantees success
+    openCodeMode = 'fail'
+    kiloMode = 'fail'
+    pollinationsMode = '402'
+    const offlineWin = await multiClient.complete({
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      purpose: 'session-title',
+      messages: [{
+        role: 'user',
+        content: '[{"seq":8,"text":"b0c6384f6230524d4515ae3af7ea5fd2b316a8f7这个commit的改造还在工作吗？"}]',
+      }],
+    })
+    assert.deepEqual(offlineWin, { ok: true, text: 'b0c6384这个commit的改造还在工作吗' })
+  } finally {
+    await new Promise(resolve => mockUpstream.close(resolve))
   }
 })

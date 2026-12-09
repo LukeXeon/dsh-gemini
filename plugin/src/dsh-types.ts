@@ -168,6 +168,13 @@ export interface SessionActivityEventPayload {
   readonly sessionId: string
 }
 
+export interface DshLlmServiceLike {
+  registerAdapter(providers: readonly string[], adapter: unknown): () => void
+  listProviders?(): readonly LlmProviderInfo[]
+  listModels?(provider: string): Promise<readonly LlmModelInfo[]>
+  stream?(options: GenerateOptions): AsyncIterable<StreamChunk>
+}
+
 export interface DshContext {
   logger: {
     info(message: string): void
@@ -175,9 +182,7 @@ export interface DshContext {
     error(message: string): void
     debug(message: string): void
   }
-  llm: {
-    registerAdapter(providers: readonly string[], adapter: unknown): () => void
-  }
+  llm: DshLlmServiceLike
   agents: {
     get(id: string): { session: SessionLike; ctx?: { tools?: DshContext['tools'] } } | undefined
     list?(): readonly unknown[]

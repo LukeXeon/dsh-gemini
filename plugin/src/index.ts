@@ -453,6 +453,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     },
     {
       syncStatePath: join(dataDir(), 'session_sync.json'),
+      auxClientOptions: {
+        hostLlm: ctx.llm,
+        selfProvider: config.provider,
+      },
     },
   )
 
