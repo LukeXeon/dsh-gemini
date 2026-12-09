@@ -890,7 +890,7 @@
             <div class="card-head">
               <div>
                 <div class="card-title">Gemini 官方配额余额</div>
-                <div class="card-sub" id="quotaSyncDesc">虚拟显示器后台时间片静默采集，全程零焦点抢占</div>
+                <div class="card-sub" id="quotaSyncDesc">在虚拟显示器上后台读取，不抢焦点</div>
               </div>
               <div class="card-head-badges">
                 <span class="pill info is-hidden" id="tierPill">Pro</span>
@@ -898,7 +898,7 @@
               </div>
             </div>
             <div id="quotaPoolsBox">
-              <div class="empty">正在等待空闲时间片自动读取 5 小时额度与周额度…</div>
+              <div class="empty">空闲时会自动读取 5 小时额度与周额度…</div>
             </div>
             <div id="creditsBox"></div>
           </div>
@@ -987,7 +987,7 @@
             <div class="card-head">
               <div>
                 <div class="card-title">Gemini 侧栏会话</div>
-                <div class="card-sub" id="chatsSummaryDesc">后台自动同步侧栏会话状态，支持直接停止活跃任务或按时间片清理历史会话</div>
+                <div class="card-sub" id="chatsSummaryDesc">后台自动同步侧栏会话状态，可直接停止进行中的任务或批量清理历史会话</div>
               </div>
               <button class="btn btn-danger btn-sm" id="btnCleanupChats" type="button" disabled>清理非活跃会话</button>
             </div>
@@ -1064,10 +1064,10 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">分时 AX 调度器与进程控制</div>
-                <div class="card-sub">多会话发送、流式观测、常驻虚拟屏配额刷新与会话清理共享时间片，零焦点抢占</div>
+                <div class="card-title">任务调度与进程控制</div>
+                <div class="card-sub">发送消息、读取回复、刷新额度和清理会话轮流操作同一个 Gemini，不抢焦点</div>
               </div>
-              <span class="pill info" id="schedModePill">950ms 时间片轮转</span>
+              <span class="pill info" id="schedModePill">每个会话轮流 950ms</span>
             </div>
             <div class="metric-grid">
               <div class="metric-tile">
@@ -1078,7 +1078,7 @@
               <div class="metric-tile">
                 <div class="metric-label">并发轮转会话</div>
                 <div class="metric-val" id="rtActiveSessions">0</div>
-                <div class="metric-sub" id="rtSliceInfo">已调度 0 片</div>
+                <div class="metric-sub" id="rtSliceInfo">已完成 0 步</div>
               </div>
               <div class="metric-tile">
                 <div class="metric-label">虚拟显示器隔离</div>
@@ -1155,7 +1155,7 @@
       models: { title: '模型与路由', sub: '自动同步的任务模式模型目录与默认模型切换' },
       sessions: { title: '会话与任务', sub: '多会话分时轮转监控、确认卡拦截与历史会话清理' },
       mcp: { title: 'MCP 桥接', sub: 'DSH 本地工具挂载清单、配置健康度与调用流水' },
-      runtime: { title: '运行时与状态', sub: 'AX 时间片轮转调度器、虚拟显示器控制与 12 项实时健康度' },
+      runtime: { title: '运行时与状态', sub: '任务调度、虚拟显示器控制与 12 项实时健康度' },
     };
 
     const fmtNum = (n) => {
@@ -1396,11 +1396,11 @@
       } else if (qd && qd.error) {
         poolsBox._structureKey = null;
         const ago = fmtAgo(qd.syncedAtMs);
-        setText(syncDesc, `${ago ? `${ago}采集暂未就绪` : '采集暂未就绪'}，将在下一个空闲时间片自动重试`);
+        setText(syncDesc, `${ago ? `${ago}采集暂未就绪` : '采集暂未就绪'}，空闲时会自动重试`);
         setHtml(poolsBox, `<div class="empty">${esc(qd.error)}</div>`);
       } else {
         poolsBox._structureKey = null;
-        setHtml(poolsBox, '<div class="empty">正在等待空闲时间片静默采集 5 小时额度与周额度进度条…</div>');
+        setHtml(poolsBox, '<div class="empty">空闲时会自动读取 5 小时额度与周额度…</div>');
       }
 
       if (qd && qd.creditsRemaining != null && qd.creditsRemaining > 0) {
@@ -1546,12 +1546,12 @@
         const ids = Array.isArray(sched.activeChatIds) ? sched.activeChatIds : [];
         const chipsHtml = ids.map((id, i) => {
           const label = chatTitleById.get(id) || id;
-          return `${i > 0 ? '<span class="ring-arrow">→</span>' : ''}<span class="ring-chip ${i === 0 ? 'current' : ''}" title="${esc(`${label} (${id})`)}">${i === 0 ? '● 当前片 · ' : ''}${esc(label)}</span>`;
+          return `${i > 0 ? '<span class="ring-arrow">→</span>' : ''}<span class="ring-chip ${i === 0 ? 'current' : ''}" title="${esc(`${label} (${id})`)}">${i === 0 ? '● 当前 · ' : ''}${esc(label)}</span>`;
         }).join('');
         setHtml(ringSlot, `
           <div class="banner info">
             <div>
-              <div class="banner-title">AX 时间片轮转监控中（${activeSessions} 个并发会话 · ${sched.sliceQuantumMs || 950}ms/片）</div>
+              <div class="banner-title">正在轮流处理 ${activeSessions} 个会话（每个会话每次 ${sched.sliceQuantumMs || 950}ms）</div>
               <div class="ring-chips">${chipsHtml}</div>
             </div>
           </div>
@@ -1579,7 +1579,7 @@
 
       setText(
         document.getElementById('chatsSummaryDesc'),
-        `共 ${chats.length} 个会话 · 活跃 ${inProgCount} · 待处理 ${attnCount}${pendingCleanup > 0 ? ` · 正在分片静默清理剩余 ${pendingCleanup} 个…` : ''}`,
+        `共 ${chats.length} 个会话 · 活跃 ${inProgCount} · 待处理 ${attnCount}${pendingCleanup > 0 ? ` · 正在逐个清理，剩余 ${pendingCleanup} 个…` : ''}`,
       );
 
       const cleanupBtn = document.getElementById('btnCleanupChats');
@@ -1587,7 +1587,7 @@
       setText(
         cleanupBtn,
         pendingCleanup > 0
-          ? `分片清理中 (${pendingCleanup})…`
+          ? `清理中（剩余 ${pendingCleanup}）…`
           : `清理非活跃会话 (${cleanableCount})`,
       );
 
@@ -1726,7 +1726,7 @@
       if (s === 'modelSync') return '同步模型';
       if (s.startsWith('observe:')) return '流式观测';
       if (s.startsWith('sendTurn:')) return '发送消息';
-      if (s.startsWith('cleanupChat:')) return '分片清理';
+      if (s.startsWith('cleanupChat:')) return '清理会话';
       if (s.startsWith('deleteChat:')) return '删除会话';
       if (s.startsWith('selectModel:')) return '切换模型';
       if (s.startsWith('stop:')) return '停止会话';
@@ -1736,7 +1736,7 @@
 
     function renderRuntimeTopic(st, meta) {
       const sched = st.scheduler || {};
-      setText(document.getElementById('schedModePill'), `${sched.sliceQuantumMs || 950}ms 时间片轮转`);
+      setText(document.getElementById('schedModePill'), `每个会话轮流 ${sched.sliceQuantumMs || 950}ms`);
       setText(document.getElementById('rtPhase'), meta.label);
       const phaseSub = st.message || (st.running ? 'Gemini.app 后台运行中' : '未运行');
       const phaseSubEl = document.getElementById('rtPhaseSub');
@@ -1744,10 +1744,10 @@
       phaseSubEl.title = phaseSub;
 
       setText(document.getElementById('rtActiveSessions'), String(sched.activeSessions || 0));
-      const sliceText = `已调度 ${sched.completedSlices || 0} 片 · ${fmtSliceLabel(sched.currentSlice)}`;
+      const sliceText = `已完成 ${sched.completedSlices || 0} 步 · ${fmtSliceLabel(sched.currentSlice)}`;
       const sliceEl = document.getElementById('rtSliceInfo');
       setText(sliceEl, sliceText);
-      sliceEl.title = `当前时间片: ${sched.currentSlice || 'idle'}`;
+      sliceEl.title = `当前步骤：${sched.currentSlice || 'idle'}`;
 
       if (st.virtualDisplay) {
         setText(document.getElementById('rtVdPos'), st.showWindow ? '临时在主屏' : '隔离在虚拟屏');
@@ -1947,7 +1947,7 @@
     document.getElementById('btnCleanupChats').addEventListener('click', () => {
       void runAction(
         () => invoke('cleanup_chats'),
-        (cnt) => cnt > 0 ? `已按时间片清理 ${cnt} 个非活跃会话` : '没有需要清理的非活跃会话',
+        (cnt) => cnt > 0 ? `已清理 ${cnt} 个非活跃会话` : '没有需要清理的非活跃会话',
       );
     });
 

@@ -1967,7 +1967,7 @@ impl Worker {
                 if !self.ready {
                     let _ = reply.send(Err(self.not_ready_err()));
                 } else if self.cleanup_job.is_some() {
-                    let _ = reply.send(Err("已有批量会话清理任务正在分片执行中".into()));
+                    let _ = reply.send(Err("已有批量清理任务正在进行中".into()));
                 } else {
                     let queue: VecDeque<String> = self
                         .d

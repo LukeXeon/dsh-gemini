@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
       'dialog.mcpConnected': 'Connected ({tools} tools · {calls} calls)',
       'dialog.mcpWaiting': 'Waiting ({tools} tools)',
       'dialog.sessions': 'Concurrent AX slices',
-      'dialog.quotaEmpty': 'Quota metrics sync automatically during idle slices.',
+      'dialog.quotaEmpty': 'Quota metrics sync automatically while Gemini is idle.',
     }
 
     const ZH_DICT = {
@@ -35,7 +35,7 @@ window.__ModuleLoader__.load({
       'dialog.mcpConnected': '已连接（{tools} 个工具 · {calls} 次调用）',
       'dialog.mcpWaiting': '待连接（{tools} 个工具）',
       'dialog.sessions': '并发活跃会话',
-      'dialog.quotaEmpty': '配额进度将在后台空闲时间片自动同步。',
+      'dialog.quotaEmpty': '额度进度会在 Gemini 空闲时自动同步。',
     }
 
     const STYLES = [
