@@ -235,8 +235,15 @@ export class DaemonClient {
     }
   }
 
-  async deleteChat(chatId: string): Promise<void> {
-    await this.callJson('chat_delete', { chatId }, undefined, 15_000).catch(() => undefined)
+  async deleteChat(chatId: string): Promise<boolean> {
+    try {
+      await this.callJson('chat_delete', { chatId }, undefined, 15_000)
+      return true
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // Treat already-absent sidebar chat as idempotent deletion success.
+      return /侧栏里找不到这个对话/.test(msg)
+    }
   }
 
   async setWindow(show: boolean): Promise<void> {
@@ -281,13 +288,26 @@ export class DaemonClient {
     return Array.isArray(data.items) ? data.items : []
   }
 
-  async pressCard(chatId: string, cardKey: string, buttonId: string): Promise<void> {
-    await this.callJson('chat_press_card', { chatId, cardKey, buttonId }, undefined, 10_000).catch(() => undefined)
+  async pressCard(chatId: string, cardKey: string, buttonId: string): Promise<boolean> {
+    try {
+      await this.callJson('chat_press_card', { chatId, cardKey, buttonId }, undefined, 10_000)
+      return true
+    } catch {
+      return false
+    }
   }
 
-  async pushTelemetry(payload: unknown): Promise<{ resetEpoch?: number; mcpPeerRegistered?: boolean } | undefined> {
+  async pushTelemetry(payload: unknown): Promise<{
+    resetEpoch?: number
+    mcpPeerRegistered?: boolean
+    mcpOwnerActive?: boolean
+  } | undefined> {
     try {
-      return await this.callJson<{ resetEpoch?: number; mcpPeerRegistered?: boolean }>('telemetry', payload, undefined, 5_000)
+      return await this.callJson<{
+        resetEpoch?: number
+        mcpPeerRegistered?: boolean
+        mcpOwnerActive?: boolean
+      }>('telemetry', payload, undefined, 5_000)
     } catch {
       return undefined
     }

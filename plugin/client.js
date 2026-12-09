@@ -99,9 +99,16 @@ window.__ModuleLoader__.load({
           translate = (key, vars) => formatTemplate(bound(key, vars), vars)
         }
 
+        const subscribeLocale = (localeSvc && typeof localeSvc.subscribe === 'function')
+          ? fn => localeSvc.subscribe(fn)
+          : null
+        const getLocaleSnapshot = (localeSvc && typeof localeSvc.getSnapshot === 'function')
+          ? () => localeSvc.getSnapshot()
+          : null
+
         function GeminiComposerPill(props) {
-          if (localeSvc && typeof localeSvc.subscribe === 'function' && typeof localeSvc.getSnapshot === 'function') {
-            React.useSyncExternalStore(localeSvc.subscribe, localeSvc.getSnapshot)
+          if (subscribeLocale && getLocaleSnapshot) {
+            React.useSyncExternalStore(subscribeLocale, getLocaleSnapshot)
           }
 
           const modelSelection = typeof props.useProjection === 'function'
@@ -126,13 +133,23 @@ window.__ModuleLoader__.load({
           React.useEffect(() => {
             let cancelled = false
             const load = async () => {
+              if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+                return
+              }
               try {
-                const res = await fetch('dsh-gemini/status', { credentials: 'same-origin', cache: 'no-store' })
-                if (!res.ok) return
+                const res = await fetch('/dsh-gemini/status', { credentials: 'same-origin', cache: 'no-store' })
+                if (!res.ok) {
+                  if (!cancelled && res.status !== 401) {
+                    setStatus(prev => (prev ? { ...prev, online: false, phase: 'offline' } : prev))
+                  }
+                  return
+                }
                 const json = await res.json()
                 if (!cancelled) setStatus(json)
               } catch {
-                // Keep quiet when offline or unauthorized.
+                if (!cancelled) {
+                  setStatus(prev => (prev ? { ...prev, online: false, phase: 'offline' } : prev))
+                }
               }
             }
             void load()
@@ -167,10 +184,16 @@ window.__ModuleLoader__.load({
             }
             window.addEventListener('keydown', onKeyDown)
             window.addEventListener('pointerdown', onPointerDown)
+            if (typeof document !== 'undefined') {
+              document.addEventListener('click', onPointerDown, true)
+            }
             window.addEventListener('resize', updatePosition)
             return () => {
               window.removeEventListener('keydown', onKeyDown)
               window.removeEventListener('pointerdown', onPointerDown)
+              if (typeof document !== 'undefined') {
+                document.removeEventListener('click', onPointerDown, true)
+              }
               window.removeEventListener('resize', updatePosition)
             }
           }, [open])
@@ -272,7 +295,7 @@ window.__ModuleLoader__.load({
 
           return h(
             'span',
-            { className: 'dsh-gemini-dock-anchor' },
+            { className: 'dsh-gemini-dock-anchor', 'data-composer-stat': 'dsh-gemini-status' },
             h('style', null, STYLES),
             h(
               'button',

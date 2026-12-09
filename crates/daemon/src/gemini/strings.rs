@@ -158,6 +158,7 @@ impl GeminiStrings {
             let mut m = HashMap::new();
             let dir = resources(app).join(format!("{lang}.lproj"));
             load_table(&dir.join("App.strings"), &mut m);
+            load_table(&dir.join("Shared.strings"), &mut m);
             if let Some(v) = m.get(key) {
                 if observed.iter().any(|o| o == v) {
                     return GeminiStrings::load(app, &lang);

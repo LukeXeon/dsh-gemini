@@ -26,15 +26,21 @@ fi
 if ! "$APP_BIN" ctl health >/dev/null 2>&1; then
   echo "[dsh-gemini] Activating ${LABEL} via launchd..."
   launchctl kickstart "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || open -g -j -a "$APP_PATH" --args --background
+  daemon_ready=0
   for _ in $(seq 1 40); do
     if "$APP_BIN" ctl health >/dev/null 2>&1; then
+      daemon_ready=1
       break
     fi
     sleep 0.3
   done
+  if [[ "$daemon_ready" -eq 0 ]]; then
+    echo "[dsh-gemini] WARNING: XPC daemon health check did not respond within 12s; plugin will retry on demand." >&2
+  fi
 fi
 
 if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+  # shellcheck disable=SC1091
   source "$HOME/.nvm/nvm.sh"
   nvm use 24 >/dev/null 2>&1 || true
 fi

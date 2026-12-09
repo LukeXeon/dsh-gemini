@@ -10,8 +10,21 @@ fn to_napi_err(err: XpcError) -> Error {
     Error::from_reason(err.to_string())
 }
 
-fn is_idempotent_read(method: &str) -> bool {
-    matches!(method, "health" | "dashboard" | "models" | "chats_list")
+fn is_idempotent_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "health"
+            | "dashboard"
+            | "models"
+            | "chats_list"
+            | "telemetry"
+            | "telemetry_reset"
+            | "mcp_register"
+            | "stop_turn"
+            | "chat_stop"
+            | "window_set"
+            | "panel_show"
+    )
 }
 
 #[napi]
@@ -74,6 +87,7 @@ pub struct NativeXpcStream {
     initial_reply: String,
     stream: Arc<Mutex<Option<XpcStream>>>,
     close_tx: watch::Sender<bool>,
+    raw_cancel: watch::Sender<bool>,
 }
 
 #[napi]
@@ -91,12 +105,29 @@ impl NativeXpcStream {
             return Ok(None);
         }
 
-        let mut guard = self.stream.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            res = close_rx.changed() => {
+                if res.is_err() || *close_rx.borrow() {
+                    let _ = self.raw_cancel.send(true);
+                    return Ok(None);
+                }
+                self.stream.lock().await
+            }
+            g = self.stream.lock() => g,
+        };
+        if *close_rx.borrow() {
+            if let Some(s) = guard.take() {
+                s.close();
+            }
+            return Ok(None);
+        }
         let Some(stream) = guard.as_mut() else {
             return Ok(None);
         };
 
         let next = tokio::select! {
+            biased;
             _ = close_rx.changed() => {
                 stream.close();
                 None
@@ -124,6 +155,7 @@ impl NativeXpcStream {
     /// Immediately closes the reverse XPC endpoint, signalling cancellation to the daemon.
     #[napi]
     pub fn close(&self) {
+        let _ = self.raw_cancel.send(true);
         let _ = self.close_tx.send(true);
         if let Ok(mut guard) = self.stream.try_lock() {
             if let Some(stream) = guard.take() {
@@ -163,10 +195,15 @@ impl NativeXpcClient {
         self.client.lock().clone()
     }
 
-    fn reconnect(&self) -> Result<XpcClient> {
-        let fresh = XpcClient::connect_mach_service(&self.service_name).map_err(to_napi_err)?;
+    /// Replaces `failed` with a fresh MachService connection only if no concurrent task has
+    /// already swapped in a newer connection.
+    fn reconnect_if_same(&self, failed: &XpcClient) -> Result<XpcClient> {
         let mut guard = self.client.lock();
-        guard.cancel();
+        if !guard.same_conn(failed) {
+            return Ok(guard.clone());
+        }
+        let fresh = XpcClient::connect_mach_service(&self.service_name).map_err(to_napi_err)?;
+        failed.cancel();
         *guard = fresh.clone();
         Ok(fresh)
     }
@@ -181,26 +218,28 @@ impl NativeXpcClient {
         let timeout = timeout_ms.map(|ms| Duration::from_millis(u64::from(ms)));
         let payload = payload_json.into_bytes();
 
-        let first = self
-            .current_client()
-            .request(&method, &payload, timeout)
-            .await;
+        let used = self.current_client();
+        let first = used.request(&method, &payload, timeout).await;
 
         let bytes = match first {
             Ok(b) => b,
-            Err(XpcError::Interrupted(_)) if is_idempotent_read(&method) => {
+            Err(XpcError::Interrupted(_)) if is_idempotent_rpc(&method) => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 self.current_client()
                     .request(&method, &payload, timeout)
                     .await
                     .map_err(to_napi_err)?
             }
-            Err(XpcError::Invalid(_)) if is_idempotent_read(&method) => {
-                let fresh = self.reconnect()?;
+            Err(XpcError::Invalid(_)) if is_idempotent_rpc(&method) => {
+                let fresh = self.reconnect_if_same(&used)?;
                 fresh
                     .request(&method, &payload, timeout)
                     .await
                     .map_err(to_napi_err)?
+            }
+            Err(err @ XpcError::Invalid(_)) => {
+                let _ = self.reconnect_if_same(&used);
+                return Err(to_napi_err(err));
             }
             Err(err) => return Err(to_napi_err(err)),
         };
@@ -219,14 +258,26 @@ impl NativeXpcClient {
         let timeout = timeout_ms.map(|ms| Duration::from_millis(u64::from(ms)));
         let payload = payload_json.into_bytes();
 
-        let opened = match self
-            .current_client()
-            .open_stream(&method, &payload, timeout)
-            .await
-        {
+        let used = self.current_client();
+        let opened = match used.open_stream(&method, &payload, timeout).await {
             Ok(s) => s,
+            Err(XpcError::Interrupted(_)) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let retry_conn = self.current_client();
+                match retry_conn.open_stream(&method, &payload, timeout).await {
+                    Ok(s) => s,
+                    Err(XpcError::Invalid(_)) => {
+                        let fresh = self.reconnect_if_same(&retry_conn)?;
+                        fresh
+                            .open_stream(&method, &payload, timeout)
+                            .await
+                            .map_err(to_napi_err)?
+                    }
+                    Err(err) => return Err(to_napi_err(err)),
+                }
+            }
             Err(XpcError::Invalid(_)) => {
-                let fresh = self.reconnect()?;
+                let fresh = self.reconnect_if_same(&used)?;
                 fresh
                     .open_stream(&method, &payload, timeout)
                     .await
@@ -238,11 +289,13 @@ impl NativeXpcClient {
         let initial_reply = String::from_utf8(opened.initial_reply.clone())
             .map_err(|e| Error::from_reason(format!("invalid UTF-8 in stream reply: {e}")))?;
         let (close_tx, _close_rx) = watch::channel(false);
+        let raw_cancel = opened.cancel_sender();
 
         Ok(NativeXpcStream {
             initial_reply,
             stream: Arc::new(Mutex::new(Some(opened))),
             close_tx,
+            raw_cancel,
         })
     }
 

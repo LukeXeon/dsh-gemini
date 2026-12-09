@@ -11,6 +11,7 @@ import { createHttpBackedXpcTransport } from './helpers.mjs'
 test('Aborted turn after daemon started reuses chatId and does not re-concatenate the aborted message', async () => {
   const requests = []
   let mode = 'hang-after-started'
+  let onStartedWritten = null
 
   const mockDaemon = createServer(async (req, res) => {
     let body = ''
@@ -23,6 +24,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       if (mode === 'hang-after-started') {
         res.write(`data: ${JSON.stringify({ type: 'started', chatId: cid, turnId: requests.length })}\n\n`)
+        onStartedWritten?.()
         req.on('close', () => res.end())
         return
       }
@@ -51,7 +53,10 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
     // Case 1: First turn delivered to Gemini (`started` received), then aborted before any output.
     const ac1 = new AbortController()
     const chunks1 = []
-    setTimeout(() => ac1.abort(), 50)
+    onStartedWritten = () => {
+      onStartedWritten = null
+      setTimeout(() => ac1.abort(), 25)
+    }
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
       model: 'Hydrogen',
@@ -498,7 +503,8 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     assert.equal(classifyGeminiFailureCode('Too many requests (rate limit)'), 'RATE_LIMIT')
     assert.equal(classifyGeminiFailureCode('Context window exceeded'), 'CONTEXT_WINDOW_EXCEEDED')
     assert.equal(classifyGeminiFailureCode('等待响应超时'), 'TIMEOUT')
-    assert.equal(classifyGeminiFailureCode('未知内部异常'), 'PROVIDER_ERROR')
+    assert.equal(classifyGeminiFailureCode('与守护进程 XPC 连接已断开'), 'TRANSPORT')
+    assert.equal(classifyGeminiFailureCode('未知内部异常'), 'SERVER')
 
     nextError = '当前任务模式额度已用完'
     const errChunks = []

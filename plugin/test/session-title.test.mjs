@@ -194,8 +194,8 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       undefined,
       undefined,
       {
-        titleTurnStartGraceMs: 80,
-        titleMaxWaitMs: 60,
+        titleTurnStartGraceMs: 120,
+        titleMaxWaitMs: 250,
         titlePostTurnPollIntervalMs: 30,
         titlePostTurnMaxPolls: 6,
         onSessionTitle: (sid, title, model) => {

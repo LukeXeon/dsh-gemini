@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,29 +31,30 @@ const FINISHED_STABILIZATION_WINDOW: Duration = Duration::from_millis(650);
 const MAX_CONCURRENT_ACTIVE_TURNS: usize = 12;
 const MAX_RETAINED_TURN_CONTROLS: usize = 256;
 
-struct ActiveTurn {
-    tx: mpsc::UnboundedSender<StreamEvent>,
-    chat_id: String,
-    last_chat_title: Option<String>,
-    last_markdown: String,
-    idle_since: Option<Instant>,
-    finished_since: Option<Instant>,
-    user_seen: bool,
-    started_at: Instant,
+pub(super) struct ActiveTurn {
+    pub(super) tx: mpsc::UnboundedSender<StreamEvent>,
+    pub(super) chat_id: String,
+    pub(super) last_chat_title: Option<String>,
+    pub(super) last_markdown: String,
+    pub(super) last_obs_fingerprint: u64,
+    pub(super) idle_since: Option<Instant>,
+    pub(super) finished_since: Option<Instant>,
+    pub(super) user_seen: bool,
+    pub(super) started_at: Instant,
 }
 
-struct TurnControl {
-    cancel: Arc<AtomicBool>,
-    submitted: AtomicBool,
-    finished_normally: AtomicBool,
-    stopped_once: AtomicBool,
-    chat_id: Mutex<Option<String>>,
-    settled_tx: watch::Sender<Option<Result<SendTurnOutcome, String>>>,
-    settled_rx: watch::Receiver<Option<Result<SendTurnOutcome, String>>>,
+pub(super) struct TurnControl {
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) submitted: AtomicBool,
+    pub(super) finished_normally: AtomicBool,
+    pub(super) stopped_once: AtomicBool,
+    pub(super) chat_id: Mutex<Option<String>>,
+    pub(super) settled_tx: watch::Sender<Option<Result<SendTurnOutcome, String>>>,
+    pub(super) settled_rx: watch::Receiver<Option<Result<SendTurnOutcome, String>>>,
 }
 
 impl TurnControl {
-    fn new(initial_chat_id: Option<String>) -> Arc<Self> {
+    pub(super) fn new(initial_chat_id: Option<String>) -> Arc<Self> {
         let (settled_tx, settled_rx) = watch::channel(None);
         Arc::new(Self {
             cancel: Arc::new(AtomicBool::new(false)),
@@ -65,7 +67,7 @@ impl TurnControl {
         })
     }
 
-    async fn wait_send_settled(&self) -> Result<SendTurnOutcome, String> {
+    pub(super) async fn wait_send_settled(&self) -> Result<SendTurnOutcome, String> {
         let mut rx = self.settled_rx.clone();
         loop {
             if let Some(res) = rx.borrow().clone() {
@@ -84,27 +86,42 @@ impl TurnControl {
 
 struct IdleCheck {
     running: bool,
-    user_seen: bool,
+    pub(super) user_seen: bool,
     waiting_input: bool,
     has_card: bool,
+    mcp_in_flight: bool,
     has_row: bool,
     has_markdown: bool,
     started_elapsed: Duration,
     idle_elapsed: Option<Duration>,
 }
 
+fn compute_obs_fingerprint(
+    md: &str,
+    summary: Option<&str>,
+    heading: Option<&str>,
+    steps: &[String],
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    md.hash(&mut h);
+    summary.hash(&mut h);
+    heading.hash(&mut h);
+    steps.hash(&mut h);
+    h.finish()
+}
+
 /// Determines whether an active turn without an explicit `finished` marker should
 /// be closed by the idle fallback. Never triggers while Gemini is running, waiting for
 /// user/MCP input, or showing a confirmation card.
 fn should_complete_on_idle(c: IdleCheck) -> bool {
-    if c.running || !c.user_seen || c.waiting_input || c.has_card {
+    if c.running || !c.user_seen || c.waiting_input || c.has_card || c.mcp_in_flight {
         return false;
     }
     let Some(idle) = c.idle_elapsed else {
         return false;
     };
-    if c.has_row {
-        c.has_markdown && c.started_elapsed > MIN_TURN_AGE_WITH_ROW && idle > IDLE_FALLBACK_WITH_ROW
+    if c.has_row && c.has_markdown {
+        c.started_elapsed > MIN_TURN_AGE_WITH_ROW && idle > IDLE_FALLBACK_WITH_ROW
     } else {
         c.started_elapsed > MIN_TURN_AGE_WITHOUT_ROW && idle > IDLE_FALLBACK_WITHOUT_ROW
     }
@@ -168,18 +185,24 @@ impl AppState {
         }
     }
 
-    fn register_turn_control(
+    pub(super) fn register_turn_control(
         &self,
         turn_id: i64,
         initial_chat_id: Option<String>,
     ) -> Arc<TurnControl> {
         let ctrl = TurnControl::new(initial_chat_id);
+        let active_ids: std::collections::HashSet<i64> =
+            self.active_turns.lock().keys().copied().collect();
         let mut controls = self.turn_controls.lock();
         let mut order = self.turn_control_order.lock();
         if controls.contains_key(&turn_id) {
             order.retain(|id| *id != turn_id);
         } else if controls.len() >= MAX_RETAINED_TURN_CONTROLS {
-            if let Some(evicted) = order.pop_front() {
+            if let Some(pos) = order.iter().position(|id| !active_ids.contains(id)) {
+                if let Some(evicted) = order.remove(pos) {
+                    controls.remove(&evicted);
+                }
+            } else if let Some(evicted) = order.pop_front() {
                 controls.remove(&evicted);
             }
         }
@@ -188,13 +211,23 @@ impl AppState {
         ctrl
     }
 
-    fn mark_turn_finished(&self, turn_id: i64, was_stopped: bool) {
+    pub(super) fn mark_turn_finished(&self, turn_id: i64, was_stopped: bool) {
         if let Some(ctrl) = self.turn_controls.lock().get(&turn_id) {
             ctrl.finished_normally.store(true, Ordering::Release);
             if was_stopped {
+                ctrl.cancel.store(true, Ordering::Release);
                 ctrl.stopped_once.store(true, Ordering::Release);
             }
         }
+    }
+
+    pub(super) fn has_in_flight_mcp_calls(&self) -> bool {
+        self.telemetry
+            .lock()
+            .get("mcp")
+            .and_then(|m| m.get("inFlightCalls"))
+            .and_then(|v| v.as_u64())
+            .is_some_and(|n| n > 0)
     }
 
     pub fn current_reset_epoch(&self) -> u64 {
@@ -264,6 +297,34 @@ impl AppState {
         Ok(removed_turns)
     }
 
+    pub async fn delete_chat_by_id(&self, chat_id: &str) -> Result<(), String> {
+        let removed_turns: Vec<i64> = {
+            let mut map = self.active_turns.lock();
+            let ids: Vec<i64> = map
+                .iter()
+                .filter(|(_, a)| a.chat_id == chat_id)
+                .map(|(k, _)| *k)
+                .collect();
+            for id in &ids {
+                if let Some(a) = map.remove(id) {
+                    let _ = a.tx.send(StreamEvent::Done {
+                        chat_id: chat_id.to_string(),
+                        turn_id: *id,
+                        chat_title: a.last_chat_title,
+                        reason: "stopped".into(),
+                        markdown: a.last_markdown,
+                    });
+                }
+            }
+            ids
+        };
+        for id in &removed_turns {
+            self.mark_turn_finished(*id, true);
+        }
+        self.gemini.unwatch(chat_id, None);
+        self.gemini.delete_chat(chat_id).await
+    }
+
     /// Cancels an in-flight or streaming turn by `turn_id`, waiting until any ongoing UI send /
     /// first-message sidebar `chat_id` harvest and `Stop` click have settled on the worker thread.
     pub async fn stop_turn_by_id(&self, turn_id: i64) -> Result<SendTurnOutcome, String> {
@@ -291,7 +352,14 @@ impl AppState {
         };
 
         ctrl.cancel.store(true, Ordering::Release);
-        let send_outcome = ctrl.wait_send_settled().await?;
+        let send_outcome = match ctrl.wait_send_settled().await {
+            Ok(outcome) => outcome,
+            Err(_) => SendTurnOutcome {
+                submitted: ctrl.submitted.load(Ordering::Acquire),
+                chat_id: ctrl.chat_id.lock().clone(),
+                stopped: true,
+            },
+        };
         let resolved_cid = send_outcome
             .chat_id
             .clone()
@@ -303,9 +371,22 @@ impl AppState {
             if let Some(ref cid) = resolved_cid {
                 let need_stop =
                     !send_outcome.stopped && !ctrl.stopped_once.swap(true, Ordering::AcqRel);
-                let still_active = self.active_turns.lock().contains_key(&turn_id);
-                if need_stop || still_active {
-                    let _ = self.stop_chat_by_id(cid).await;
+                let removed_active = self.active_turns.lock().remove(&turn_id);
+                if let Some(a) = removed_active {
+                    let _ = a.tx.send(StreamEvent::Done {
+                        chat_id: cid.clone(),
+                        turn_id,
+                        chat_title: a.last_chat_title,
+                        reason: "stopped".into(),
+                        markdown: a.last_markdown,
+                    });
+                    self.mark_turn_finished(turn_id, true);
+                    self.gemini.unwatch(cid, Some(turn_id));
+                    let _ = self.gemini.stop_if_turn(cid, Some(turn_id)).await;
+                } else if need_stop {
+                    self.mark_turn_finished(turn_id, true);
+                    self.gemini.unwatch(cid, Some(turn_id));
+                    let _ = self.gemini.stop_if_turn(cid, Some(turn_id)).await;
                 }
             }
         }
@@ -319,6 +400,15 @@ impl AppState {
 
     pub fn has_registered_mcp_peer(&self, peer_id: u64) -> bool {
         self.active_mcp_peer.lock().is_some_and(|p| p == peer_id)
+            && self.last_mcp_reg.lock().is_some()
+    }
+
+    pub fn has_any_registered_mcp_peer(&self) -> bool {
+        self.active_mcp_peer.lock().is_some() && self.last_mcp_reg.lock().is_some()
+    }
+
+    pub fn has_other_registered_mcp_peer(&self, peer_id: u64) -> bool {
+        self.active_mcp_peer.lock().is_some_and(|p| p != peer_id)
             && self.last_mcp_reg.lock().is_some()
     }
 
@@ -346,6 +436,17 @@ impl AppState {
         req: RegisterMcpRequest,
         peer_id: Option<u64>,
     ) -> Result<RegisterMcpResponse, String> {
+        if let Some(pid) = peer_id {
+            if self.has_other_registered_mcp_peer(pid) {
+                log::debug!(
+                    "ignoring competing MCP registration from XPC peer #{pid}; lease already held"
+                );
+                return Ok(RegisterMcpResponse {
+                    changed: false,
+                    restarted: false,
+                });
+            }
+        }
         let name = req
             .server_name
             .as_deref()
@@ -392,11 +493,12 @@ impl AppState {
                 }
             }
             DriverEvent::DriverReset { reason } => {
-                let drained: Vec<ActiveTurn> = {
+                let drained: Vec<(i64, ActiveTurn)> = {
                     let mut map = self.active_turns.lock();
-                    map.drain().map(|(_, v)| v).collect()
+                    map.drain().collect()
                 };
-                for active in drained {
+                for (tid, active) in drained {
+                    self.mark_turn_finished(tid, true);
                     let _ = active.tx.send(StreamEvent::Error {
                         message: reason.clone(),
                     });
@@ -414,6 +516,8 @@ impl AppState {
                 let mut done_chat: Option<String> = None;
                 let mut done_was_stopped = false;
                 let mut disconnected_chat: Option<String> = None;
+                let mut orphan_watch_chat: Option<String> = None;
+                let mcp_in_flight = self.has_in_flight_mcp_calls();
                 {
                     let mut map = self.active_turns.lock();
                     if let Some(active) = map.get_mut(&turn_id) {
@@ -449,6 +553,17 @@ impl AppState {
                             let md_changed = !md.is_empty() && md != active.last_markdown;
                             if !md.is_empty() {
                                 active.last_markdown = md.clone();
+                            }
+                            let fp = compute_obs_fingerprint(
+                                &md,
+                                r.summary.as_deref(),
+                                r.heading.as_deref(),
+                                &r.steps,
+                            );
+                            let obs_changed = fp != active.last_obs_fingerprint;
+                            active.last_obs_fingerprint = fp;
+                            if obs_changed {
+                                active.idle_since = None;
                             }
                             let card = r.card.map(|c| ConfirmCardEvent {
                                 key: c.key(),
@@ -524,6 +639,7 @@ impl AppState {
                                 && active.user_seen
                                 && !waiting_input
                                 && !has_card
+                                && !mcp_in_flight
                                 && active.started_at.elapsed() > MIN_TURN_AGE_WITH_ROW
                             {
                                 active.finished_since = None;
@@ -533,6 +649,7 @@ impl AppState {
                                     user_seen: active.user_seen,
                                     waiting_input,
                                     has_card,
+                                    mcp_in_flight,
                                     has_row: true,
                                     has_markdown: !active.last_markdown.is_empty(),
                                     started_elapsed: active.started_at.elapsed(),
@@ -559,6 +676,7 @@ impl AppState {
                             }
                         } else if !running
                             && active.user_seen
+                            && !mcp_in_flight
                             && active.started_at.elapsed() > MIN_TURN_AGE_WITHOUT_ROW
                         {
                             active.finished_since = None;
@@ -568,6 +686,7 @@ impl AppState {
                                 user_seen: active.user_seen,
                                 waiting_input: false,
                                 has_card: false,
+                                mcp_in_flight,
                                 has_row: false,
                                 has_markdown: !active.last_markdown.is_empty(),
                                 started_elapsed: active.started_at.elapsed(),
@@ -592,7 +711,12 @@ impl AppState {
                         } else {
                             active.idle_since = None;
                         }
+                    } else {
+                        orphan_watch_chat = Some(chat_id.clone());
                     }
+                }
+                if let Some(cid) = orphan_watch_chat {
+                    self.gemini.unwatch(&cid, Some(turn_id));
                 }
                 if let Some(cid) = done_chat.or(disconnected_chat) {
                     self.mark_turn_finished(turn_id, done_was_stopped);
@@ -604,884 +728,8 @@ impl AppState {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TurnIdRequest {
-    turn_id: i64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChatIdRequest {
-    chat_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChatPressCardRequest {
-    chat_id: String,
-    card_key: String,
-    button_id: String,
-}
-
-fn parse_payload<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
-    serde_json::from_slice(bytes).map_err(|e| format!("invalid request payload: {e}"))
-}
-
-fn encode_json<T: serde::Serialize>(val: &T) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(val).map_err(|e| format!("failed to serialize response: {e}"))
-}
-
-pub fn xpc_handler(state: Arc<AppState>) -> XpcRequestHandler {
-    Arc::new(move |req: XpcRequest| {
-        let st = state.clone();
-        Box::pin(async move { dispatch_xpc_request(st, req).await })
-    })
-}
-
-pub fn xpc_disconnect_hook(state: Arc<AppState>) -> PeerDisconnectHook {
-    Arc::new(move |peer_id: u64| {
-        state.on_xpc_peer_disconnect(peer_id);
-    })
-}
-
-async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<u8>, String> {
-    match req.method.as_str() {
-        "health" => {
-            let status = st.status.lock().clone();
-            encode_json(&status)
-        }
-        "dashboard" => {
-            let status = st.status.lock().clone();
-            let telemetry = st.telemetry.lock().clone();
-            encode_json(&json!({
-                "status": status,
-                "telemetry": telemetry,
-                "resetEpoch": st.current_reset_epoch(),
-            }))
-        }
-        "telemetry" => {
-            let payload: serde_json::Value = parse_payload(&req.payload)?;
-            let reset_epoch = st.ingest_telemetry(payload);
-            let mcp_peer_registered = st.has_registered_mcp_peer(req.peer_id);
-            encode_json(&json!({
-                "ok": true,
-                "resetEpoch": reset_epoch,
-                "mcpPeerRegistered": mcp_peer_registered,
-            }))
-        }
-        "telemetry_reset" => {
-            let reset_epoch = st.reset_token_usage();
-            encode_json(&json!({ "ok": true, "resetEpoch": reset_epoch }))
-        }
-        "models" => {
-            let s = st.status.lock().clone();
-            encode_json(&json!({
-                "phase": s.phase,
-                "models": s.models,
-                "currentModel": s.current_model,
-                "modelsSyncedAtMs": s.models_synced_at_ms,
-            }))
-        }
-        "models_refresh" => {
-            let models = st.gemini.refresh_models().await?;
-            encode_json(&json!({ "models": models }))
-        }
-        "models_select" => {
-            let body: SelectModelRequest = parse_payload(&req.payload)?;
-            let chosen = st.gemini.select_model(&body.model).await?;
-            encode_json(&json!({ "ok": true, "currentModel": chosen }))
-        }
-        "send_turn" => {
-            let body: SendTurnRequest = parse_payload(&req.payload)?;
-            let stream = req
-                .stream
-                .ok_or_else(|| "send_turn requires a reverse XPC stream endpoint".to_string())?;
-            let turn_id = start_turn_stream(st, body, stream);
-            encode_json(&json!({ "ok": true, "turnId": turn_id }))
-        }
-        "stop_turn" => {
-            let body: TurnIdRequest = parse_payload(&req.payload)?;
-            let outcome = st.stop_turn_by_id(body.turn_id).await?;
-            encode_json(&json!({
-                "ok": true,
-                "submitted": outcome.submitted,
-                "chatId": outcome.chat_id,
-                "stopped": outcome.stopped,
-            }))
-        }
-        "chats_list" => {
-            let chats = st.gemini.list_chats().await?;
-            encode_json(&json!({ "chats": chats }))
-        }
-        "chats_cleanup" => {
-            let deleted = st.gemini.cleanup_inactive_chats().await?;
-            encode_json(&json!({ "ok": true, "deleted": deleted }))
-        }
-        "chat_stop" => {
-            let body: ChatIdRequest = parse_payload(&req.payload)?;
-            let removed_turns = st.stop_chat_by_id(&body.chat_id).await?;
-            encode_json(&json!({ "ok": true, "stoppedTurns": removed_turns }))
-        }
-        "chat_press_card" => {
-            let body: ChatPressCardRequest = parse_payload(&req.payload)?;
-            st.gemini
-                .press_card(&body.chat_id, &body.card_key, &body.button_id)
-                .await?;
-            encode_json(&json!({ "ok": true }))
-        }
-        "chat_delete" => {
-            let body: ChatIdRequest = parse_payload(&req.payload)?;
-            st.gemini.unwatch(&body.chat_id, None);
-            st.gemini.delete_chat(&body.chat_id).await?;
-            encode_json(&json!({ "ok": true }))
-        }
-        "window_set" => {
-            let body: WindowRequest = parse_payload(&req.payload)?;
-            st.gemini.show_window(body.show);
-            encode_json(&json!({ "ok": true }))
-        }
-        "panel_show" => {
-            st.trigger_show_panel();
-            encode_json(&json!({ "ok": true }))
-        }
-        "restart_gemini" => {
-            st.gemini.restart();
-            encode_json(&json!({ "ok": true }))
-        }
-        "selftest" => {
-            let items = st.gemini.selftest().await;
-            encode_json(&json!({ "items": items }))
-        }
-        "accessibility_open" => {
-            crate::ax_guide::open_system_settings_accessibility()?;
-            crate::ax_guide::show_async();
-            encode_json(&json!({ "ok": true }))
-        }
-        "mcp_register" => {
-            let body: RegisterMcpRequest = parse_payload(&req.payload)?;
-            let resp = st.apply_mcp_registration(body, Some(req.peer_id))?;
-            encode_json(&resp)
-        }
-        "mcp_repair" => {
-            let resp = st.repair_mcp_registration()?;
-            encode_json(&resp)
-        }
-        other => Err(format!("unknown XPC method: {other}")),
-    }
-}
-
-fn spawn_xpc_stream_pump(mut rx: mpsc::UnboundedReceiver<StreamEvent>, stream: XpcStreamSender) {
-    tokio::spawn(async move {
-        let mut seq: u64 = 0;
-        loop {
-            tokio::select! {
-                _ = stream.closed() => {
-                    // Client disconnected or crashed; dropping `rx` triggers `tx_disconnect.closed().await`.
-                    break;
-                }
-                maybe_ev = rx.recv() => {
-                    let Some(ev) = maybe_ev else {
-                        stream.finish();
-                        break;
-                    };
-                    let is_terminal = matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error { .. });
-                    seq += 1;
-                    if let Ok(bytes) = serde_json::to_vec(&ev) {
-                        if !stream.send_event(seq, &bytes) {
-                            break;
-                        }
-                    }
-                    if is_terminal {
-                        stream.finish();
-                        break;
-                    }
-                }
-            }
-        }
-        drop(rx);
-    });
-}
-
-fn start_turn_stream(st: Arc<AppState>, req: SendTurnRequest, stream: XpcStreamSender) -> i64 {
-    let turn_id = req
-        .turn_id
-        .unwrap_or_else(|| st.next_turn_id.fetch_add(1, Ordering::Relaxed));
-    let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
-    let reject_msg: Option<String> = {
-        let mut map = st.active_turns.lock();
-        if map.contains_key(&turn_id) {
-            Some(format!("重复的 turn_id（{turn_id}），该轮对话已在执行中"))
-        } else {
-            let at_cap = map.len() >= MAX_CONCURRENT_ACTIVE_TURNS
-                && req
-                    .chat_id
-                    .as_deref()
-                    .is_none_or(|cid| !map.values().any(|a| a.chat_id == cid));
-            if at_cap {
-                Some(format!(
-                    "当前活跃对话已达并发上限（{MAX_CONCURRENT_ACTIVE_TURNS}），请等待部分对话结束后再试"
-                ))
-            } else {
-                map.insert(
-                    turn_id,
-                    ActiveTurn {
-                        tx: tx.clone(),
-                        chat_id: req.chat_id.clone().unwrap_or_default(),
-                        last_chat_title: None,
-                        last_markdown: String::new(),
-                        idle_since: None,
-                        finished_since: None,
-                        user_seen: false,
-                        started_at: Instant::now(),
-                    },
-                );
-                None
-            }
-        }
-    };
-    if let Some(message) = reject_msg {
-        let _ = tx.send(StreamEvent::Error { message });
-        drop(tx);
-        spawn_xpc_stream_pump(rx, stream);
-        return turn_id;
-    }
-
-    let ctrl = st.register_turn_control(turn_id, req.chat_id.clone());
-    let st_clone = st.clone();
-
-    let st_disconnect = st.clone();
-    let tx_disconnect = tx.clone();
-    let ctrl_disconnect = ctrl.clone();
-    tokio::spawn(async move {
-        tx_disconnect.closed().await;
-        ctrl_disconnect.cancel.store(true, Ordering::Release);
-        let orphaned_chat = st_disconnect
-            .active_turns
-            .lock()
-            .remove(&turn_id)
-            .map(|a| a.chat_id)
-            .filter(|c| !c.is_empty());
-        if let Some(cid) = orphaned_chat {
-            st_disconnect.gemini.unwatch(&cid, Some(turn_id));
-            if !ctrl_disconnect.finished_normally.load(Ordering::Acquire)
-                && !ctrl_disconnect.stopped_once.swap(true, Ordering::AcqRel)
-            {
-                let _ = st_disconnect.gemini.stop(&cid).await;
-            }
-        }
-    });
-
-    let (submitted_tx, submitted_rx) = oneshot::channel::<Option<String>>();
-    let tx_submitted = tx.clone();
-    let ctrl_submitted = ctrl.clone();
-    tokio::spawn(async move {
-        if let Ok(maybe_cid) = submitted_rx.await {
-            ctrl_submitted.submitted.store(true, Ordering::Release);
-            if let Some(ref cid) = maybe_cid {
-                *ctrl_submitted.chat_id.lock() = Some(cid.clone());
-            }
-            let _ = tx_submitted.send(StreamEvent::Submitted {
-                turn_id,
-                chat_id: maybe_cid,
-            });
-        }
-    });
-
-    tokio::spawn(async move {
-        if tx.is_closed() {
-            ctrl.cancel.store(true, Ordering::Release);
-            st_clone.active_turns.lock().remove(&turn_id);
-            let _ = ctrl.settled_tx.send(Some(Ok(SendTurnOutcome {
-                submitted: false,
-                chat_id: req.chat_id,
-                stopped: true,
-            })));
-            return;
-        }
-        let images: Vec<PathBuf> = req.images.into_iter().map(PathBuf::from).collect();
-        match st_clone
-            .gemini
-            .send_turn(SendTurnParams {
-                turn_id,
-                chat_id: req.chat_id,
-                text: req.text,
-                images,
-                model: req.model,
-                cancel: ctrl.cancel.clone(),
-                submitted_tx: Some(submitted_tx),
-            })
-            .await
-        {
-            Ok(mut outcome) => {
-                if outcome.submitted {
-                    ctrl.submitted.store(true, Ordering::Release);
-                }
-                if let Some(ref cid) = outcome.chat_id {
-                    *ctrl.chat_id.lock() = Some(cid.clone());
-                }
-
-                if outcome.submitted
-                    && !outcome.stopped
-                    && (ctrl.cancel.load(Ordering::Acquire) || tx.is_closed())
-                {
-                    st_clone.active_turns.lock().remove(&turn_id);
-                    if let Some(ref cid) = outcome.chat_id {
-                        st_clone.gemini.unwatch(cid, Some(turn_id));
-                        if !ctrl.stopped_once.swap(true, Ordering::AcqRel) {
-                            let _ = st_clone.gemini.stop(cid).await;
-                        }
-                    }
-                    outcome.stopped = true;
-                    let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
-                    return;
-                }
-
-                if !outcome.submitted || outcome.stopped {
-                    st_clone.active_turns.lock().remove(&turn_id);
-                    let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
-                    return;
-                }
-
-                let chat_id = outcome.chat_id.clone().unwrap_or_default();
-                if let Some(active) = st_clone.active_turns.lock().get_mut(&turn_id) {
-                    active.chat_id = chat_id.clone();
-                }
-                let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
-                if tx
-                    .send(StreamEvent::Started {
-                        chat_id: chat_id.clone(),
-                        turn_id,
-                    })
-                    .is_err()
-                {
-                    st_clone.active_turns.lock().remove(&turn_id);
-                    if !chat_id.is_empty() {
-                        st_clone.gemini.unwatch(&chat_id, Some(turn_id));
-                        if !ctrl.stopped_once.swap(true, Ordering::AcqRel) {
-                            let _ = st_clone.gemini.stop(&chat_id).await;
-                        }
-                    }
-                }
-            }
-            Err(message) => {
-                st_clone.active_turns.lock().remove(&turn_id);
-                let _ = ctrl.settled_tx.send(Some(Err(message.clone())));
-                let _ = tx.send(StreamEvent::Error { message });
-            }
-        }
-    });
-
-    spawn_xpc_stream_pump(rx, stream);
-    turn_id
-}
+mod routes;
+pub use routes::{xpc_disconnect_hook, xpc_handler};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use dsh_gemini_xpc::{XpcClient, XpcServer};
-
-    #[test]
-    fn idle_fallback_does_not_fire_while_waiting_input_or_showing_card() {
-        assert!(!should_complete_on_idle(IdleCheck {
-            running: false,
-            user_seen: true,
-            waiting_input: true,
-            has_card: false,
-            has_row: true,
-            has_markdown: true,
-            started_elapsed: Duration::from_secs(30),
-            idle_elapsed: Some(Duration::from_secs(30)),
-        }));
-        assert!(!should_complete_on_idle(IdleCheck {
-            running: false,
-            user_seen: true,
-            waiting_input: false,
-            has_card: true,
-            has_row: true,
-            has_markdown: true,
-            started_elapsed: Duration::from_secs(30),
-            idle_elapsed: Some(Duration::from_secs(30)),
-        }));
-    }
-
-    #[test]
-    fn idle_fallback_tolerates_transient_mcp_gaps_and_fires_after_threshold() {
-        assert!(!should_complete_on_idle(IdleCheck {
-            running: false,
-            user_seen: true,
-            waiting_input: false,
-            has_card: false,
-            has_row: true,
-            has_markdown: true,
-            started_elapsed: Duration::from_secs(10),
-            idle_elapsed: Some(Duration::from_secs(4)),
-        }));
-        assert!(should_complete_on_idle(IdleCheck {
-            running: false,
-            user_seen: true,
-            waiting_input: false,
-            has_card: false,
-            has_row: true,
-            has_markdown: true,
-            started_elapsed: Duration::from_secs(20),
-            idle_elapsed: Some(Duration::from_secs(13)),
-        }));
-    }
-
-    #[test]
-    fn reset_token_usage_guards_against_stale_telemetry_overwrites() {
-        let gemini = GeminiHandle::detached_for_test();
-        let state = AppState::new(gemini);
-        state.ingest_telemetry(json!({
-            "tokenUsage": { "turns": 5, "totalTokens": 12000 },
-            "ackResetEpoch": 0,
-        }));
-        let ep = state.reset_token_usage();
-        assert_eq!(ep, 1);
-        assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 0);
-
-        // Stale heartbeat with ackResetEpoch 0 must NOT overwrite the reset zeroed counters.
-        state.ingest_telemetry(json!({
-            "tokenUsage": { "turns": 5, "totalTokens": 12000 },
-            "ackResetEpoch": 0,
-        }));
-        assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 0);
-
-        // Once plugin acknowledges epoch 1, fresh usage is recorded normally.
-        state.ingest_telemetry(json!({
-            "tokenUsage": { "turns": 1, "totalTokens": 350 },
-            "ackResetEpoch": 1,
-        }));
-        assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 350);
-    }
-
-    #[tokio::test]
-    async fn xpc_rpc_routes_work_and_panel_show_triggers_callback() {
-        let gemini = GeminiHandle::detached_for_test();
-        let state = AppState::new(gemini);
-        let panel_shown = Arc::new(AtomicBool::new(false));
-        let panel_flag = panel_shown.clone();
-        state.set_show_panel_callback(Arc::new(move || {
-            panel_flag.store(true, Ordering::Release);
-        }));
-
-        let (server, endpoint) =
-            XpcServer::bind_anonymous(tokio::runtime::Handle::current(), xpc_handler(state))
-                .unwrap();
-        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
-
-        let health_bytes = client
-            .request("health", b"{}", Some(Duration::from_secs(5)))
-            .await
-            .unwrap();
-        let health: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
-        assert!(health.get("phase").is_some());
-
-        let models_bytes = client
-            .request("models", b"{}", Some(Duration::from_secs(5)))
-            .await
-            .unwrap();
-        let models: serde_json::Value = serde_json::from_slice(&models_bytes).unwrap();
-        assert!(models["models"].is_array());
-
-        let _ = client
-            .request("panel_show", b"{}", Some(Duration::from_secs(5)))
-            .await
-            .unwrap();
-        assert!(panel_shown.load(Ordering::Acquire));
-
-        let err = client
-            .request("nonexistent_method", b"{}", Some(Duration::from_secs(5)))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("unknown XPC method"));
-
-        server.shutdown();
-    }
-
-    #[tokio::test]
-    async fn stop_turn_settles_first_message_blind_spot_and_pre_send_cancellation() {
-        use crate::gemini::worker::Cmd;
-
-        let (gemini, rx) = GeminiHandle::with_receiver_for_test();
-        let state = AppState::new(gemini);
-        let (server, endpoint) =
-            XpcServer::bind_anonymous(tokio::runtime::Handle::current(), xpc_handler(state))
-                .unwrap();
-        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
-
-        // Fake driver thread simulating:
-        // - turn 101: cancelled BEFORE send.press() (`submitted: false`)
-        // - turn 102: first message (`chatId: None`), send.press() clicked (`submitted_tx` fired),
-        //   then cancelled while waiting for sidebar -> harvests `chat_first_102` and stops!
-        let worker_thread = std::thread::spawn(move || {
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    Cmd::SendTurn {
-                        turn_id: 101,
-                        cancel,
-                        reply,
-                        ..
-                    } => {
-                        while !cancel.load(Ordering::Acquire) {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        let _ = reply.send(Ok(SendTurnOutcome {
-                            submitted: false,
-                            chat_id: None,
-                            stopped: true,
-                        }));
-                    }
-                    Cmd::SendTurn {
-                        turn_id: 102,
-                        cancel,
-                        mut submitted_tx,
-                        reply,
-                        ..
-                    } => {
-                        if let Some(stx) = submitted_tx.take() {
-                            let _ = stx.send(None);
-                        }
-                        while !cancel.load(Ordering::Acquire) {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        std::thread::sleep(Duration::from_millis(30));
-                        let _ = reply.send(Ok(SendTurnOutcome {
-                            submitted: true,
-                            chat_id: Some("chat_first_102".into()),
-                            stopped: true,
-                        }));
-                        break;
-                    }
-                    Cmd::Stop { reply, .. } => {
-                        let _ = reply.send(Ok(()));
-                    }
-                    Cmd::Unwatch { .. } => {}
-                    _ => {}
-                }
-            }
-        });
-
-        // 1. Pre-send cancel (turn 101):
-        let stream_101 = client
-            .open_stream(
-                "send_turn",
-                br#"{"turnId":101,"text":"unsent msg"}"#,
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let resp_101 = client
-            .request(
-                "stop_turn",
-                br#"{"turnId":101}"#,
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
-        let json_101: serde_json::Value = serde_json::from_slice(&resp_101).unwrap();
-        assert_eq!(json_101["submitted"], false);
-        assert!(json_101["chatId"].is_null());
-        drop(stream_101);
-
-        // 2. First-message post-click blind-spot cancel (turn 102):
-        let mut stream_102 = client
-            .open_stream(
-                "send_turn",
-                br#"{"turnId":102,"text":"first msg in new session"}"#,
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
-        let ev = stream_102.next_event().await.unwrap().unwrap();
-        let ev_json: serde_json::Value = serde_json::from_slice(&ev.payload).unwrap();
-        assert_eq!(ev_json["type"], "submitted");
-
-        let resp_102 = client
-            .request(
-                "stop_turn",
-                br#"{"turnId":102}"#,
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
-        let json_102: serde_json::Value = serde_json::from_slice(&resp_102).unwrap();
-        assert_eq!(json_102["submitted"], true);
-        assert_eq!(json_102["chatId"], "chat_first_102");
-
-        drop(stream_102);
-        server.shutdown();
-        let _ = worker_thread.join();
-    }
-
-    #[test]
-    fn quota_banner_without_answer_fails_turn_but_answered_turn_completes() {
-        let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
-        let state = AppState::new(gemini);
-        let observe = |turn_id: i64, quota_exhausted: bool, markdown: Option<&str>| {
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            state.active_turns.lock().insert(
-                turn_id,
-                ActiveTurn {
-                    tx,
-                    chat_id: "c_1".into(),
-                    last_chat_title: None,
-                    last_markdown: String::new(),
-                    idle_since: None,
-                    finished_since: None,
-                    user_seen: true,
-                    started_at: Instant::now(),
-                },
-            );
-            let row = markdown.map(|md| {
-                Box::new(crate::gemini::ui::AssistantRow {
-                    markdown: Some(md.into()),
-                    finished: true,
-                    ..Default::default()
-                })
-            });
-            state.on_driver_event(DriverEvent::Observation {
-                chat_id: "c_1".into(),
-                turn_id,
-                chat_title: Some("任务标题".into()),
-                running: false,
-                user_seen: true,
-                quota_exhausted,
-                row: row.clone(),
-            });
-            // When finished with markdown, allow the stabilization window to settle on the next tick.
-            if let Some(active) = state.active_turns.lock().get_mut(&turn_id) {
-                if active.finished_since.is_some() {
-                    active.finished_since = Some(
-                        Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50),
-                    );
-                }
-            }
-            if state.active_turns.lock().contains_key(&turn_id) && markdown.is_some() {
-                state.on_driver_event(DriverEvent::Observation {
-                    chat_id: "c_1".into(),
-                    turn_id,
-                    chat_title: Some("任务标题".into()),
-                    running: false,
-                    user_seen: true,
-                    quota_exhausted,
-                    row,
-                });
-            }
-            let mut events = Vec::new();
-            while let Ok(ev) = rx.try_recv() {
-                events.push(serde_json::to_value(ev).unwrap());
-            }
-            (events, state.active_turns.lock().contains_key(&turn_id))
-        };
-
-        let (events, still_active) = observe(1, true, None);
-        assert!(!still_active);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["type"], "error");
-        let message = events[0]["message"].as_str().unwrap();
-        assert!(message.contains("额度已用完"));
-
-        let (events, still_active) = observe(2, true, Some("已完成"));
-        assert!(!still_active);
-        assert_eq!(events.last().unwrap()["type"], "done");
-        assert_eq!(events.last().unwrap()["reason"], "completed");
-
-        // Cached `QuotaState::Exhausted` alone (without a live banner) must NOT kill a slow-starting
-        // turn before `user_seen` and idle fallback have settled, so post-reset turns survive; once
-        // idle fallback settles with empty output, it fails as `QUOTA` instead of empty `Done`.
-        state.status.lock().quota = QuotaState::Exhausted;
-        let (tx3, mut rx3) = mpsc::unbounded_channel();
-        state.active_turns.lock().insert(
-            3,
-            ActiveTurn {
-                tx: tx3,
-                chat_id: "c_1".into(),
-                last_chat_title: None,
-                last_markdown: String::new(),
-                idle_since: None,
-                finished_since: None,
-                user_seen: false,
-                started_at: Instant::now() - Duration::from_secs(12),
-            },
-        );
-        state.on_driver_event(DriverEvent::Observation {
-            chat_id: "c_1".into(),
-            turn_id: 3,
-            chat_title: None,
-            running: false,
-            user_seen: false,
-            quota_exhausted: false,
-            row: None,
-        });
-        assert!(
-            state.active_turns.lock().contains_key(&3),
-            "slow-starting turn without user_seen or banner must not be killed by stale pool state"
-        );
-        assert!(rx3.try_recv().is_err());
-
-        state.active_turns.lock().get_mut(&3).unwrap().idle_since =
-            Some(Instant::now() - IDLE_FALLBACK_WITHOUT_ROW - Duration::from_secs(1));
-        state.on_driver_event(DriverEvent::Observation {
-            chat_id: "c_1".into(),
-            turn_id: 3,
-            chat_title: None,
-            running: false,
-            user_seen: true,
-            quota_exhausted: false,
-            row: None,
-        });
-        assert!(!state.active_turns.lock().contains_key(&3));
-        let settled_ev = serde_json::to_value(rx3.try_recv().unwrap()).unwrap();
-        assert_eq!(settled_ev["type"], "error");
-        assert!(settled_ev["message"]
-            .as_str()
-            .unwrap()
-            .contains("额度已用完"));
-    }
-
-    #[test]
-    fn finished_stabilization_window_captures_late_markdown_tail() {
-        let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
-        let state = AppState::new(gemini);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        state.active_turns.lock().insert(
-            77,
-            ActiveTurn {
-                tx,
-                chat_id: "c_stab".into(),
-                last_chat_title: None,
-                last_markdown: String::new(),
-                idle_since: None,
-                finished_since: None,
-                user_seen: true,
-                started_at: Instant::now(),
-            },
-        );
-        let send_obs = |md: &str, running: bool, finished: bool| {
-            state.on_driver_event(DriverEvent::Observation {
-                chat_id: "c_stab".into(),
-                turn_id: 77,
-                chat_title: None,
-                running,
-                user_seen: true,
-                quota_exhausted: false,
-                row: Some(Box::new(crate::gemini::ui::AssistantRow {
-                    markdown: Some(md.into()),
-                    finished,
-                    ..Default::default()
-                })),
-            });
-        };
-
-        // 1. First `finished && !running` arrives with partial text -> must NOT complete immediately.
-        send_obs("Hello", false, true);
-        assert!(state.active_turns.lock().contains_key(&77));
-        let ev1 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
-        assert_eq!(ev1["type"], "observation");
-        assert!(rx.try_recv().is_err());
-
-        // 2. Late markdown tail arrives -> resets stabilization window, still active.
-        state
-            .active_turns
-            .lock()
-            .get_mut(&77)
-            .unwrap()
-            .finished_since =
-            Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
-        send_obs("Hello, full tail!", false, true);
-        assert!(state.active_turns.lock().contains_key(&77));
-        let ev2 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
-        assert_eq!(ev2["type"], "observation");
-        assert!(rx.try_recv().is_err());
-
-        // 3. Once unchanged for >= FINISHED_STABILIZATION_WINDOW -> emits Done with full tail.
-        state
-            .active_turns
-            .lock()
-            .get_mut(&77)
-            .unwrap()
-            .finished_since =
-            Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
-        send_obs("Hello, full tail!", false, true);
-        assert!(!state.active_turns.lock().contains_key(&77));
-        let ev3 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
-        assert_eq!(ev3["type"], "observation");
-        let done = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
-        assert_eq!(done["type"], "done");
-        assert_eq!(done["markdown"], "Hello, full tail!");
-    }
-
-    #[tokio::test]
-    async fn duplicate_turn_id_and_concurrency_cap_are_rejected() {
-        let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
-        let state = AppState::new(gemini);
-        let (server, endpoint) = XpcServer::bind_anonymous(
-            tokio::runtime::Handle::current(),
-            xpc_handler(state.clone()),
-        )
-        .unwrap();
-        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
-
-        // Pre-populate active turn 500 to test duplicate turn_id rejection.
-        let (tx_existing, _rx_existing) = mpsc::unbounded_channel();
-        state.active_turns.lock().insert(
-            500,
-            ActiveTurn {
-                tx: tx_existing,
-                chat_id: "c_existing".into(),
-                last_chat_title: None,
-                last_markdown: String::new(),
-                idle_since: None,
-                finished_since: None,
-                user_seen: false,
-                started_at: Instant::now(),
-            },
-        );
-
-        let mut dup_stream = client
-            .open_stream(
-                "send_turn",
-                br#"{"turnId":500,"text":"duplicate"}"#,
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
-        let dup_ev = dup_stream.next_event().await.unwrap().unwrap();
-        let dup_body = String::from_utf8_lossy(&dup_ev.payload);
-        assert!(dup_body.contains("重复的 turn_id"), "got: {dup_body}");
-
-        // Fill up to MAX_CONCURRENT_ACTIVE_TURNS to test concurrency cap rejection.
-        for i in 1..MAX_CONCURRENT_ACTIVE_TURNS {
-            let (tx, _rx) = mpsc::unbounded_channel();
-            state.active_turns.lock().insert(
-                600 + i as i64,
-                ActiveTurn {
-                    tx,
-                    chat_id: format!("c_{i}"),
-                    last_chat_title: None,
-                    last_markdown: String::new(),
-                    idle_since: None,
-                    finished_since: None,
-                    user_seen: false,
-                    started_at: Instant::now(),
-                },
-            );
-        }
-        let mut cap_stream = client
-            .open_stream(
-                "send_turn",
-                br#"{"turnId":999,"text":"over cap"}"#,
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
-        let cap_ev = cap_stream.next_event().await.unwrap().unwrap();
-        let cap_body = String::from_utf8_lossy(&cap_ev.payload);
-        assert!(cap_body.contains("并发上限"), "got: {cap_body}");
-
-        server.shutdown();
-    }
-}
+mod tests;

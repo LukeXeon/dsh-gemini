@@ -1,7 +1,11 @@
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
@@ -34,6 +38,8 @@ pub struct RuntimeCache {
     pub models_synced_at_ms: Option<i64>,
     pub account_tier: Option<String>,
     pub quota_details: Option<QuotaDetails>,
+    #[serde(default)]
+    pub saved_window_pos: Option<(f64, f64)>,
 }
 
 pub fn sanitize_loaded_runtime_cache(mut cache: RuntimeCache) -> RuntimeCache {
@@ -63,10 +69,26 @@ pub fn save_runtime_cache(cache: &RuntimeCache) {
         return;
     };
     let path = runtime_cache_path();
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() {
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+    let written = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(&bytes))
+            .is_ok()
+    };
+    if written {
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        let _ = std::fs::rename(&tmp, &path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

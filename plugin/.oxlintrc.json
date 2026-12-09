@@ -1,0 +1,13 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "rules": {
+    "eslint/max-lines": [
+      "error",
+      {
+        "max": 1000,
+        "skipBlankLines": false,
+        "skipComments": false
+      }
+    ]
+  }
+}

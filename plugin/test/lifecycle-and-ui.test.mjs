@@ -457,8 +457,22 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
     })
 
     let registeredComp = null
+    class MockLocaleRuntime {
+      constructor() {
+        this._snap = { locale: 'zh-CN' }
+      }
+      subscribe(_listener) {
+        assert.ok(this instanceof MockLocaleRuntime, 'locale.subscribe must preserve class receiver binding')
+        return () => {}
+      }
+      snapshot() {
+        assert.ok(this instanceof MockLocaleRuntime, 'locale.snapshot must preserve class receiver binding')
+        return this._snap
+      }
+    }
+    const localeInstance = new MockLocaleRuntime()
     pluginDef.apply({
-      get: () => undefined,
+      get: k => (k === 'locale' ? localeInstance : undefined),
       effect: fn => fn(),
       slots: {
         inject(_slot, fn) {

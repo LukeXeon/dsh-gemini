@@ -174,10 +174,10 @@ fn configure_control_panel_window(win: &tauri::WebviewWindow) {
 
 fn show_control_panel(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        configure_control_panel_window(&win);
         gemini::app::set_own_panel_visible(true);
         let _ = win.unminimize();
         let _ = win.show();
+        configure_control_panel_window(&win);
         let _ = win.set_focus();
     }
 }
@@ -219,7 +219,7 @@ async fn run_selftest(state: State<'_, ManagedState>) -> Result<Vec<SelfTestItem
 }
 
 #[tauri::command]
-fn open_accessibility() -> Result<(), String> {
+async fn open_accessibility() -> Result<(), String> {
     ax_guide::open_system_settings_accessibility()?;
     ax_guide::show_async();
     Ok(())
@@ -252,8 +252,7 @@ async fn press_card(
 
 #[tauri::command]
 async fn delete_chat(state: State<'_, ManagedState>, chat_id: String) -> Result<(), String> {
-    state.app_state.gemini.unwatch(&chat_id, None);
-    state.app_state.gemini.delete_chat(&chat_id).await
+    state.app_state.delete_chat_by_id(&chat_id).await
 }
 
 #[tauri::command]
@@ -267,7 +266,7 @@ fn reset_token_usage(state: State<'_, ManagedState>) -> u64 {
 }
 
 #[tauri::command]
-fn repair_mcp_config(state: State<'_, ManagedState>) -> Result<RegisterMcpResponse, String> {
+async fn repair_mcp_config(state: State<'_, ManagedState>) -> Result<RegisterMcpResponse, String> {
     state.app_state.repair_mcp_registration()
 }
 
@@ -398,6 +397,29 @@ fn main() {
                         }
                     };
                     rt.block_on(async move {
+                        let sig_handle = app_handle.clone();
+                        tokio::spawn(async move {
+                            use tokio::signal::unix::{signal, SignalKind};
+                            let mut sigterm = signal(SignalKind::terminate()).ok();
+                            let mut sigint = signal(SignalKind::interrupt()).ok();
+                            tokio::select! {
+                                _ = async {
+                                    match sigterm.as_mut() {
+                                        Some(s) => { s.recv().await; }
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => {}
+                                _ = async {
+                                    match sigint.as_mut() {
+                                        Some(s) => { s.recv().await; }
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => {}
+                            }
+                            log::info!("received termination signal; triggering graceful Tauri exit");
+                            sig_handle.exit(0);
+                        });
+
                         let ev_state = pump_state.clone();
                         let ev_handle = app_handle.clone();
                         tokio::spawn(async move {

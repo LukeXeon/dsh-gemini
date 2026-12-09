@@ -43,10 +43,15 @@ pub fn disable_app_nap() -> bool {
     if APP_NAP_DISABLED.load(Ordering::Acquire) {
         return true;
     }
+    let mut guard = APP_NAP_TOKEN.lock();
+    if guard.is_some() {
+        APP_NAP_DISABLED.store(true, Ordering::Release);
+        return true;
+    }
     let Some(cls) = AnyClass::get(c"NSProcessInfo") else {
         return false;
     };
-    unsafe {
+    objc2::rc::autoreleasepool(|_| unsafe {
         let info: Option<Retained<AnyObject>> = msg_send![cls, processInfo];
         let Some(info) = info else {
             return false;
@@ -59,13 +64,13 @@ pub fn disable_app_nap() -> bool {
         ];
         if let Some(tok) = token {
             let raw = Retained::into_raw(tok);
-            *APP_NAP_TOKEN.lock() = Some(SendObject(raw));
+            *guard = Some(SendObject(raw));
             APP_NAP_DISABLED.store(true, Ordering::Release);
             log::debug!("disabled macOS App Nap via NSProcessInfo activity token");
             return true;
         }
-    }
-    false
+        false
+    })
 }
 
 /// Update the active DSH session count. Automatically acquires an IOKit

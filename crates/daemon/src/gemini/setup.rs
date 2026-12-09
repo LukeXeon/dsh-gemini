@@ -3,13 +3,28 @@
 //! Only the requested server entry (default: `dsh`) is touched, leaving other
 //! MCP entries intact.
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use crate::types::{data_dir, home_dir, McpConfigHealth};
+
+struct InspectCacheEntry {
+    server_name: String,
+    mtime: Option<SystemTime>,
+    len: u64,
+    health: McpConfigHealth,
+}
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+static MCP_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+static INSPECT_CACHE: Mutex<Option<InspectCacheEntry>> = Mutex::new(None);
 
 pub const DEFAULT_SERVER_NAME: &str = "dsh";
 
@@ -22,7 +37,16 @@ pub fn mcp_config_path() -> PathBuf {
 
 /// Non-mutating check of `~/.gemini/config/mcp_config.json` for `server_name`.
 pub fn inspect_registration(server_name: &str) -> McpConfigHealth {
+    let _guard = MCP_CONFIG_LOCK.lock();
     let path = mcp_config_path();
+    let meta = std::fs::metadata(&path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    if let Some(ref cached) = *INSPECT_CACHE.lock() {
+        if cached.server_name == server_name && cached.mtime == mtime && cached.len == len {
+            return cached.health.clone();
+        }
+    }
     let config_path = path.display().to_string();
     let parsed = std::fs::read_to_string(&path)
         .ok()
@@ -41,12 +65,19 @@ pub fn inspect_registration(server_name: &str) -> McpConfigHealth {
         .and_then(|a| a.as_str())
         .map(|s| s.starts_with("Bearer ") && s.len() > 10)
         .unwrap_or(false);
-    McpConfigHealth {
+    let health = McpConfigHealth {
         config_path,
         server_name: server_name.to_string(),
         registered: configured_url.is_some() && has_auth,
         configured_url,
-    }
+    };
+    *INSPECT_CACHE.lock() = Some(InspectCacheEntry {
+        server_name: server_name.to_string(),
+        mtime,
+        len,
+        health: health.clone(),
+    });
+    health
 }
 
 pub fn desired_entry(server_url: &str, token: &str, description: &str) -> Value {
@@ -61,12 +92,25 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if let Some(m) = mode {
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m));
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        if let Some(m) = mode {
+            opts.mode(m);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        if let Some(m) = mode {
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m));
+        }
     }
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -111,6 +155,7 @@ pub fn ensure_registered(
     token: &str,
     description: &str,
 ) -> Result<bool> {
+    let _guard = MCP_CONFIG_LOCK.lock();
     let mut root = read_config()?;
     let want = desired_entry(server_url, token, description);
     let servers = root
@@ -134,5 +179,6 @@ pub fn ensure_registered(
     servers.insert(server_name.to_string(), want);
     let text = serde_json::to_string_pretty(&Value::Object(root))?;
     atomic_write(&mcp_config_path(), text.as_bytes(), Some(0o600))?;
+    *INSPECT_CACHE.lock() = None;
     Ok(true)
 }

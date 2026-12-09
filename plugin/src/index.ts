@@ -9,7 +9,6 @@ import type {
   DshContext,
   DshToolDefinition,
   SessionActivityEventPayload,
-  SessionLike,
   SessionsRegistryLike,
   SessionTitleServiceLike,
   WebServerLike,
@@ -22,8 +21,8 @@ import {
   GeminiDesktopAdapter,
   TurnBridgeRegistry,
   convertToolContentToMcpBlocks,
-  isGeminiReplayState,
 } from './adapter.js'
+import { extractChatIdFromSessionEvents, syncNativeTitleToSession } from './title-backfill.js'
 import { TokenUsageTracker } from './tokenizer.js'
 
 export const name = 'dsh-gemini'
@@ -36,148 +35,6 @@ function dataDir(): string {
 
 const MCP_BRIDGE_DESCRIPTION =
   'DeepSeek Harness (DSH) local coding tools bridge. Use these tools for all local file operations, code search, and shell commands; pass _dsh_sid from the [DSH sid=...] message header.'
-
-function extractChatIdFromSessionEvents(session: SessionLike | undefined, sid: string): string | undefined {
-  const events = session?.snapshotEvents?.()
-  if (!Array.isArray(events)) return undefined
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i]
-    if (!ev || ev.type !== 'assistant/message' || !ev.data || typeof ev.data !== 'object') continue
-    const dataObj = ev.data as Record<string, unknown>
-    const msgObj = (dataObj.message && typeof dataObj.message === 'object')
-      ? dataObj.message as Record<string, unknown>
-      : dataObj
-    const sourceObj = (msgObj.source && typeof msgObj.source === 'object')
-      ? msgObj.source as Record<string, unknown>
-      : undefined
-    const replayObj = (sourceObj?.replayState && typeof sourceObj.replayState === 'object')
-      ? sourceObj.replayState as Record<string, unknown>
-      : undefined
-    const resp = replayObj?.response
-    if (isGeminiReplayState(resp)) {
-      if (resp.sessionId && resp.sessionId !== sid) return undefined
-      return resp.geminiChatId
-    }
-  }
-  return undefined
-}
-
-function inspectSessionTitleEvents(session: SessionLike): {
-  firstUserSeq: number | undefined
-  latestTitle: string | undefined
-  latestSourceKind: string | undefined
-} {
-  let events: readonly { type: string; seq?: number; data?: unknown }[]
-  try {
-    events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
-  } catch {
-    return { firstUserSeq: undefined, latestTitle: undefined, latestSourceKind: undefined }
-  }
-  if (!Array.isArray(events)) {
-    return { firstUserSeq: undefined, latestTitle: undefined, latestSourceKind: undefined }
-  }
-
-  let firstUserSeq: number | undefined
-  let latestTitle: string | undefined
-  let latestSourceKind: string | undefined
-
-  for (const ev of events) {
-    if (!ev || typeof ev !== 'object') continue
-    if (firstUserSeq === undefined && ev.type === 'user/message' && typeof ev.seq === 'number') {
-      const dataObj = (ev.data && typeof ev.data === 'object') ? ev.data as Record<string, unknown> : undefined
-      const srcObj = (dataObj?.source && typeof dataObj.source === 'object')
-        ? dataObj.source as Record<string, unknown>
-        : undefined
-      if (!srcObj || srcObj.kind === 'user') {
-        firstUserSeq = ev.seq
-      }
-    } else if (ev.type === 'session/title' && ev.data && typeof ev.data === 'object') {
-      const dataObj = ev.data as Record<string, unknown>
-      if (typeof dataObj.title === 'string') {
-        latestTitle = dataObj.title
-      }
-      const srcObj = (dataObj.source && typeof dataObj.source === 'object')
-        ? dataObj.source as Record<string, unknown>
-        : undefined
-      if (typeof srcObj?.kind === 'string') {
-        latestSourceKind = srcObj.kind
-      }
-    }
-  }
-
-  return { firstUserSeq, latestTitle, latestSourceKind }
-}
-
-async function syncNativeTitleToSession(
-  session: SessionLike | undefined,
-  sessionTitle: SessionTitleServiceLike | undefined,
-  cleanTitle: string,
-  provider: string,
-  model: string | undefined,
-  isDisposed: () => boolean,
-): Promise<void> {
-  if (!session || isDisposed()) return
-
-  // Skip if the session has moved to a different LLM provider.
-  let routeProvider: string | undefined
-  try {
-    routeProvider = session.requestHeader?.()?.config?.provider
-  } catch {
-    routeProvider = undefined
-  }
-  if (routeProvider && routeProvider !== provider) return
-
-  const isPinnedOrCurrent = (): boolean => {
-    try {
-      const snap = sessionTitle?.get?.(session)
-      if (snap?.source?.kind === 'user' || snap?.title === cleanTitle) return true
-    } catch {
-      // Fall through to event log inspection.
-    }
-    const evState = inspectSessionTitleEvents(session)
-    return evState.latestSourceKind === 'user' || evState.latestTitle === cleanTitle
-  }
-
-  // Respect explicit user renames (`source.kind === 'user'`) and skip duplicate writes.
-  if (isPinnedOrCurrent()) return
-
-  // Preferred path: delegate through DSH's `ctx.sessionTitle.refresh(session)` so the
-  // service owns normalization, validation, concurrency control, and provider attribution.
-  // Because `GeminiDesktopAdapter` already cached `cleanTitle` before invoking `onSessionTitle`,
-  // the registered title provider resolves immediately via `purpose: 'session-title'`.
-  if (typeof sessionTitle?.refresh === 'function') {
-    try {
-      const refreshed = await sessionTitle.refresh(session)
-      if (isDisposed()) return
-      if (refreshed?.title === cleanTitle || refreshed?.source?.kind === 'provider') {
-        return
-      }
-    } catch {
-      if (isDisposed()) return
-      // Fall back below when no title provider is registered or refresh fails.
-    }
-  }
-
-  // Fallback path (when `ctx.sessionTitle` is unavailable or has no registered provider):
-  // re-check user pins after any await and attribute the write to our own plugin ID (`dsh-gemini`).
-  if (isDisposed() || isPinnedOrCurrent() || typeof session.append !== 'function') return
-  const { firstUserSeq } = inspectSessionTitleEvents(session)
-  if (firstUserSeq === undefined) return
-
-  try {
-    session.append('session/title', {
-      title: cleanTitle,
-      messageSeqs: [firstUserSeq],
-      source: {
-        kind: 'provider',
-        provider: name,
-        ...(model ? { model: { provider, model } } : {}),
-      },
-    })
-  } catch {
-    // Non-fatal if session already closed or disposed.
-  }
-}
 
 interface ArchiveCleanupAttempt {
   cancelled: boolean
@@ -229,6 +86,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       if (
         config.autoRegisterMcp
         && res?.mcpPeerRegistered === false
+        && !res?.mcpOwnerActive
         && !reregisteringMcp
         && !pluginDisposed
         && mcpRef.port > 0
@@ -291,11 +149,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       }
     }
 
-    // 1. Default Agent Preset scope (exposes scoped coding tools: read, write, edit, glob, grep, bash, etc.)
     if (presetLease?.key !== undefined) {
       tryGetAll(presetLease.key)
     }
-    // 2. Active Agent scopes (captures session/preset-specific tools)
     try {
       const agents = ctx.agents.list?.() ?? []
       for (const agent of agents) {
@@ -304,9 +160,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     } catch {
       // Ignore if agents.list is unavailable.
     }
-    // 3. Unscoped global tools (e.g. team_task_*)
     tryGetAll(undefined)
-    // 4. Tools observed directly on live GenerateOptions.tools
     for (const [toolName, schema] of observedTools) {
       if (!byName.has(toolName)) {
         byName.set(toolName, schema)
@@ -359,9 +213,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           !restartedForPresetTools
           && mcpRef?.hasClientConnected
           && afterCount > beforeCount
+          && !turnBridge.hasActiveTurns()
         ) {
           restartedForPresetTools = true
-          ctx.logger.info('dsh-gemini tool catalog expanded after Gemini connected; restarting Gemini to reload tools/list')
+          ctx.logger.info('dsh-gemini tool catalog expanded after Gemini connected; restarting idle Gemini to reload tools/list')
           void daemon.restartGemini().catch(() => undefined)
         }
       } catch (err: unknown) {
@@ -478,10 +333,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       listTools(): McpToolSchema[] {
         return collectTools()
       },
-      async executeTool(sid, toolName, args) {
-        // Preferred path: hand the tool call off to the active Gemini turn so DSH's own
-        // `agent-loop` advertises it in `assistant/message`, executes it with native
-        // `ToolCallTree` UI + approvals + Session Log v4, and returns the result on step N+1.
+      async executeTool(sid, toolName, args, signal) {
         const bridged = turnBridge.dispatchMcpToolCall(sid, toolName, args)
         if (bridged) {
           const result = await bridged
@@ -489,7 +341,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           return result
         }
 
-        // Guard against late cloud MCP calls arriving right after the user stopped/aborted a DSH turn.
         if (sid && turnBridge.wasRecentlyAborted(sid)) {
           setTimeout(pushTelemetry, 0)
           return {
@@ -498,8 +349,17 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           }
         }
 
-        // Fallback path (direct MCP call outside an active DSH turn): execute directly
-        // without orphan Session Log v4 `log` metadata, enforcing per-agent tool restrictions.
+        if (!sid && turnBridge.activeTurnCount > 1) {
+          setTimeout(pushTelemetry, 0)
+          return {
+            content: [{
+              type: 'text',
+              text: 'Missing _dsh_sid while multiple DSH sessions are active; pass _dsh_sid verbatim from the [DSH sid=...] message header.',
+            }],
+            isError: true,
+          }
+        }
+
         const agent = sid ? ctx.agents.get(sid) : undefined
         if (agent && typeof ctx.tools.get === 'function') {
           const globalTool = ctx.tools.get(toolName)
@@ -514,6 +374,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         }
 
         const callId = `gemini-mcp-${randomUUID()}`
+        const execSignal = signal ?? new AbortController().signal
         const batch = await ctx.tools.execute({
           calls: [{
             type: 'tool-call',
@@ -521,7 +382,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             name: toolName,
             arguments: JSON.stringify(args),
           }],
-          signal: new AbortController().signal,
+          signal: execSignal,
           ...(agent ? { agent } : {}),
         })
 
@@ -530,7 +391,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         if (!first) {
           return { content: [{ type: 'text', text: 'Tool returned no result' }], isError: true }
         }
-        const content = await convertToolContentToMcpBlocks(first.content, attachmentsRef)
+        const content = await convertToolContentToMcpBlocks(first.content, attachmentsRef, execSignal)
         return {
           content,
           isError: Boolean(first.isError),
@@ -540,6 +401,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     0,
   )
   mcpRef = mcp
+
+  const defaultSyncStatePath = process.env.NODE_TEST_CONTEXT
+    ? undefined
+    : join(dataDir(), 'session_sync.json')
 
   const adapter = new GeminiDesktopAdapter(
     daemon,
@@ -564,13 +429,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       }
     },
     {
-      syncStatePath: join(dataDir(), 'session_sync.json'),
+      syncStatePath: defaultSyncStatePath,
       onSessionTitle: (sid, cleanTitle, model) => {
         const session = ctx.agents.get(sid)?.session ?? sessionsRef?.get?.(sid)
         void syncNativeTitleToSession(
           session,
           sessionTitleRef,
           cleanTitle,
+          name,
           config.provider,
           model,
           () => pluginDisposed,
@@ -601,31 +467,30 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     }
 
     if (typeof ctx.on === 'function') {
-      // 1. Dynamic tool catalog change listener (`tools/change` -> MCP `notifications/tools/list_changed`).
       eventDisposers.push(ctx.on('tools/change', () => {
         scheduleToolsCatalogSync()
       }))
 
-      // 2. Stop running Gemini chat immediately when DSH stops an archiving/active session.
       eventDisposers.push(ctx.on('workspace/session-stop', (payload: SessionActivityEventPayload) => {
         const sid = payload?.sessionId ? String(payload.sessionId) : ''
         if (!sid) return
+        const hadActiveTurn = Boolean(turnBridge.getTurn(sid))
         const resolvedCid = resolveSessionChatId(sid)
         const activeCid = turnBridge.abortTurn(sid)
         const targetCid = activeCid ?? resolvedCid
-        if (targetCid) {
+        if (!hadActiveTurn && targetCid) {
           void daemon.stopChat(targetCid)
         }
       }))
 
-      // 3. Reclaim bound Gemini sidebar chat asynchronously after durable session archival.
       eventDisposers.push(ctx.on('workspace/session-archived', (payload: SessionActivityEventPayload) => {
         const sid = payload?.sessionId ? String(payload.sessionId) : ''
         if (!sid) return
+        const hadActiveTurn = Boolean(turnBridge.getTurn(sid))
         const resolvedCid = resolveSessionChatId(sid)
         const activeCid = turnBridge.abortTurn(sid)
-        const targetCid = activeCid ?? resolvedCid
-        if (!config.cleanupChatOnArchive || !targetCid) return
+        const initialCid = activeCid ?? resolvedCid
+        if (!config.cleanupChatOnArchive || (!initialCid && !hadActiveTurn)) return
 
         const existing = archiveCleanups.get(sid)
         if (existing) existing.cancelled = true
@@ -637,11 +502,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         archiveCleanups.set(sid, attempt)
 
         const task = (async () => {
-          // Yield out of WorkspaceRegistry's synchronous write queue before performing I/O.
           await Promise.resolve()
-          if (disposed || attempt.cancelled) return
-          adapter.forgetSessionChat(sid, targetCid)
-          await daemon.deleteChat(targetCid)
+          const settledCid = await turnBridge.waitSettled(sid)
+          const targetCid = settledCid ?? initialCid ?? resolveSessionChatId(sid)
+          if (!targetCid || disposed || attempt.cancelled) return
+          const deleted = await daemon.deleteChat(targetCid)
+          if (deleted && !disposed && !attempt.cancelled) {
+            adapter.forgetSessionChat(sid, targetCid)
+          }
         })()
           .catch((err: unknown) => {
             ctx.logger.debug(`dsh-gemini archive chat cleanup skipped for ${sid}: ${String(err)}`)
@@ -657,7 +525,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         attempt.done = task
       }))
 
-      // 4. Cancel or settle in-flight archive cleanup before unarchiving the session.
       eventDisposers.push(ctx.on('workspace/session-unarchiving', async (payload: SessionActivityEventPayload) => {
         const sid = payload?.sessionId ? String(payload.sessionId) : ''
         if (!sid) return
@@ -670,8 +537,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     }
 
     void (async () => {
-      // Acquire default preset scope BEFORE opening MCP so Gemini's initial tools/list
-      // immediately includes all scoped coding tools (read/write/edit/glob/grep/bash).
       if (agentPresetsRef) {
         await Promise.race([
           ensurePresetScope(agentPresetsRef),
@@ -688,7 +553,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       }
       ctx.logger.info(`dsh-gemini MCP bridge listening on ${mcp.serverUrl} (${collectTools().length} tools)`)
 
-      // Auto-start the standalone DSH Gemini Tauri daemon if offline.
       if (config.autoStartDaemon) {
         await ensureDaemonRunning({
           daemon,
@@ -716,12 +580,18 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
 
         if (!restartedForMcp && !disposed) {
           reconnectTimer = setTimeout(() => {
-            if (disposed || mcp.hasClientConnected) return
+            if (disposed || mcp.hasClientConnected || turnBridge.hasActiveTurns()) return
             void (async () => {
               try {
                 const st = await daemon.health()
-                if (!disposed && !mcp.hasClientConnected && st.phase === 'ready') {
-                  ctx.logger.info('dsh-gemini MCP bridge has no Gemini client yet; restarting Gemini to load tools/list')
+                if (
+                  !disposed
+                  && !mcp.hasClientConnected
+                  && !turnBridge.hasActiveTurns()
+                  && st.phase === 'ready'
+                  && (st.scheduler?.activeSessions ?? 0) === 0
+                ) {
+                  ctx.logger.info('dsh-gemini MCP bridge has no Gemini client yet; restarting idle Gemini to load tools/list')
                   await daemon.restartGemini()
                 }
               } catch {

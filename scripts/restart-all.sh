@@ -24,16 +24,28 @@ if [[ -d "$DSH_HOME_DIR" ]]; then
   rm -f "$PROBE_FILE"
 fi
 
-echo "[dsh-gemini] 1/2 Building standalone DSH Gemini.app..."
-if [[ "${1:-}" != "--plugin-only" ]]; then
+if [[ "${1:-}" == "--plugin-only" ]]; then
+  echo "[dsh-gemini] 1/2 Skipping DSH Gemini.app rebuild (--plugin-only)..."
+else
+  echo "[dsh-gemini] 1/2 Building standalone DSH Gemini.app..."
   "$ROOT/scripts/build-app.sh"
 fi
 
 echo "[dsh-gemini] 2/2 Building DSH plugin..."
 (cd "$ROOT/plugin" && pnpm build)
 
-OLD_DAEMON_PIDS="$(pgrep -f "dsh-gemini-daemon" || true)"
-OLD_DSH_PIDS="$(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true)"
+find_dsh_web_pids() {
+  local pid cmd
+  for pid in $(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true); do
+    cmd="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
+    if [[ "$cmd" == *node* || "$cmd" == *dsh* ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done
+}
+
+OLD_DAEMON_PIDS="$(pgrep -x "dsh-gemini-daemon" || true)"
+OLD_DSH_PIDS="$(find_dsh_web_pids)"
 
 # Detect the working directory of the running `dsh web` process so `pnpm dsh web` restarts cleanly.
 DSH_CWD="${DSH_REPO_DIR:-}"
@@ -61,6 +73,16 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   PLIST_PATH="${10}"
   APP_BIN="${APP_PATH}/Contents/MacOS/dsh-gemini-daemon"
 
+  find_web_pids() {
+    local pid cmd
+    for pid in $(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true); do
+      cmd="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
+      if [[ "$cmd" == *node* || "$cmd" == *dsh* ]]; then
+        printf "%s\n" "$pid"
+      fi
+    done
+  }
+
   echo "[dsh-gemini-restart] $(date "+%Y-%m-%d %H:%M:%S") scheduled relay sleeping ${DELAY_SECS}s..."
   sleep "$DELAY_SECS"
   echo "[dsh-gemini-restart] stopping old daemon ($OLD_DAEMON_PIDS) and dsh web ($OLD_DSH_PIDS)..."
@@ -76,14 +98,14 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
         break
       fi
     done
-    d_up="$(pgrep -f "dsh-gemini-daemon" || true)"
-    w_up="$(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true)"
+    d_up="$(pgrep -x "dsh-gemini-daemon" || true)"
+    w_up="$(find_web_pids)"
     if [[ "$alive" -eq 0 && -z "$d_up" && -z "$w_up" ]]; then
       break
     fi
     sleep 0.3
   done
-  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS $(pgrep -f "dsh-gemini-daemon" || true) $(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true); do
+  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS $(pgrep -x "dsh-gemini-daemon" || true) $(find_web_pids); do
     if kill -0 "$pid" 2>/dev/null; then
       kill -9 "$pid" 2>/dev/null || true
     fi
@@ -93,15 +115,21 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   echo "[dsh-gemini-restart] bootstrapping LaunchAgent ${LABEL} (${PLIST_PATH})..."
   launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null || true
   launchctl kickstart -k "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || open -g -j -a "$APP_PATH" --args --background
+  daemon_ready=0
   for _ in $(seq 1 40); do
     if "$APP_BIN" ctl health >/dev/null 2>&1; then
       echo "[dsh-gemini-restart] XPC daemon health check passed."
+      daemon_ready=1
       break
     fi
     sleep 0.3
   done
+  if [[ "$daemon_ready" -eq 0 ]]; then
+    echo "[dsh-gemini-restart] WARNING: XPC daemon health check did not pass within 12s; continuing dsh web startup."
+  fi
 
-  if ! command -v node >/dev/null 2>&1 && [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+  if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+    # shellcheck disable=SC1091
     source "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
     nvm use 24 >/dev/null 2>&1 || true
   fi
@@ -114,7 +142,6 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   else
     DSH=(npx --yes @deepseek-ai/dsh)
   fi
-  # Link the bundle while dsh web is down so a live profile reload never sees it twice.
   "$ENSURE_BUNDLE" "${DSH[@]}" || echo "[dsh-gemini-restart] linking the plugin bundle failed; dsh web starts without it"
   echo "[dsh-gemini-restart] starting dsh web in $DSH_CWD -> $DSH_LOG"
   exec "${DSH[@]}" web --no-open </dev/null >"$DSH_LOG" 2>&1

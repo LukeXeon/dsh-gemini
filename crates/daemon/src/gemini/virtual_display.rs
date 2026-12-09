@@ -193,7 +193,11 @@ impl VirtualDisplayHandle {
         input
             .post(MouseDown::new(pt, button))
             .map_err(|e| format!("虚拟屏鼠标按下失败：{e}"))?;
-        let _ = input.post(MouseUp::new(pt, button));
+        std::thread::sleep(Duration::from_millis(12));
+        if input.post(MouseUp::new(pt, button)).is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = input.post(MouseUp::new(pt, button));
+        }
         Ok(())
     }
 

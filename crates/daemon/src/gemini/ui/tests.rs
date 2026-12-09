@@ -1,0 +1,274 @@
+use super::*;
+use std::path::Path;
+
+fn sel_lang(lang: &str) -> Option<Selectors> {
+    let app = Path::new("/Applications/Gemini.app");
+    GeminiStrings::load(app, lang).map(Selectors::new)
+}
+
+#[test]
+fn selectors_resolve() {
+    let Some(s) = sel_lang("zh_CN") else { return };
+    assert!(s.new_chat.iter().any(|t| t == "发起新对话"));
+    assert_eq!(s.menu_next_model, "下一个模型");
+    assert_eq!(s.settings_usage_limits, "用量限额");
+    assert_eq!(s.model_name("Neon，选择模型").as_deref(), Some("Neon"));
+    let grab = |t: &str| {
+        s.run_tool_title
+            .iter()
+            .find_map(|r| r.captures(t))
+            .map(|c| c[1].to_string())
+    };
+    assert_eq!(grab("要运行“Edit”吗？").as_deref(), Some("Edit"));
+    assert_eq!(grab("Run edit?").as_deref(), Some("edit"));
+    assert!(s.processing_headers.iter().any(|h| h == "正在深入思考"));
+    assert_eq!(s.badge_needs_attention, "需要注意");
+    assert_eq!(s.waiting_input, "正在等待输入");
+}
+
+#[test]
+fn parses_usage_limits_zh_cn_and_en() {
+    if let Some(s) = sel_lang("zh_CN") {
+        let lines = vec![
+            "用量限额".to_string(),
+            "更新时间：刚刚".to_string(),
+            "5 小时限额".to_string(),
+            "已使用 18%".to_string(),
+            "重置时间：上午7:15".to_string(),
+            "每周限额".to_string(),
+            "已使用 42%".to_string(),
+            "重置时间：12月 1520:02".to_string(),
+            "剩余点数：320".to_string(),
+        ];
+        let q = parse_usage_limits_lines(&s, &lines);
+        assert_eq!(q.pools.len(), 2);
+        assert_eq!(q.pools[0].kind, QuotaPoolKind::FiveHour);
+        assert_eq!(q.pools[0].percent_used, 18);
+        assert_eq!(q.pools[0].percent_remaining, 82);
+        assert_eq!(q.pools[0].reset_text.as_deref(), Some("重置时间：上午7:15"));
+        assert_eq!(q.pools[1].kind, QuotaPoolKind::Weekly);
+        assert_eq!(q.pools[1].percent_used, 42);
+        assert_eq!(q.pools[1].percent_remaining, 58);
+        assert_eq!(
+            q.pools[1].reset_text.as_deref(),
+            Some("重置时间：12月15日 20:02")
+        );
+        assert_eq!(q.credits_remaining, Some(320));
+        assert_eq!(q.source_updated_text.as_deref(), Some("更新时间：刚刚"));
+    }
+
+    if let Some(s) = sel_lang("en") {
+        // Test alternate [Title, Reset, Percent] order as well.
+        let lines = vec![
+            "Usage limits".to_string(),
+            "Updated 2 min ago".to_string(),
+            "Current session (5 hours)".to_string(),
+            "Resets at 7:15 AM".to_string(),
+            "35% used".to_string(),
+            "Weekly limit".to_string(),
+            "Resets Mon at 8:00 AM".to_string(),
+            "70% used".to_string(),
+        ];
+        let q = parse_usage_limits_lines(&s, &lines);
+        assert_eq!(q.pools.len(), 2);
+        assert_eq!(q.pools[0].kind, QuotaPoolKind::FiveHour);
+        assert_eq!(q.pools[0].percent_used, 35);
+        assert_eq!(q.pools[1].kind, QuotaPoolKind::Weekly);
+        assert_eq!(q.pools[1].percent_used, 70);
+        assert_eq!(q.source_updated_text.as_deref(), Some("Updated 2 min ago"));
+    }
+}
+
+#[test]
+fn normalizes_task_models_stripping_auto_and_thinking_levels() {
+    if let Some(s) = sel_lang("zh_CN") {
+        let polluted = vec![
+            "Carbon".to_string(),
+            "Carbon 中".to_string(),
+            "Carbon 高".to_string(),
+            "自动".to_string(),
+            "Hydrogen".to_string(),
+            "Hydrogen 中".to_string(),
+            "Hydrogen 高".to_string(),
+            "Neon".to_string(),
+            "Neon 中".to_string(),
+            "Neon 高".to_string(),
+        ];
+        assert_eq!(
+            s.normalize_task_models(&polluted),
+            vec!["Carbon", "Hydrogen", "Neon"]
+        );
+
+        // Starting cycle while parked on a thinking-level variant still recovers all 3 base models.
+        let rotated = vec![
+            "Carbon 高".to_string(),
+            "自动".to_string(),
+            "Hydrogen".to_string(),
+            "Hydrogen 中".to_string(),
+            "Hydrogen 高".to_string(),
+            "Neon".to_string(),
+            "Neon 中".to_string(),
+            "Neon 高".to_string(),
+            "Carbon".to_string(),
+            "Carbon 中".to_string(),
+        ];
+        let bases = s.normalize_task_models(&rotated);
+        assert_eq!(bases, vec!["Hydrogen", "Neon", "Carbon"]);
+        assert_eq!(s.thinking_variant_base("Carbon 高", &bases), Some("Carbon"));
+        assert!(s.is_auto_model("自动"));
+    }
+
+    if let Some(s) = sel_lang("en") {
+        // Multi-word base model names must not split prematurely.
+        let multi_word = vec![
+            "Auto".to_string(),
+            "Gemini 3.1 Pro".to_string(),
+            "Gemini 3.1 Pro Medium".to_string(),
+            "Gemini 3.1 Pro High".to_string(),
+            "Gemini 3.1 Flash".to_string(),
+            "Gemini 3.1 Flash Medium".to_string(),
+            "Gemini 3.1 Flash High".to_string(),
+        ];
+        assert_eq!(
+            s.normalize_task_models(&multi_word),
+            vec!["Gemini 3.1 Pro", "Gemini 3.1 Flash"]
+        );
+    }
+}
+
+#[test]
+fn usage_limit_banner_and_refusal_rows_are_not_parsed_as_answers() {
+    let Some(s) = sel_lang("zh_CN") else { return };
+    let el = El::app(std::process::id() as i32);
+    let leaf = |role: &str, value: &str, desc: &str| Tree {
+        node: Node {
+            role: role.into(),
+            value: value.into(),
+            desc: desc.into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![],
+    };
+    // AXRow > AXCell > AXGroup(AXHostingView) > kids, as in Gemini's transcript.
+    let row = |kids: Vec<Tree>| {
+        let host = Tree {
+            node: Node {
+                role: "AXGroup".into(),
+                subrole: "AXHostingView".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids,
+        };
+        let cell = Tree {
+            node: Node {
+                role: "AXCell".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![host],
+        };
+        Tree {
+            node: Node {
+                role: "AXRow".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![cell],
+        }
+    };
+    let disclaimer = s.disclaimers.first().cloned().unwrap_or_default();
+    let rows = vec![
+        row(vec![leaf("AXHeading", "", "[DSH sid=s turn=t] 你好")]),
+        row(vec![leaf(
+            "AXStaticText",
+            "已达到用量上限。改用 Flash-Lite 继续。（1173）",
+            "",
+        )]),
+        row(vec![
+            leaf("AXGroup", &disclaimer, &disclaimer),
+            leaf("AXStaticText", "已达到当前用量限额", ""),
+            leaf(
+                "AXStaticText",
+                "任务功能将在 12月9日20:02 再次使用。你也可以升级来获享更高用量限额。",
+                "",
+            ),
+            leaf("AXButton", "", "查看用量"),
+        ]),
+        row(vec![leaf(
+            "AXStaticText",
+            "",
+            "已达到当前用量限额的原因是这一轮调用了太多工具。",
+        )]),
+    ];
+    let parsed = parse_rows(&s, &rows);
+    assert_eq!(parsed.len(), 4);
+    assert!(matches!(parsed[0], Row::User(_)));
+    assert!(matches!(parsed[1], Row::UsageLimit));
+    assert!(matches!(parsed[2], Row::UsageLimit));
+    // An answer that only starts with the same words stays an answer.
+    match &parsed[3] {
+        Row::Assistant(a) => assert!(a.markdown.as_deref().unwrap_or("").contains("太多工具")),
+        other => panic!("expected an answer row, got {other:?}"),
+    }
+}
+
+#[test]
+fn submission_acceptance_rejects_missing_input_and_merges_multi_row_assistant_turns() {
+    assert!(!is_composer_submission_accepted(
+        false, "", false, true, true
+    ));
+    assert!(!is_composer_submission_accepted(
+        false, "", false, true, false
+    ));
+    assert!(!is_composer_submission_accepted(
+        true,
+        "[DSH sid=s turn=1] prompt",
+        false,
+        true,
+        true
+    ));
+    assert!(is_composer_submission_accepted(false, "", true, true, true));
+    assert!(is_composer_submission_accepted(
+        true, "   ", false, false, false
+    ));
+    assert!(is_composer_submission_accepted(
+        true, "residual", false, true, false
+    ));
+
+    let status_row = AssistantRow {
+        heading: Some("正在深入思考".into()),
+        steps: vec!["读取文件".into()],
+        ..Default::default()
+    };
+    let body_row = AssistantRow {
+        markdown: Some("最终回答正文".into()),
+        steps: vec!["读取文件".into(), "生成结论".into()],
+        finished: true,
+        card: Some(Card {
+            title: "要运行“bash”吗？".into(),
+            tool_display: Some("bash".into()),
+            details: String::new(),
+            buttons: vec![CardButton {
+                label: "允许一次".into(),
+                id: "tab_stop_allow".into(),
+            }],
+        }),
+        ..Default::default()
+    };
+    let merged = merge_assistant_rows([&status_row, &body_row]).unwrap();
+    assert_eq!(merged.markdown.as_deref(), Some("最终回答正文"));
+    assert_eq!(merged.steps, vec!["读取文件", "生成结论"]);
+    assert!(merged.finished);
+    assert!(merged.card.is_some());
+
+    assert_eq!(
+        strip_sidebar_row_id("sidebar.conversation.c_123"),
+        Some("c_123")
+    );
+    assert_eq!(
+        strip_sidebar_row_id("gemini_sidebar_row_c_456"),
+        Some("c_456")
+    );
+}

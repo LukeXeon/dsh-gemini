@@ -144,7 +144,11 @@ impl XpcStreamSender {
                             Some(StreamCmd::Finish) => {
                                 let mut dict = BTreeMap::new();
                                 dict.insert(KEY_EOF.to_string(), XpcMessage::Bool(true));
-                                let _ = conn.send(XpcMessage::Dictionary(dict));
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    conn.send_request(XpcMessage::Dictionary(dict)),
+                                )
+                                .await;
                                 break;
                             }
                             None => break,
@@ -244,8 +248,8 @@ impl XpcServer {
         rt.spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             listener.cancel();
                             break;
                         }
@@ -263,6 +267,7 @@ impl XpcServer {
                             &rt_accept,
                             handler.clone(),
                             on_disconnect.clone(),
+                            shutdown_rx.clone(),
                         );
                     }
                 }
@@ -293,8 +298,8 @@ impl XpcServer {
         rt.spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             listener_conn.cancel();
                             break;
                         }
@@ -308,6 +313,7 @@ impl XpcServer {
                                     &rt_accept,
                                     handler.clone(),
                                     on_disconnect.clone(),
+                                    shutdown_rx.clone(),
                                 );
                             }
                             Some(XpcEvent::Error(_)) | None => break,
@@ -327,6 +333,7 @@ impl XpcServer {
         rt: &tokio::runtime::Handle,
         handler: XpcRequestHandler,
         on_disconnect: Option<PeerDisconnectHook>,
+        mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let peer_uid = peer.euid();
         let peer_pid = peer.pid();
@@ -341,7 +348,20 @@ impl XpcServer {
 
         let rt_req = rt.clone();
         rt.spawn(async move {
-            while let Some(ev) = peer.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            peer.cancel();
+                            break;
+                        }
+                        continue;
+                    }
+                    ev = peer.recv() => match ev {
+                        Some(e) => e,
+                        None => break,
+                    },
+                };
                 match ev {
                     XpcEvent::Message(received) => {
                         let handler_clone = handler.clone();
@@ -433,6 +453,10 @@ impl XpcStream {
     pub fn close(&self) {
         let _ = self.cancel_tx.send(true);
     }
+
+    pub fn cancel_sender(&self) -> watch::Sender<bool> {
+        self.cancel_tx.clone()
+    }
 }
 
 impl Drop for XpcStream {
@@ -469,6 +493,10 @@ impl XpcClient {
         self.conn.cancel();
     }
 
+    pub fn same_conn(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.conn, &other.conn)
+    }
+
     /// Sends an RPC request and awaits the reply.
     pub async fn request(
         &self,
@@ -502,8 +530,8 @@ impl XpcClient {
             // 1. Wait for the server to connect back via our anonymous endpoint.
             let mut peer = loop {
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
+                    res = cancel_rx.changed() => {
+                        if res.is_err() || *cancel_rx.borrow() {
                             listener_conn.cancel();
                             return;
                         }
@@ -526,8 +554,8 @@ impl XpcClient {
             // 2. Pump stream events from the server's reverse connection until EOF or disconnect.
             loop {
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
+                    res = cancel_rx.changed() => {
+                        if res.is_err() || *cancel_rx.borrow() {
                             peer.cancel();
                             listener_conn.cancel();
                             return;
@@ -536,10 +564,18 @@ impl XpcClient {
                     ev = peer.recv() => {
                         match ev {
                             Some(XpcEvent::Message(received)) => {
+                                let is_eof = matches!(
+                                    received.message(),
+                                    XpcMessage::Dictionary(d)
+                                        if matches!(d.get(KEY_EOF), Some(XpcMessage::Bool(true)))
+                                );
+                                if is_eof {
+                                    let mut ack = BTreeMap::new();
+                                    ack.insert(KEY_OK.to_string(), XpcMessage::Bool(true));
+                                    let _ = received.reply(XpcMessage::Dictionary(ack));
+                                    break;
+                                }
                                 if let XpcMessage::Dictionary(mut dict) = received.into_message() {
-                                    if dict_take_bool(&mut dict, KEY_EOF).unwrap_or(false) {
-                                        break;
-                                    }
                                     let seq = dict_take_u64(&mut dict, KEY_SEQ).unwrap_or(0);
                                     let bytes = dict_take_data(&mut dict, KEY_PAYLOAD).unwrap_or_default();
                                     if tx.send(Ok(XpcStreamEvent { seq, payload: bytes })).is_err() {
@@ -624,173 +660,4 @@ impl XpcClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn anonymous_xpc_rpc_and_error_handling() {
-        let handler: XpcRequestHandler = Arc::new(|req| {
-            Box::pin(async move {
-                match req.method.as_str() {
-                    "echo" => {
-                        let mut v: serde_json::Value =
-                            serde_json::from_slice(&req.payload).unwrap_or_default();
-                        v["peerPid"] = json!(req.peer_pid);
-                        Ok(serde_json::to_vec(&v).unwrap())
-                    }
-                    "fail" => Err("boom from server".into()),
-                    other => Err(format!("unknown method: {other}")),
-                }
-            })
-        });
-
-        let (server, endpoint) =
-            XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler).unwrap();
-        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
-
-        let body = serde_json::to_vec(&json!({ "hello": "xpc" })).unwrap();
-        let reply = client
-            .request("echo", &body, Some(Duration::from_secs(5)))
-            .await
-            .unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
-        assert_eq!(parsed["hello"], "xpc");
-        assert_eq!(parsed["peerPid"], std::process::id());
-
-        let err = client
-            .request("fail", b"{}", Some(Duration::from_secs(5)))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, XpcError::Remote(msg) if msg == "boom from server"));
-
-        server.shutdown();
-    }
-
-    #[tokio::test]
-    async fn anonymous_xpc_stream_delivers_events_and_detects_disconnect() {
-        let disconnect_flag = Arc::new(AtomicBool::new(false));
-        let disconnect_flag_srv = disconnect_flag.clone();
-
-        let handler: XpcRequestHandler = Arc::new(move |req| {
-            let flag = disconnect_flag_srv.clone();
-            Box::pin(async move {
-                match req.method.as_str() {
-                    "stream_ok" => {
-                        let stream = req.stream.expect("stream sender");
-                        tokio::spawn(async move {
-                            for seq in 1..=3u64 {
-                                let ev = serde_json::to_vec(&json!({ "step": seq })).unwrap();
-                                assert!(stream.send_event(seq, &ev));
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                            stream.finish();
-                        });
-                        Ok(serde_json::to_vec(&json!({ "started": true })).unwrap())
-                    }
-                    "stream_until_drop" => {
-                        let stream = req.stream.expect("stream sender");
-                        tokio::spawn(async move {
-                            let _ = stream.send_event(1, br#"{"alive":true}"#);
-                            stream.closed().await;
-                            flag.store(true, Ordering::Release);
-                        });
-                        Ok(serde_json::to_vec(&json!({ "started": true })).unwrap())
-                    }
-                    _ => Err("unknown".into()),
-                }
-            })
-        });
-
-        let (server, endpoint) =
-            XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler).unwrap();
-        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
-
-        let mut stream = client
-            .open_stream("stream_ok", b"{}", Some(Duration::from_secs(5)))
-            .await
-            .unwrap();
-        let init: serde_json::Value = serde_json::from_slice(&stream.initial_reply).unwrap();
-        assert_eq!(init["started"], true);
-
-        let mut received = Vec::new();
-        while let Some(ev) = stream.next_event().await {
-            let ev = ev.unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&ev.payload).unwrap();
-            received.push((ev.seq, v["step"].as_u64().unwrap()));
-        }
-        assert_eq!(received, vec![(1, 1), (2, 2), (3, 3)]);
-
-        let mut stream2 = client
-            .open_stream("stream_until_drop", b"{}", Some(Duration::from_secs(5)))
-            .await
-            .unwrap();
-        let first = stream2.next_event().await.unwrap().unwrap();
-        assert_eq!(first.seq, 1);
-        drop(stream2);
-
-        for _ in 0..50 {
-            if disconnect_flag.load(Ordering::Acquire) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            disconnect_flag.load(Ordering::Acquire),
-            "server should observe client stream drop via XPC_ERROR_CONNECTION_INVALID"
-        );
-
-        server.shutdown();
-    }
-
-    #[tokio::test]
-    async fn anonymous_xpc_peer_disconnect_hook_fires() {
-        let seen_peer = Arc::new(AtomicU64::new(0));
-        let disconnected_peer = Arc::new(AtomicU64::new(0));
-
-        let seen_clone = seen_peer.clone();
-        let handler: XpcRequestHandler = Arc::new(move |req| {
-            seen_clone.store(req.peer_id, Ordering::Release);
-            Box::pin(
-                async move { Ok(serde_json::to_vec(&json!({ "peerId": req.peer_id })).unwrap()) },
-            )
-        });
-        let disc_clone = disconnected_peer.clone();
-        let on_disconnect: PeerDisconnectHook = Arc::new(move |peer_id| {
-            disc_clone.store(peer_id, Ordering::Release);
-        });
-
-        let (server, endpoint) = XpcServer::bind_anonymous_with_disconnect(
-            tokio::runtime::Handle::current(),
-            handler,
-            Some(on_disconnect),
-        )
-        .unwrap();
-        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
-        let reply = client
-            .request("ping", b"{}", Some(Duration::from_secs(5)))
-            .await
-            .unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
-        let pid = parsed["peerId"].as_u64().unwrap();
-        assert!(pid > 0);
-        assert_eq!(seen_peer.load(Ordering::Acquire), pid);
-
-        client.cancel();
-        drop(client);
-
-        for _ in 0..50 {
-            if disconnected_peer.load(Ordering::Acquire) == pid {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            disconnected_peer.load(Ordering::Acquire),
-            pid,
-            "disconnect hook should fire with the disconnected peer_id"
-        );
-
-        server.shutdown();
-    }
-}
+mod tests;

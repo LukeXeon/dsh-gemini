@@ -1,0 +1,668 @@
+use super::*;
+use dsh_gemini_xpc::{XpcClient, XpcServer};
+
+#[test]
+fn idle_fallback_does_not_fire_while_waiting_input_or_showing_card() {
+    assert!(!should_complete_on_idle(IdleCheck {
+        running: false,
+        user_seen: true,
+        waiting_input: true,
+        has_card: false,
+        mcp_in_flight: false,
+        has_row: true,
+        has_markdown: true,
+        started_elapsed: Duration::from_secs(30),
+        idle_elapsed: Some(Duration::from_secs(30)),
+    }));
+    assert!(!should_complete_on_idle(IdleCheck {
+        running: false,
+        user_seen: true,
+        waiting_input: false,
+        has_card: true,
+        mcp_in_flight: false,
+        has_row: true,
+        has_markdown: true,
+        started_elapsed: Duration::from_secs(30),
+        idle_elapsed: Some(Duration::from_secs(30)),
+    }));
+    assert!(!should_complete_on_idle(IdleCheck {
+        running: false,
+        user_seen: true,
+        waiting_input: false,
+        has_card: false,
+        mcp_in_flight: true,
+        has_row: true,
+        has_markdown: true,
+        started_elapsed: Duration::from_secs(30),
+        idle_elapsed: Some(Duration::from_secs(30)),
+    }));
+}
+
+#[test]
+fn idle_fallback_tolerates_transient_mcp_gaps_and_fires_after_threshold() {
+    assert!(!should_complete_on_idle(IdleCheck {
+        running: false,
+        user_seen: true,
+        waiting_input: false,
+        has_card: false,
+        mcp_in_flight: false,
+        has_row: true,
+        has_markdown: true,
+        started_elapsed: Duration::from_secs(10),
+        idle_elapsed: Some(Duration::from_secs(4)),
+    }));
+    assert!(should_complete_on_idle(IdleCheck {
+        running: false,
+        user_seen: true,
+        waiting_input: false,
+        has_card: false,
+        mcp_in_flight: false,
+        has_row: true,
+        has_markdown: true,
+        started_elapsed: Duration::from_secs(20),
+        idle_elapsed: Some(Duration::from_secs(13)),
+    }));
+    // Thinking-only row without markdown completes after IDLE_FALLBACK_WITHOUT_ROW instead of hanging forever.
+    assert!(!should_complete_on_idle(IdleCheck {
+        running: false,
+        user_seen: true,
+        waiting_input: false,
+        has_card: false,
+        mcp_in_flight: false,
+        has_row: true,
+        has_markdown: false,
+        started_elapsed: Duration::from_secs(20),
+        idle_elapsed: Some(Duration::from_secs(13)),
+    }));
+    assert!(should_complete_on_idle(IdleCheck {
+        running: false,
+        user_seen: true,
+        waiting_input: false,
+        has_card: false,
+        mcp_in_flight: false,
+        has_row: true,
+        has_markdown: false,
+        started_elapsed: Duration::from_secs(25),
+        idle_elapsed: Some(Duration::from_secs(21)),
+    }));
+}
+
+#[test]
+fn reset_token_usage_guards_against_stale_telemetry_overwrites() {
+    let gemini = GeminiHandle::detached_for_test();
+    let state = AppState::new(gemini);
+    state.ingest_telemetry(json!({
+        "tokenUsage": { "turns": 5, "totalTokens": 12000 },
+        "ackResetEpoch": 0,
+    }));
+    let ep = state.reset_token_usage();
+    assert_eq!(ep, 1);
+    assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 0);
+
+    // Stale heartbeat with ackResetEpoch 0 must NOT overwrite the reset zeroed counters.
+    state.ingest_telemetry(json!({
+        "tokenUsage": { "turns": 5, "totalTokens": 12000 },
+        "ackResetEpoch": 0,
+    }));
+    assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 0);
+
+    // Once plugin acknowledges epoch 1, fresh usage is recorded normally.
+    state.ingest_telemetry(json!({
+        "tokenUsage": { "turns": 1, "totalTokens": 350 },
+        "ackResetEpoch": 1,
+    }));
+    assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 350);
+}
+
+#[tokio::test]
+async fn xpc_rpc_routes_work_and_panel_show_triggers_callback() {
+    let gemini = GeminiHandle::detached_for_test();
+    let state = AppState::new(gemini);
+    let panel_shown = Arc::new(AtomicBool::new(false));
+    let panel_flag = panel_shown.clone();
+    state.set_show_panel_callback(Arc::new(move || {
+        panel_flag.store(true, Ordering::Release);
+    }));
+
+    let (server, endpoint) =
+        XpcServer::bind_anonymous(tokio::runtime::Handle::current(), xpc_handler(state)).unwrap();
+    let client = XpcClient::connect_endpoint(&endpoint).unwrap();
+
+    let health_bytes = client
+        .request("health", b"{}", Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let health: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert!(health.get("phase").is_some());
+
+    let models_bytes = client
+        .request("models", b"{}", Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let models: serde_json::Value = serde_json::from_slice(&models_bytes).unwrap();
+    assert!(models["models"].is_array());
+
+    let _ = client
+        .request("panel_show", b"{}", Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert!(panel_shown.load(Ordering::Acquire));
+
+    let err = client
+        .request("nonexistent_method", b"{}", Some(Duration::from_secs(5)))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown XPC method"));
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn stop_turn_settles_first_message_blind_spot_and_pre_send_cancellation() {
+    use crate::gemini::worker::Cmd;
+
+    let (gemini, rx) = GeminiHandle::with_receiver_for_test();
+    let state = AppState::new(gemini);
+    let (server, endpoint) =
+        XpcServer::bind_anonymous(tokio::runtime::Handle::current(), xpc_handler(state)).unwrap();
+    let client = XpcClient::connect_endpoint(&endpoint).unwrap();
+
+    // Fake driver thread simulating:
+    // - turn 101: cancelled BEFORE send.press() (`submitted: false`)
+    // - turn 102: first message (`chatId: None`), send.press() clicked (`submitted_tx` fired),
+    //   then cancelled while waiting for sidebar -> harvests `chat_first_102` and stops!
+    let worker_thread = std::thread::spawn(move || {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                Cmd::SendTurn {
+                    turn_id: 101,
+                    cancel,
+                    reply,
+                    ..
+                } => {
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = reply.send(Ok(SendTurnOutcome {
+                        submitted: false,
+                        chat_id: None,
+                        stopped: true,
+                    }));
+                }
+                Cmd::SendTurn {
+                    turn_id: 102,
+                    cancel,
+                    mut submitted_tx,
+                    reply,
+                    ..
+                } => {
+                    if let Some(stx) = submitted_tx.take() {
+                        let _ = stx.send(None);
+                    }
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                    let _ = reply.send(Ok(SendTurnOutcome {
+                        submitted: true,
+                        chat_id: Some("chat_first_102".into()),
+                        stopped: true,
+                    }));
+                    break;
+                }
+                Cmd::Stop { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                Cmd::Unwatch { .. } => {}
+                _ => {}
+            }
+        }
+    });
+
+    // 1. Pre-send cancel (turn 101):
+    let stream_101 = client
+        .open_stream(
+            "send_turn",
+            br#"{"turnId":101,"text":"unsent msg"}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let resp_101 = client
+        .request(
+            "stop_turn",
+            br#"{"turnId":101}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    let json_101: serde_json::Value = serde_json::from_slice(&resp_101).unwrap();
+    assert_eq!(json_101["submitted"], false);
+    assert!(json_101["chatId"].is_null());
+    drop(stream_101);
+
+    // 2. First-message post-click blind-spot cancel (turn 102):
+    let mut stream_102 = client
+        .open_stream(
+            "send_turn",
+            br#"{"turnId":102,"text":"first msg in new session"}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    let ev = stream_102.next_event().await.unwrap().unwrap();
+    let ev_json: serde_json::Value = serde_json::from_slice(&ev.payload).unwrap();
+    assert_eq!(ev_json["type"], "submitted");
+
+    let resp_102 = client
+        .request(
+            "stop_turn",
+            br#"{"turnId":102}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    let json_102: serde_json::Value = serde_json::from_slice(&resp_102).unwrap();
+    assert_eq!(json_102["submitted"], true);
+    assert_eq!(json_102["chatId"], "chat_first_102");
+
+    drop(stream_102);
+    server.shutdown();
+    let _ = worker_thread.join();
+}
+
+#[test]
+fn quota_banner_without_answer_fails_turn_but_answered_turn_completes() {
+    let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
+    let state = AppState::new(gemini);
+    let observe = |turn_id: i64, quota_exhausted: bool, markdown: Option<&str>| {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.active_turns.lock().insert(
+            turn_id,
+            ActiveTurn {
+                tx,
+                chat_id: "c_1".into(),
+                last_chat_title: None,
+                last_markdown: String::new(),
+                last_obs_fingerprint: 0,
+                idle_since: None,
+                finished_since: None,
+                user_seen: true,
+                started_at: Instant::now(),
+            },
+        );
+        let row = markdown.map(|md| {
+            Box::new(crate::gemini::ui::AssistantRow {
+                markdown: Some(md.into()),
+                finished: true,
+                ..Default::default()
+            })
+        });
+        state.on_driver_event(DriverEvent::Observation {
+            chat_id: "c_1".into(),
+            turn_id,
+            chat_title: Some("任务标题".into()),
+            running: false,
+            user_seen: true,
+            quota_exhausted,
+            row: row.clone(),
+        });
+        // When finished with markdown, allow the stabilization window to settle on the next tick.
+        if let Some(active) = state.active_turns.lock().get_mut(&turn_id) {
+            if active.finished_since.is_some() {
+                active.finished_since = Some(
+                    Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50),
+                );
+            }
+        }
+        if state.active_turns.lock().contains_key(&turn_id) && markdown.is_some() {
+            state.on_driver_event(DriverEvent::Observation {
+                chat_id: "c_1".into(),
+                turn_id,
+                chat_title: Some("任务标题".into()),
+                running: false,
+                user_seen: true,
+                quota_exhausted,
+                row,
+            });
+        }
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(serde_json::to_value(ev).unwrap());
+        }
+        (events, state.active_turns.lock().contains_key(&turn_id))
+    };
+
+    let (events, still_active) = observe(1, true, None);
+    assert!(!still_active);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "error");
+    let message = events[0]["message"].as_str().unwrap();
+    assert!(message.contains("额度已用完"));
+
+    let (events, still_active) = observe(2, true, Some("已完成"));
+    assert!(!still_active);
+    assert_eq!(events.last().unwrap()["type"], "done");
+    assert_eq!(events.last().unwrap()["reason"], "completed");
+
+    // Cached `QuotaState::Exhausted` alone (without a live banner) must NOT kill a slow-starting
+    // turn before `user_seen` and idle fallback have settled, so post-reset turns survive; once
+    // idle fallback settles with empty output, it fails as `QUOTA` instead of empty `Done`.
+    state.status.lock().quota = QuotaState::Exhausted;
+    let (tx3, mut rx3) = mpsc::unbounded_channel();
+    state.active_turns.lock().insert(
+        3,
+        ActiveTurn {
+            tx: tx3,
+            chat_id: "c_1".into(),
+            last_chat_title: None,
+            last_markdown: String::new(),
+            last_obs_fingerprint: 0,
+            idle_since: None,
+            finished_since: None,
+            user_seen: false,
+            started_at: Instant::now() - Duration::from_secs(12),
+        },
+    );
+    state.on_driver_event(DriverEvent::Observation {
+        chat_id: "c_1".into(),
+        turn_id: 3,
+        chat_title: None,
+        running: false,
+        user_seen: false,
+        quota_exhausted: false,
+        row: None,
+    });
+    assert!(
+        state.active_turns.lock().contains_key(&3),
+        "slow-starting turn without user_seen or banner must not be killed by stale pool state"
+    );
+    assert!(rx3.try_recv().is_err());
+
+    state.active_turns.lock().get_mut(&3).unwrap().idle_since =
+        Some(Instant::now() - IDLE_FALLBACK_WITHOUT_ROW - Duration::from_secs(1));
+    state.on_driver_event(DriverEvent::Observation {
+        chat_id: "c_1".into(),
+        turn_id: 3,
+        chat_title: None,
+        running: false,
+        user_seen: true,
+        quota_exhausted: false,
+        row: None,
+    });
+    assert!(!state.active_turns.lock().contains_key(&3));
+    let settled_ev = serde_json::to_value(rx3.try_recv().unwrap()).unwrap();
+    assert_eq!(settled_ev["type"], "error");
+    assert!(settled_ev["message"]
+        .as_str()
+        .unwrap()
+        .contains("额度已用完"));
+}
+
+#[test]
+fn finished_stabilization_window_captures_late_markdown_tail() {
+    let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
+    let state = AppState::new(gemini);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    state.active_turns.lock().insert(
+        77,
+        ActiveTurn {
+            tx,
+            chat_id: "c_stab".into(),
+            last_chat_title: None,
+            last_markdown: String::new(),
+            last_obs_fingerprint: 0,
+            idle_since: None,
+            finished_since: None,
+            user_seen: true,
+            started_at: Instant::now(),
+        },
+    );
+    let send_obs = |md: &str, running: bool, finished: bool| {
+        state.on_driver_event(DriverEvent::Observation {
+            chat_id: "c_stab".into(),
+            turn_id: 77,
+            chat_title: None,
+            running,
+            user_seen: true,
+            quota_exhausted: false,
+            row: Some(Box::new(crate::gemini::ui::AssistantRow {
+                markdown: Some(md.into()),
+                finished,
+                ..Default::default()
+            })),
+        });
+    };
+
+    // 1. First `finished && !running` arrives with partial text -> must NOT complete immediately.
+    send_obs("Hello", false, true);
+    assert!(state.active_turns.lock().contains_key(&77));
+    let ev1 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+    assert_eq!(ev1["type"], "observation");
+    assert!(rx.try_recv().is_err());
+
+    // 2. Late markdown tail arrives -> resets stabilization window, still active.
+    state
+        .active_turns
+        .lock()
+        .get_mut(&77)
+        .unwrap()
+        .finished_since =
+        Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
+    send_obs("Hello, full tail!", false, true);
+    assert!(state.active_turns.lock().contains_key(&77));
+    let ev2 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+    assert_eq!(ev2["type"], "observation");
+    assert!(rx.try_recv().is_err());
+
+    // 3. Once unchanged for >= FINISHED_STABILIZATION_WINDOW -> emits Done with full tail.
+    state
+        .active_turns
+        .lock()
+        .get_mut(&77)
+        .unwrap()
+        .finished_since =
+        Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
+    send_obs("Hello, full tail!", false, true);
+    assert!(!state.active_turns.lock().contains_key(&77));
+    let ev3 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+    assert_eq!(ev3["type"], "observation");
+    let done = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+    assert_eq!(done["type"], "done");
+    assert_eq!(done["markdown"], "Hello, full tail!");
+}
+
+#[tokio::test]
+async fn duplicate_turn_id_and_concurrency_cap_are_rejected() {
+    let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
+    let state = AppState::new(gemini);
+    let (server, endpoint) = XpcServer::bind_anonymous(
+        tokio::runtime::Handle::current(),
+        xpc_handler(state.clone()),
+    )
+    .unwrap();
+    let client = XpcClient::connect_endpoint(&endpoint).unwrap();
+
+    // Pre-populate active turn 500 to test duplicate turn_id rejection.
+    let (tx_existing, _rx_existing) = mpsc::unbounded_channel();
+    state.active_turns.lock().insert(
+        500,
+        ActiveTurn {
+            tx: tx_existing,
+            chat_id: "c_existing".into(),
+            last_chat_title: None,
+            last_markdown: String::new(),
+            last_obs_fingerprint: 0,
+            idle_since: None,
+            finished_since: None,
+            user_seen: false,
+            started_at: Instant::now(),
+        },
+    );
+
+    let mut dup_stream = client
+        .open_stream(
+            "send_turn",
+            br#"{"turnId":500,"text":"duplicate"}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    let dup_ev = dup_stream.next_event().await.unwrap().unwrap();
+    let dup_body = String::from_utf8_lossy(&dup_ev.payload);
+    assert!(dup_body.contains("重复的 turn_id"), "got: {dup_body}");
+
+    // Fill up to MAX_CONCURRENT_ACTIVE_TURNS to test concurrency cap rejection.
+    for i in 1..MAX_CONCURRENT_ACTIVE_TURNS {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state.active_turns.lock().insert(
+            600 + i as i64,
+            ActiveTurn {
+                tx,
+                chat_id: format!("c_{i}"),
+                last_chat_title: None,
+                last_markdown: String::new(),
+                last_obs_fingerprint: 0,
+                idle_since: None,
+                finished_since: None,
+                user_seen: false,
+                started_at: Instant::now(),
+            },
+        );
+    }
+    let mut cap_stream = client
+        .open_stream(
+            "send_turn",
+            br#"{"turnId":999,"text":"over cap"}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    let cap_ev = cap_stream.next_event().await.unwrap().unwrap();
+    let cap_body = String::from_utf8_lossy(&cap_ev.payload);
+    assert!(cap_body.contains("并发上限"), "got: {cap_body}");
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset() {
+    use crate::gemini::worker::Cmd;
+
+    let (gemini, rx) = GeminiHandle::with_receiver_for_test();
+    let state = AppState::new(gemini);
+
+    let worker_thread = std::thread::spawn(move || {
+        while let Ok(cmd) = rx.recv() {
+            if let Cmd::DeleteChat { reply, .. } = cmd {
+                let _ = reply.send(Ok(()));
+                break;
+            }
+        }
+    });
+
+    // 1. Competing XPC peer cannot hijack an active MCP lease until primary peer disconnects.
+    *state.active_mcp_peer.lock() = Some(10);
+    *state.last_mcp_reg.lock() = Some(RegisterMcpRequest {
+        server_url: "http://127.0.0.1:40001/mcp".into(),
+        token: "tok-owner".into(),
+        server_name: Some("dsh".into()),
+        description: "owner".into(),
+        restart_if_changed: true,
+    });
+    assert!(state.has_registered_mcp_peer(10));
+    assert!(state.has_other_registered_mcp_peer(20));
+    let competing = state
+        .apply_mcp_registration(
+            RegisterMcpRequest {
+                server_url: "http://127.0.0.1:40002/mcp".into(),
+                token: "tok-competing".into(),
+                server_name: Some("dsh".into()),
+                description: "competing".into(),
+                restart_if_changed: true,
+            },
+            Some(20),
+        )
+        .unwrap();
+    assert!(!competing.changed && !competing.restarted);
+    assert_eq!(*state.active_mcp_peer.lock(), Some(10));
+    state.on_xpc_peer_disconnect(10);
+    assert!(!state.has_any_registered_mcp_peer());
+
+    // 2. `stop_turn_by_id` preserves `submitted: true` even when `settled_tx` holds an error.
+    let ctrl = state.register_turn_control(801, None);
+    ctrl.submitted.store(true, Ordering::Release);
+    let _ = ctrl.settled_tx.send(Some(Err(
+        "消息已发送，但没有在 Gemini 侧栏里找到新对话".into()
+    )));
+    let stop_outcome = state.stop_turn_by_id(801).await.unwrap();
+    assert!(stop_outcome.submitted);
+    assert!(stop_outcome.stopped);
+
+    // 3. `delete_chat_by_id` drains `active_turns` and cancels in-flight `TurnControl`.
+    let ctrl_del = state.register_turn_control(802, Some("c_del".into()));
+    let (tx_del, mut rx_del) = mpsc::unbounded_channel();
+    state.active_turns.lock().insert(
+        802,
+        ActiveTurn {
+            tx: tx_del,
+            chat_id: "c_del".into(),
+            last_chat_title: None,
+            last_markdown: "partial".into(),
+            last_obs_fingerprint: 0,
+            idle_since: None,
+            finished_since: None,
+            user_seen: true,
+            started_at: Instant::now(),
+        },
+    );
+    state.delete_chat_by_id("c_del").await.unwrap();
+    assert!(!state.active_turns.lock().contains_key(&802));
+    assert!(ctrl_del.cancel.load(Ordering::Acquire));
+    let del_ev = serde_json::to_value(rx_del.try_recv().unwrap()).unwrap();
+    assert_eq!(del_ev["type"], "done");
+    assert_eq!(del_ev["reason"], "stopped");
+
+    // 4. Changing `steps` while `!running` resets `idle_since` so tool-executing turns survive.
+    let (tx_fp, _rx_fp) = mpsc::unbounded_channel();
+    state.active_turns.lock().insert(
+        803,
+        ActiveTurn {
+            tx: tx_fp,
+            chat_id: "c_fp".into(),
+            last_chat_title: None,
+            last_markdown: "过渡文本".into(),
+            last_obs_fingerprint: compute_obs_fingerprint(
+                "过渡文本",
+                None,
+                None,
+                &["step1".into()],
+            ),
+            idle_since: Some(Instant::now() - Duration::from_secs(11)),
+            finished_since: None,
+            user_seen: true,
+            started_at: Instant::now() - Duration::from_secs(20),
+        },
+    );
+    state.on_driver_event(DriverEvent::Observation {
+        chat_id: "c_fp".into(),
+        turn_id: 803,
+        chat_title: None,
+        running: false,
+        user_seen: true,
+        quota_exhausted: false,
+        row: Some(Box::new(crate::gemini::ui::AssistantRow {
+            markdown: Some("过渡文本".into()),
+            steps: vec!["step1".into(), "step2".into()],
+            finished: false,
+            ..Default::default()
+        })),
+    });
+    assert!(
+        state.active_turns.lock().contains_key(&803),
+        "step progress must reset idle_since rather than completing prematurely"
+    );
+
+    let _ = worker_thread.join();
+}

@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -32,20 +32,24 @@ async function probeHealth(daemon: DaemonClient, timeoutMs = 2_500): Promise<boo
   }
 }
 
-function tryBootstrapLaunchAgent(): boolean {
+function runLaunchctl(args: string[], timeoutMs = 4_000): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    execFile('/bin/launchctl', args, { timeout: timeoutMs }, (err) => {
+      resolvePromise(!err)
+    })
+  })
+}
+
+async function tryBootstrapLaunchAgent(daemon: DaemonClient): Promise<boolean> {
   if (!existsSync(LAUNCH_AGENT_PLIST)) return false
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
   if (uid === undefined) return false
-  try {
-    execFileSync('/bin/launchctl', ['bootstrap', `gui/${uid}`, LAUNCH_AGENT_PLIST], {
-      stdio: 'ignore',
-      timeout: 5_000,
-    })
-    return true
-  } catch {
-    // Already bootstrapped or launchd rejected; caller will probe health next.
+  await runLaunchctl(['bootstrap', `gui/${uid}`, LAUNCH_AGENT_PLIST])
+  if (await probeHealth(daemon, 2_000)) {
     return true
   }
+  await runLaunchctl(['kickstart', `gui/${uid}/io.dsh.gemini-daemon`])
+  return await probeHealth(daemon, 2_500)
 }
 
 function resolveCandidateTargets(configuredAppPath?: string): Array<{ kind: 'app' | 'bin'; path: string }> {
@@ -106,12 +110,10 @@ export async function ensureDaemonRunning(options: DaemonLaunchOptions): Promise
   }
 
   let launchedTarget: string | undefined
-  if (tryBootstrapLaunchAgent()) {
+  if (await tryBootstrapLaunchAgent(options.daemon)) {
     launchedTarget = LAUNCH_AGENT_PLIST
     options.logger?.info(`dsh-gemini bootstrapped LaunchAgent: ${LAUNCH_AGENT_PLIST}`)
-    if (await probeHealth(options.daemon, 3_000)) {
-      return { online: true, started: true, target: launchedTarget }
-    }
+    return { online: true, started: true, target: launchedTarget }
   } else {
     const candidates = resolveCandidateTargets(options.daemonAppPath)
     const target = candidates[0]

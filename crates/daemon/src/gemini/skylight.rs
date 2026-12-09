@@ -64,7 +64,7 @@ type SlpsSetFrontProcessWithOptionsFn =
     unsafe extern "C" fn(*mut ProcessSerialNumber, u32, u32) -> i32;
 type SlpsPostEventRecordToFn = unsafe extern "C" fn(*mut ProcessSerialNumber, *mut u8) -> i32;
 type SlsGetWindowBoundsFn = unsafe extern "C" fn(i32, u32, *mut CGRect) -> i32;
-type SlsWindowIsOrderedInFn = unsafe extern "C" fn(i32, u32, *mut bool) -> i32;
+type SlsWindowIsOrderedInFn = unsafe extern "C" fn(i32, u32, *mut u8) -> i32;
 type SlsNotifyCallbackFn = unsafe extern "C" fn(u32, *mut c_void, usize, *mut c_void, i32);
 type SlsRegisterConnectionNotifyProcFn =
     unsafe extern "C" fn(i32, SlsNotifyCallbackFn, u32, *mut c_void) -> i32;
@@ -94,6 +94,7 @@ const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_VK_ANSI_V: u16 = 0x09;
+const K_VK_ESCAPE: u16 = 0x35;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -302,9 +303,9 @@ pub fn process_layer0_windows(pid: i32) -> Vec<WindowInfo> {
             .unwrap_or(false);
         if cid != 0 {
             if let Some(is_ordered) = syms.window_is_ordered_in {
-                let mut sls_ord = false;
+                let mut sls_ord: u8 = 0;
                 if unsafe { is_ordered(cid, wid, &mut sls_ord) } == 0 {
-                    ordered_in = sls_ord;
+                    ordered_in = sls_ord != 0;
                 }
             }
         }
@@ -390,7 +391,7 @@ pub fn discover_remote_ax_windows(pid: i32) -> Vec<AXUIElementRef> {
 
     // 1. Check previously observed element IDs for this PID first (sub-millisecond hit).
     let cached_ids: Vec<u64> = remote_cache().lock().get(&pid).cloned().unwrap_or_default();
-    for elem_id in cached_ids {
+    for &elem_id in &cached_ids {
         try_elem(
             elem_id,
             &mut found_wids,
@@ -405,6 +406,9 @@ pub fn discover_remote_ax_windows(pid: i32) -> Vec<AXUIElementRef> {
     // 2. Bounded scan across low element IDs (capped at 100ms) until all target windows are found.
     let deadline = Instant::now() + Duration::from_millis(100);
     for elem_id in 0u64..1000 {
+        if cached_ids.contains(&elem_id) {
+            continue;
+        }
         if elem_id % 32 == 0 && Instant::now() >= deadline {
             break;
         }
@@ -649,6 +653,40 @@ pub fn post_cmd_v_to_pid(pid: i32) -> Result<(), String> {
         CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
         CGEventPostToPid(pid, down);
         std::thread::sleep(Duration::from_millis(12));
+        CGEventPostToPid(pid, up);
+        CFRelease(down as CFTypeRef);
+        CFRelease(up as CFTypeRef);
+        if !source.is_null() {
+            CFRelease(source as CFTypeRef);
+        }
+    }
+    Ok(())
+}
+
+/// Post an `Escape` keystroke directly to `pid`'s event queue via `CGEventPostToPid` without
+/// activating the process, used as a zero-focus fallback to dismiss lingering floating menus.
+pub fn post_escape_to_pid(pid: i32) -> Result<(), String> {
+    if pid <= 0 {
+        return Err("无效的目标进程 PID".into());
+    }
+    unsafe {
+        let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+        let down = CGEventCreateKeyboardEvent(source, K_VK_ESCAPE, true);
+        let up = CGEventCreateKeyboardEvent(source, K_VK_ESCAPE, false);
+        if down.is_null() || up.is_null() {
+            if !down.is_null() {
+                CFRelease(down as CFTypeRef);
+            }
+            if !up.is_null() {
+                CFRelease(up as CFTypeRef);
+            }
+            if !source.is_null() {
+                CFRelease(source as CFTypeRef);
+            }
+            return Err("创建 CGEvent Escape 事件失败".into());
+        }
+        CGEventPostToPid(pid, down);
+        std::thread::sleep(Duration::from_millis(8));
         CGEventPostToPid(pid, up);
         CFRelease(down as CFTypeRef);
         CFRelease(up as CFTypeRef);

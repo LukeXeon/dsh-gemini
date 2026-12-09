@@ -68,13 +68,17 @@ unsafe impl Send for El {}
 
 impl Drop for El {
     fn drop(&mut self) {
-        unsafe { CFRelease(self.0 as CFTypeRef) }
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0 as CFTypeRef) }
+        }
     }
 }
 
 impl Clone for El {
     fn clone(&self) -> Self {
-        unsafe { CFRetain(self.0 as CFTypeRef) };
+        if !self.0.is_null() {
+            unsafe { CFRetain(self.0 as CFTypeRef) };
+        }
         El(self.0)
     }
 }
@@ -82,12 +86,14 @@ impl Clone for El {
 impl PartialEq for El {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
-            || unsafe {
-                core_foundation_sys::base::CFEqual(
-                    self.0 as core_foundation_sys::base::CFTypeRef,
-                    other.0 as core_foundation_sys::base::CFTypeRef,
-                ) != 0
-            }
+            || (!self.0.is_null()
+                && !other.0.is_null()
+                && unsafe {
+                    core_foundation_sys::base::CFEqual(
+                        self.0 as core_foundation_sys::base::CFTypeRef,
+                        other.0 as core_foundation_sys::base::CFTypeRef,
+                    ) != 0
+                })
     }
 }
 
@@ -292,6 +298,39 @@ pub fn system_focused_target() -> Option<(i32, Option<u32>)> {
     }
 }
 
+/// Query the currently focused `CGWindowID` of `pid` with a short non-blocking timeout.
+pub fn focused_window_id(pid: i32) -> Option<u32> {
+    if pid <= 0 || !is_trusted() {
+        return None;
+    }
+    unsafe {
+        let app_el = AXUIElementCreateApplication(pid);
+        if app_el.is_null() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(app_el, 0.15);
+        let win_attr = cfstr("AXFocusedWindow");
+        let mut win_ref: CFTypeRef = ptr::null();
+        let wid =
+            if AXUIElementCopyAttributeValue(app_el, win_attr.as_concrete_TypeRef(), &mut win_ref)
+                == kAXErrorSuccess
+                && !win_ref.is_null()
+            {
+                let w = if is_ax_element(win_ref) {
+                    super::skylight::ax_element_window_id(win_ref as AXUIElementRef)
+                } else {
+                    None
+                };
+                CFRelease(win_ref);
+                w
+            } else {
+                None
+            };
+        CFRelease(app_el as CFTypeRef);
+        wid
+    }
+}
+
 /// Ask macOS to show the Accessibility permission prompt for this process.
 pub fn prompt_trust() -> bool {
     unsafe {
@@ -307,22 +346,30 @@ pub fn prompt_trust() -> bool {
 impl El {
     pub fn app(pid: i32) -> El {
         let e = unsafe { AXUIElementCreateApplication(pid) };
-        unsafe { AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS) };
+        if !e.is_null() {
+            unsafe { AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS) };
+        }
         El(e)
     }
 
     /// Per-element IPC timeout (seconds). Short timeouts are needed for actions such as
     /// AXShowMenu that block until the menu closes.
     pub fn set_timeout(&self, secs: f32) {
-        unsafe { AXUIElementSetMessagingTimeout(self.0, secs) };
+        if !self.0.is_null() {
+            unsafe { AXUIElementSetMessagingTimeout(self.0, secs) };
+        }
     }
 
     /// Wrap a +0 reference by retaining it and clamping its IPC timeout so child nodes never
     /// fall back to macOS's 6-second default timeout and freeze the driver thread.
     unsafe fn retain_from(r: CFTypeRef) -> El {
-        CFRetain(r);
+        if !r.is_null() {
+            CFRetain(r);
+        }
         let e = r as AXUIElementRef;
-        AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS);
+        if !e.is_null() {
+            AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS);
+        }
         El(e)
     }
 
@@ -428,7 +475,9 @@ impl El {
 
     /// Wrap an already-owned (+1) `AXUIElementRef`, clamping its IPC timeout.
     unsafe fn from_owned(e: AXUIElementRef) -> El {
-        AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS);
+        if !e.is_null() {
+            AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS);
+        }
         El(e)
     }
 
@@ -568,13 +617,26 @@ impl El {
     }
 
     pub fn perform(&self, action: &str) -> Result<(), i32> {
-        let a = cfstr(action);
-        let err = unsafe { AXUIElementPerformAction(self.0, a.as_concrete_TypeRef()) };
-        if err == kAXErrorSuccess {
-            Ok(())
-        } else {
-            Err(err)
+        if self.0.is_null() {
+            return Err(kAXErrorFailure);
         }
+        let a = cfstr(action);
+        let max_retries = if action == "AXShowMenu" { 0 } else { 2 };
+        let mut last_err = kAXErrorFailure;
+        for attempt in 0..=max_retries {
+            let err = unsafe { AXUIElementPerformAction(self.0, a.as_concrete_TypeRef()) };
+            record_ax_error(err);
+            if err == kAXErrorSuccess {
+                return Ok(());
+            }
+            last_err = err;
+            if is_transient_ax_error(err) && attempt < max_retries {
+                std::thread::sleep(Duration::from_millis(30 * (attempt as u64 + 1)));
+                continue;
+            }
+            break;
+        }
+        Err(last_err)
     }
 
     pub fn press(&self) -> Result<(), i32> {
@@ -582,13 +644,31 @@ impl El {
     }
 
     fn set_raw(&self, attr: &str, value: CFTypeRef) -> Result<(), i32> {
-        let a = cfstr(attr);
-        let err = unsafe { AXUIElementSetAttributeValue(self.0, a.as_concrete_TypeRef(), value) };
-        if err == kAXErrorSuccess {
-            Ok(())
-        } else {
-            Err(err)
+        if self.0.is_null() {
+            return Err(kAXErrorFailure);
         }
+        let a = cfstr(attr);
+        let mut last_err = kAXErrorFailure;
+        for attempt in 0..=2usize {
+            let err =
+                unsafe { AXUIElementSetAttributeValue(self.0, a.as_concrete_TypeRef(), value) };
+            record_ax_error(err);
+            if err == kAXErrorSuccess {
+                return Ok(());
+            }
+            last_err = err;
+            if is_transient_ax_error(err) && attempt < 2 {
+                std::thread::sleep(Duration::from_millis(30 * (attempt as u64 + 1)));
+                continue;
+            }
+            break;
+        }
+        Err(last_err)
+    }
+
+    pub fn set_num(&self, attr: &str, value: f64) -> Result<(), i32> {
+        let num = CFNumber::from(value);
+        self.set_raw(attr, num.as_CFTypeRef())
     }
 
     pub fn set_str(&self, attr: &str, value: &str) -> Result<(), i32> {
@@ -630,141 +710,6 @@ impl El {
     }
 }
 
-/// Event-driven AXObserver running on a dedicated CFRunLoop thread.
-/// Fires `on_event` within milliseconds whenever the target app unhides, activates, or opens a window.
-pub struct AppObserver {
-    pid: i32,
-    stop_flag: Arc<AtomicBool>,
-    runloop: Option<usize>, // CFRunLoopRef stored as usize for Send
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-const OBSERVER_NOTIFICATIONS: &[&str] = &[
-    "AXApplicationShown",
-    "AXApplicationActivated",
-    "AXWindowCreated",
-    "AXFocusedWindowChanged",
-    "AXMainWindowChanged",
-    "AXWindowMoved",
-    "AXWindowResized",
-    "AXWindowDeminiaturized",
-];
-
-struct ObserverCtx {
-    on_event: Box<dyn Fn(&str) + Send + Sync>,
-}
-
-unsafe extern "C" fn ax_observer_cb(
-    _observer: AXObserverRef,
-    _element: AXUIElementRef,
-    notification: core_foundation_sys::string::CFStringRef,
-    refcon: *mut c_void,
-) {
-    if !refcon.is_null() {
-        let notif_name = if notification.is_null() {
-            String::new()
-        } else {
-            CFString::wrap_under_get_rule(notification).to_string()
-        };
-        let ctx = &*(refcon as *const ObserverCtx);
-        (ctx.on_event)(&notif_name);
-    }
-}
-
-impl AppObserver {
-    pub fn start(pid: i32, on_event: impl Fn(&str) + Send + Sync + 'static) -> Option<AppObserver> {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_clone = stop_flag.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<Option<usize>>();
-
-        let handle = std::thread::Builder::new()
-            .name(format!("gemini-ax-observer-{pid}"))
-            .spawn(move || unsafe {
-                let mut obs: AXObserverRef = ptr::null_mut();
-                if AXObserverCreate(pid, ax_observer_cb, &mut obs) != kAXErrorSuccess
-                    || obs.is_null()
-                {
-                    let _ = tx.send(None);
-                    return;
-                }
-                let app_el = AXUIElementCreateApplication(pid);
-                let ctx = Box::into_raw(Box::new(ObserverCtx {
-                    on_event: Box::new(on_event),
-                }));
-                for notif in OBSERVER_NOTIFICATIONS {
-                    let n = cfstr(notif);
-                    let _ = AXObserverAddNotification(
-                        obs,
-                        app_el,
-                        n.as_concrete_TypeRef(),
-                        ctx as *mut c_void,
-                    );
-                }
-                let rl = CFRunLoop::get_current();
-                let src = AXObserverGetRunLoopSource(obs);
-                core_foundation_sys::runloop::CFRunLoopAddSource(
-                    rl.as_concrete_TypeRef(),
-                    src,
-                    kCFRunLoopDefaultMode,
-                );
-                let rl_ref = rl.as_concrete_TypeRef();
-                // Retain once for AppObserver (released in Drop) and keep one for this thread.
-                CFRetain(rl_ref as CFTypeRef);
-                let _ = tx.send(Some(rl_ref as usize));
-
-                while !stop_clone.load(Ordering::Relaxed) {
-                    core_foundation_sys::runloop::CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0);
-                }
-
-                for notif in OBSERVER_NOTIFICATIONS {
-                    let n = cfstr(notif);
-                    let _ = AXObserverRemoveNotification(obs, app_el, n.as_concrete_TypeRef());
-                }
-                core_foundation_sys::runloop::CFRunLoopRemoveSource(
-                    rl.as_concrete_TypeRef(),
-                    src,
-                    kCFRunLoopDefaultMode,
-                );
-                CFRelease(app_el as CFTypeRef);
-                CFRelease(obs as CFTypeRef);
-                drop(Box::from_raw(ctx));
-            })
-            .ok()?;
-
-        let Some(runloop) = rx.recv().ok().flatten() else {
-            let _ = handle.join();
-            return None;
-        };
-        Some(AppObserver {
-            pid,
-            stop_flag,
-            runloop: Some(runloop),
-            handle: Some(handle),
-        })
-    }
-
-    pub fn pid(&self) -> i32 {
-        self.pid
-    }
-}
-
-impl Drop for AppObserver {
-    fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(rl) = self.runloop.take() {
-            unsafe {
-                core_foundation_sys::runloop::CFRunLoopStop(rl as CFRunLoopRef);
-                CFRelease(rl as CFTypeRef);
-            }
-        }
-        if let Some(handle) = self.handle.take() {
-            if handle.thread().id() != std::thread::current().id() {
-                let _ = handle.join();
-            }
-        }
-    }
-}
-
 fn els_from_array(v: &CFType) -> Vec<El> {
     let Some(untyped) = v.downcast::<CFArray>() else {
         return vec![];
@@ -781,23 +726,5 @@ fn els_from_array(v: &CFType) -> Vec<El> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_transient_and_api_disabled_ax_errors() {
-        assert!(is_transient_ax_error(kAXErrorCannotComplete));
-        assert!(!is_transient_ax_error(kAXErrorAttributeUnsupported));
-        assert!(!is_transient_ax_error(kAXErrorNoValue));
-        assert!(!is_transient_ax_error(kAXErrorSuccess));
-
-        assert!(is_api_disabled_error(kAXErrorAPIDisabled));
-        assert!(!is_api_disabled_error(kAXErrorCannotComplete));
-
-        record_ax_error(kAXErrorAPIDisabled);
-        assert!(was_api_disabled());
-        record_ax_error(kAXErrorSuccess);
-        assert!(!was_api_disabled());
-    }
-}
+mod observer;
+pub use observer::AppObserver;

@@ -10,7 +10,7 @@ GUI_DOMAIN="gui/$(id -u)"
 
 "$ROOT/scripts/build-app.sh"
 
-OLD_PIDS="$(pgrep -f "dsh-gemini-daemon" || true)"
+OLD_PIDS="$(pgrep -x "dsh-gemini-daemon" || true)"
 
 perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; exec @ARGV' -- bash -c '
   sleep 2

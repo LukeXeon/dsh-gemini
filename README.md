@@ -138,10 +138,10 @@ flowchart TD
 ./scripts/build-app.sh
 
 # 2. 编译 DSH 插件
-cd plugin && pnpm build
+(cd plugin && pnpm build)
 
 # 3. 把插件以组合包形式链接进 DSH 的 web profile（只需一次，start.sh 发现未安装时会自动执行）
-dsh plugin --profile web add "link:$PWD"
+dsh plugin --profile web add "link:$PWD/plugin"
 ```
 
 ## 使用

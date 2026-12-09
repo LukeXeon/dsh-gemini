@@ -18,6 +18,7 @@ export interface McpBridgeHooks {
     sessionId: string | undefined,
     toolName: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ) => Promise<{ content: McpToolContentBlock[]; isError?: boolean }>
 }
 
@@ -54,6 +55,13 @@ export interface McpToolCallRecord {
   timestamp: number
 }
 
+class JsonRpcMethodNotFoundError extends Error {
+  constructor(method: string) {
+    super(`Unsupported MCP method: ${method}`)
+    this.name = 'JsonRpcMethodNotFoundError'
+  }
+}
+
 export interface McpBridgeStats {
   listening: boolean
   serverUrl: string
@@ -65,6 +73,7 @@ export interface McpBridgeStats {
   toolNames: string[]
   totalCalls: number
   failedCalls: number
+  inFlightCalls: number
   recentCalls: McpToolCallRecord[]
 }
 
@@ -78,10 +87,12 @@ export class McpBridgeServer {
   private _toolCount = 0
   private _totalCalls = 0
   private _failedCalls = 0
+  private _inFlightCalls = 0
   private _listChangedCount = 0
   private _bashPromotesToJob: boolean | null = null
   private _recentCalls: McpToolCallRecord[] = []
   private readonly sseClients = new Set<ServerResponse>()
+  private readonly activeRequestAborts = new Set<AbortController>()
 
   constructor(
     private readonly token: string,
@@ -114,6 +125,7 @@ export class McpBridgeServer {
       toolNames: currentTools.map(t => t.name),
       totalCalls: this._totalCalls,
       failedCalls: this._failedCalls,
+      inFlightCalls: this._inFlightCalls,
       recentCalls: this._recentCalls.slice(),
     }
   }
@@ -181,6 +193,10 @@ export class McpBridgeServer {
   async stop(): Promise<void> {
     const srv = this.server
     this.server = null
+    for (const ac of this.activeRequestAborts) {
+      ac.abort()
+    }
+    this.activeRequestAborts.clear()
     for (const client of this.sseClients) {
       try {
         if (!client.writableEnded && !client.destroyed) client.end()
@@ -190,6 +206,7 @@ export class McpBridgeServer {
     }
     this.sseClients.clear()
     if (!srv) return
+    srv.closeIdleConnections?.()
     await new Promise<void>(resolve => srv.close(() => resolve()))
   }
 
@@ -257,8 +274,9 @@ export class McpBridgeServer {
           const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
           totalBytes += buf.byteLength
           if (totalBytes > MAX_BODY_BYTES) {
-            res.writeHead(413, { 'content-type': 'application/json' })
+            res.writeHead(413, { 'content-type': 'application/json', connection: 'close' })
             res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large' } }))
+            req.destroy()
             return
           }
           chunks.push(buf)
@@ -272,45 +290,106 @@ export class McpBridgeServer {
       }
       const body = Buffer.concat(chunks).toString('utf8')
 
-      let msg: JsonRpcRequest
+      let parsed: unknown
       try {
-        msg = JSON.parse(body) as JsonRpcRequest
+        parsed = JSON.parse(body)
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }))
         return
       }
 
-      // Notifications (no id) require HTTP 202 with empty body.
-      if (msg.id === undefined) {
-        res.writeHead(202)
-        res.end()
-        return
+      const reqAbort = new AbortController()
+      this.activeRequestAborts.add(reqAbort)
+      const onClose = () => {
+        if (!res.writableFinished) reqAbort.abort()
       }
+      req.on('close', onClose)
+      res.on('close', onClose)
 
-      const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
       try {
-        const result = await this.dispatch(msg)
-        if (!res.writableEnded && !res.destroyed) {
-          res.writeHead(200, {
-            'content-type': 'application/json',
-            'mcp-session-id': sessionHeader,
-          })
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
+        if (Array.isArray(parsed)) {
+          if (parsed.length === 0) {
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }))
+            return
+          }
+          const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
+          const responses: unknown[] = []
+          for (const item of parsed) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) {
+              responses.push({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } })
+              continue
+            }
+            const itemReq = item as JsonRpcRequest
+            if (itemReq.id === undefined) {
+              try { await this.dispatch(itemReq, reqAbort.signal) } catch {}
+              continue
+            }
+            try {
+              const result = await this.dispatch(itemReq, reqAbort.signal)
+              responses.push({ jsonrpc: '2.0', id: itemReq.id, result })
+            } catch (err: unknown) {
+              const code = err instanceof JsonRpcMethodNotFoundError ? -32601 : -32603
+              const message = err instanceof Error ? err.message : String(err)
+              responses.push({ jsonrpc: '2.0', id: itemReq.id, error: { code, message } })
+            }
+          }
+          if (!res.writableEnded && !res.destroyed) {
+            if (responses.length === 0) {
+              res.writeHead(202)
+              res.end()
+            } else {
+              res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': sessionHeader })
+              res.end(JSON.stringify(responses))
+            }
+          }
+          return
         }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err)
-        if (!res.writableEnded && !res.destroyed) {
-          res.writeHead(200, {
-            'content-type': 'application/json',
-            'mcp-session-id': sessionHeader,
-          })
-          res.end(JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            error: { code: -32603, message },
-          }))
+
+        if (!parsed || typeof parsed !== 'object') {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }))
+          return
         }
+        const msg = parsed as JsonRpcRequest
+
+        // Notifications (no id) require HTTP 202 with empty body.
+        if (msg.id === undefined) {
+          res.writeHead(202)
+          res.end()
+          return
+        }
+
+        const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
+        try {
+          const result = await this.dispatch(msg, reqAbort.signal)
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(200, {
+              'content-type': 'application/json',
+              'mcp-session-id': sessionHeader,
+            })
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
+          }
+        } catch (err: unknown) {
+          const code = err instanceof JsonRpcMethodNotFoundError ? -32601 : -32603
+          const message = err instanceof Error ? err.message : String(err)
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(200, {
+              'content-type': 'application/json',
+              'mcp-session-id': sessionHeader,
+            })
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code, message },
+            }))
+          }
+        }
+      } finally {
+        this.activeRequestAborts.delete(reqAbort)
+        req.off('close', onClose)
+        res.off('close', onClose)
       }
     } catch {
       if (!res.writableEnded && !res.destroyed) {
@@ -324,7 +403,7 @@ export class McpBridgeServer {
     }
   }
 
-  private async dispatch(msg: JsonRpcRequest): Promise<unknown> {
+  private async dispatch(msg: JsonRpcRequest, signal?: AbortSignal): Promise<unknown> {
     switch (msg.method) {
       case 'initialize':
         this._clientConnected = true
@@ -390,7 +469,13 @@ export class McpBridgeServer {
         const started = Date.now()
         const rawSummary = JSON.stringify(rawArgs)
         const argsSummary = rawSummary.length > 100 ? `${rawSummary.slice(0, 100)}…` : rawSummary
-        const res = await this.hooks.executeTool(sid, name, rawArgs)
+        this._inFlightCalls++
+        let res: { content: McpToolContentBlock[]; isError?: boolean }
+        try {
+          res = await this.hooks.executeTool(sid, name, rawArgs, signal)
+        } finally {
+          this._inFlightCalls = Math.max(0, this._inFlightCalls - 1)
+        }
         const durationMs = Date.now() - started
         const ok = !res.isError
         if (!ok) this._failedCalls++
@@ -408,7 +493,7 @@ export class McpBridgeServer {
         return res
       }
       default:
-        throw new Error(`Unsupported MCP method: ${msg.method}`)
+        throw new JsonRpcMethodNotFoundError(String(msg.method))
     }
   }
 }

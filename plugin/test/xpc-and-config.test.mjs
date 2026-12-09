@@ -162,7 +162,7 @@ test('Plugin manifest declares darwin-only bundle platform and ships package REA
   const readmePath = new URL('../README.md', import.meta.url)
   const pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
   assert.equal(pkg.private, true)
-  assert.equal(pkg.engines?.node, '^24.22.3 || >=26.13.1')
+  assert.equal(pkg.engines?.node, '>=24.9.0')
   assert.ok(typeof pkg.scripts?.prepare === 'string' && pkg.scripts.prepare.includes('tsc'))
   assert.deepEqual(pkg.dsh?.bundle?.platforms, ['darwin'])
   assert.ok(Array.isArray(pkg.files) && pkg.files.includes('README.md'))

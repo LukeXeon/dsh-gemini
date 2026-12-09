@@ -1,0 +1,254 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import type { RequestMessage } from './dsh-types.js'
+import {
+  findLastReplayState,
+  isCompactionCheckpointMessage,
+  isGeminiReplayState,
+  type GeminiReplayState,
+} from './adapter-prompt.js'
+
+export const MAX_SYNC_SESSIONS = 200
+
+interface PersistedSyncStore {
+  version: 1
+  sync: Record<string, GeminiReplayState>
+  delivered: Record<string, number>
+  deletedChats: string[]
+}
+
+/**
+ * Tracks per-session sync watermarks, bound Gemini sidebar `chatId`s, and deleted chat tombs.
+ * Optionally persists atomically (`0600`) to `syncStatePath` so aborted turns and `dsh web`
+ * restarts never re-send already delivered messages.
+ */
+export class SessionSyncStore {
+  private readonly sessionSyncState = new Map<string, GeminiReplayState>()
+  private readonly sessionDelivered = new Map<string, number>()
+  private readonly deletedChatIds = new Set<string>()
+
+  constructor(private readonly syncStatePath?: string) {
+    this.loadPersistedSyncState()
+  }
+
+  private loadPersistedSyncState(): void {
+    if (!this.syncStatePath) return
+    try {
+      const raw = readFileSync(this.syncStatePath, 'utf8')
+      const parsed = JSON.parse(raw) as Partial<PersistedSyncStore>
+      if (!parsed || typeof parsed !== 'object') return
+      if (Array.isArray(parsed.deletedChats)) {
+        for (const cid of parsed.deletedChats.slice(-MAX_SYNC_SESSIONS)) {
+          if (typeof cid === 'string' && cid.length > 0) {
+            this.deletedChatIds.add(cid)
+          }
+        }
+      }
+      if (parsed.sync && typeof parsed.sync === 'object') {
+        for (const [sid, state] of Object.entries(parsed.sync).slice(-MAX_SYNC_SESSIONS)) {
+          if (sid && isGeminiReplayState(state) && !this.deletedChatIds.has(state.geminiChatId)) {
+            this.sessionSyncState.set(sid, state)
+          }
+        }
+      }
+      if (parsed.delivered && typeof parsed.delivered === 'object') {
+        for (const [sid, wm] of Object.entries(parsed.delivered).slice(-MAX_SYNC_SESSIONS)) {
+          if (sid && typeof wm === 'number' && wm > 0) {
+            this.sessionDelivered.set(sid, wm)
+          }
+        }
+      }
+    } catch {
+      // Missing or unreadable state file starts fresh in memory.
+    }
+  }
+
+  persist(): void {
+    if (!this.syncStatePath) return
+    try {
+      const dir = dirname(this.syncStatePath)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const payload: PersistedSyncStore = {
+        version: 1,
+        sync: Object.fromEntries(this.sessionSyncState.entries()),
+        delivered: Object.fromEntries(this.sessionDelivered.entries()),
+        deletedChats: [...this.deletedChatIds].slice(-MAX_SYNC_SESSIONS),
+      }
+      const tmp = `${this.syncStatePath}.tmp.${process.pid}`
+      writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 })
+      renameSync(tmp, this.syncStatePath)
+    } catch {
+      // Ephemeral / read-only sandbox runs fall back cleanly to in-memory tracking.
+    }
+  }
+
+  isDeletedChat(chatId: string): boolean {
+    return this.deletedChatIds.has(chatId)
+  }
+
+  private addDeletedChat(chatId: string): void {
+    if (!chatId) return
+    if (this.deletedChatIds.has(chatId)) {
+      this.deletedChatIds.delete(chatId)
+    } else if (this.deletedChatIds.size >= MAX_SYNC_SESSIONS) {
+      const oldest = this.deletedChatIds.values().next().value
+      if (oldest !== undefined) this.deletedChatIds.delete(oldest)
+    }
+    this.deletedChatIds.add(chatId)
+  }
+
+  getKnownChatId(sid: string): string | undefined {
+    const mem = this.sessionSyncState.get(sid)
+    if (!mem || this.deletedChatIds.has(mem.geminiChatId)) return undefined
+    return mem.geminiChatId
+  }
+
+  getSync(sid: string): GeminiReplayState | undefined {
+    const mem = this.sessionSyncState.get(sid)
+    return mem ? { ...mem } : undefined
+  }
+
+  getDelivered(sid: string): number | undefined {
+    return this.sessionDelivered.get(sid)
+  }
+
+  markChatMissing(chatId: string, sid?: string): void {
+    this.addDeletedChat(chatId)
+    if (sid) {
+      const cur = this.sessionSyncState.get(sid)
+      if (cur?.geminiChatId === chatId) {
+        this.sessionSyncState.delete(sid)
+      }
+    }
+    this.persist()
+  }
+
+  forgetSessionChat(sid: string, chatId?: string): void {
+    const mem = this.sessionSyncState.get(sid)
+    if (mem) {
+      this.addDeletedChat(mem.geminiChatId)
+      this.sessionSyncState.delete(sid)
+    }
+    if (chatId) {
+      this.addDeletedChat(chatId)
+    }
+    this.persist()
+  }
+
+  clearDelivered(sid: string): void {
+    if (this.sessionDelivered.delete(sid)) {
+      this.persist()
+    }
+  }
+
+  /**
+   * Restores pre-turn sync & delivered watermarks when a turn fails with zero emitted output
+   * before establishing a valid sidebar `chatId`, ensuring DSH's native Retry re-sends the turn.
+   */
+  restoreSnapshot(
+    sid: string,
+    prevSync: GeminiReplayState | undefined,
+    prevDelivered: number | undefined,
+  ): void {
+    if (prevSync && !this.deletedChatIds.has(prevSync.geminiChatId)) {
+      this.sessionSyncState.set(sid, prevSync)
+    } else {
+      this.sessionSyncState.delete(sid)
+    }
+    if (prevDelivered !== undefined && prevDelivered > 0) {
+      this.sessionDelivered.set(sid, prevDelivered)
+    } else {
+      this.sessionDelivered.delete(sid)
+    }
+    this.persist()
+  }
+
+  private setDeliveredWatermark(sid: string, syncedCount: number, force = false): void {
+    if (syncedCount <= 0) return
+    const prev = this.sessionDelivered.get(sid)
+    if (prev !== undefined) {
+      if (!force && syncedCount <= prev) return
+      this.sessionDelivered.delete(sid)
+    } else if (this.sessionDelivered.size >= MAX_SYNC_SESSIONS) {
+      const oldest = this.sessionDelivered.keys().next().value
+      if (oldest !== undefined) this.sessionDelivered.delete(oldest)
+    }
+    this.sessionDelivered.set(sid, syncedCount)
+  }
+
+  setSessionSync(sid: string, state: GeminiReplayState): void {
+    if (this.sessionSyncState.has(sid)) {
+      this.sessionSyncState.delete(sid)
+    } else if (this.sessionSyncState.size >= MAX_SYNC_SESSIONS) {
+      const oldest = this.sessionSyncState.keys().next().value
+      if (oldest !== undefined) this.sessionSyncState.delete(oldest)
+    }
+    this.sessionSyncState.set(sid, state)
+    this.setDeliveredWatermark(sid, state.syncedCount, true)
+    this.persist()
+  }
+
+  /**
+   * Records that a turn's messages have been submitted to Gemini.
+   * Returns `true` when a live non-deleted `chatId` was bound.
+   */
+  recordTurnDelivered(
+    sid: string | undefined,
+    chatId: string | undefined,
+    syncedCount: number,
+  ): boolean {
+    if (!sid || syncedCount <= 0) return false
+    if (chatId && !this.deletedChatIds.has(chatId)) {
+      this.setSessionSync(sid, {
+        geminiChatId: chatId,
+        syncedCount,
+        sessionId: sid,
+      })
+      return true
+    }
+    this.setDeliveredWatermark(sid, syncedCount)
+    this.persist()
+    return false
+  }
+
+  resolveReplayState(
+    sid: string | undefined,
+    messages: readonly RequestMessage[],
+  ): { replay: GeminiReplayState | undefined; deliveredCount: number } {
+    const hasCompaction = messages.some(isCompactionCheckpointMessage)
+    const rawPersisted = findLastReplayState(messages, sid)
+    let deliveredCount = 0
+    if (
+      rawPersisted
+      && rawPersisted.syncedCount > 0
+      && rawPersisted.syncedCount < messages.length
+    ) {
+      deliveredCount = Math.max(deliveredCount, rawPersisted.syncedCount)
+    }
+
+    const persisted = (rawPersisted && !this.deletedChatIds.has(rawPersisted.geminiChatId))
+      ? rawPersisted
+      : undefined
+
+    let candidate = persisted
+    if (sid) {
+      const deliv = this.sessionDelivered.get(sid)
+      if (deliv !== undefined && deliv > 0 && deliv < messages.length) {
+        deliveredCount = Math.max(deliveredCount, deliv)
+      }
+      const mem = this.sessionSyncState.get(sid)
+      if (mem && !this.deletedChatIds.has(mem.geminiChatId)) {
+        if (mem.syncedCount > 0 && mem.syncedCount < messages.length) {
+          deliveredCount = Math.max(deliveredCount, mem.syncedCount)
+          if (!candidate || (mem.geminiChatId === candidate.geminiChatId && mem.syncedCount > candidate.syncedCount)) {
+            candidate = mem
+          }
+        } else if (hasCompaction && !candidate) {
+          candidate = mem
+        }
+      }
+    }
+
+    return { replay: candidate, deliveredCount }
+  }
+}
