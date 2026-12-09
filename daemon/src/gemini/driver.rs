@@ -457,17 +457,15 @@ impl Driver {
         by_title
     }
 
-    /// Best-effort: paste local image files into Gemini's composer via NSPasteboard + Edit->Paste,
+    /// Best-effort: paste local image files into Gemini's composer via NSPasteboard + Edit->Paste
+    /// (falling back to targeted `CGEventPostToPid` Cmd+V when the menu item is unavailable),
     /// restoring the user's previous clipboard contents afterwards.
     fn paste_images(&self, input: &El, images: &[PathBuf], cancel: Option<&AtomicBool>) {
         if images.is_empty() {
             return;
         }
         let focus = app::FocusPreserver::capture_guarded();
-        let Some(paste_item) = self.find_paste_menu_item() else {
-            log::warn!("找不到 Gemini 的“粘贴”菜单项，跳过图片粘贴");
-            return;
-        };
+        let paste_item = self.find_paste_menu_item();
         let pb = NSPasteboard::generalPasteboard();
         // Snapshot current pasteboard items so we can restore them afterwards if untouched by user.
         let backup: Vec<Vec<(String, Vec<u8>)>> = pb
@@ -503,10 +501,34 @@ impl Driver {
             let ns_data = NSData::with_bytes(&bytes);
             pb.setData_forType(Some(&ns_data), &ns_type);
             expected_change_count = pb.changeCount();
-            let _ = input.set_bool("AXFocused", true);
-            focus.restore_settled(Duration::from_millis(60));
-            if let Err(e) = paste_item.press() {
-                log::warn!("粘贴图片到 Gemini 失败（AX 错误 {e}）：{}", path.display());
+            // Skip redundant `AXFocused = true` when the composer already holds internal focus
+            // so AppKit/SwiftUI does not trigger an unnecessary `makeKeyAndOrderFront`.
+            if input.bool_attr("AXFocused") != Some(true) {
+                let _ = input.set_bool("AXFocused", true);
+                focus.restore_settled(Duration::from_millis(60));
+            }
+            let pasted = if let Some(ref item) = paste_item {
+                match item.press() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::debug!(
+                            "Edit->Paste AXPress 失败（AX 错误 {e}），回退到 CGEventPostToPid Cmd+V：{}",
+                            path.display()
+                        );
+                        self.pid
+                            .or_else(app::pid)
+                            .map(|p| super::skylight::post_cmd_v_to_pid(p).is_ok())
+                            .unwrap_or(false)
+                    }
+                }
+            } else {
+                self.pid
+                    .or_else(app::pid)
+                    .map(|p| super::skylight::post_cmd_v_to_pid(p).is_ok())
+                    .unwrap_or(false)
+            };
+            if !pasted {
+                log::warn!("粘贴图片到 Gemini 失败：{}", path.display());
             } else {
                 focus.restore_settled(Duration::from_millis(75));
                 sleep_ms(275);
@@ -1080,30 +1102,45 @@ impl Driver {
             }
         }
 
-        // Strategy C: Last-resort virtual-display right-click; hold `menu_guard` until `"Delete"` is
+        // Strategy C: Targeted `CGEventPostToPid` right-click first (bypasses WindowServer HID
+        // activation), falling back to virtual-display HID right-click only if AppKit's context
+        // menu requires global WindowServer hit-testing. Hold `menu_guard` until `"Delete"` is
         // pressed so AppKit doesn't dismiss the popup menu mid-click, then restore user focus immediately.
         if item.is_none() {
-            if let Some(vd) = vdisp.filter(|v| v.is_active()) {
-                let pos_sz = btn
-                    .point_attr("AXPosition")
-                    .zip(btn.size_attr("AXSize"))
-                    .or_else(|| {
-                        row_el
-                            .as_ref()
-                            .and_then(|r| r.point_attr("AXPosition").zip(r.size_attr("AXSize")))
-                    });
-                if let Some(((x, y), (w_px, h_px))) = pos_sz {
-                    let cx = x + (w_px / 2.0).max(4.0);
-                    let cy = y + (h_px / 2.0).max(4.0);
-                    if let Err(e) = vd.right_click_global(cx, cy) {
-                        log::debug!("virtual display right-click fallback failed: {e}");
+            let pos_sz = btn
+                .point_attr("AXPosition")
+                .zip(btn.size_attr("AXSize"))
+                .or_else(|| {
+                    row_el
+                        .as_ref()
+                        .and_then(|r| r.point_attr("AXPosition").zip(r.size_attr("AXSize")))
+                });
+            if let Some(((x, y), (w_px, h_px))) = pos_sz {
+                let cx = x + (w_px / 2.0).max(4.0);
+                let cy = y + (h_px / 2.0).max(4.0);
+                if let Some(gpid) = self.pid.or_else(app::pid) {
+                    if let Err(e) = super::skylight::post_mouse_click_to_pid(gpid, cx, cy, true) {
+                        log::debug!("targeted PID right-click fallback failed: {e}");
                     } else {
-                        used_hid_click = true;
                         item = wait_for(
-                            Duration::from_millis(1000),
-                            Duration::from_millis(60),
+                            Duration::from_millis(380),
+                            Duration::from_millis(50),
                             &find_delete_menu_item,
                         );
+                    }
+                }
+                if item.is_none() {
+                    if let Some(vd) = vdisp.filter(|v| v.is_active()) {
+                        if let Err(e) = vd.right_click_global(cx, cy) {
+                            log::debug!("virtual display right-click fallback failed: {e}");
+                        } else {
+                            used_hid_click = true;
+                            item = wait_for(
+                                Duration::from_millis(1000),
+                                Duration::from_millis(60),
+                                &find_delete_menu_item,
+                            );
+                        }
                     }
                 }
             }
@@ -1390,16 +1427,41 @@ impl Driver {
                     .is_some();
 
                     if !switched && park_offscreen {
-                        if let Some(vd) = vdisp.filter(|v| v.is_active()) {
-                            let anchor = row_el.as_ref().unwrap_or(&nav.el);
-                            if let Some(((x, y), (w_px, h_px))) =
-                                anchor.point_attr("AXPosition").zip(anchor.size_attr("AXSize"))
+                        let anchor = row_el.as_ref().unwrap_or(&nav.el);
+                        if let Some(((x, y), (w_px, h_px))) =
+                            anchor.point_attr("AXPosition").zip(anchor.size_attr("AXSize"))
+                        {
+                            let cx = x + (w_px / 2.0).max(6.0);
+                            let cy = y + (h_px / 2.0).max(6.0);
+                            let mut pid_switched = false;
+                            if self
+                                .pid
+                                .or_else(app::pid)
+                                .map(|gpid| {
+                                    super::skylight::post_mouse_click_to_pid(gpid, cx, cy, false)
+                                        .is_ok()
+                                })
+                                .unwrap_or(false)
                             {
-                                let _ = vd.left_click_global(
-                                    x + (w_px / 2.0).max(6.0),
-                                    y + (h_px / 2.0).max(6.0),
-                                );
-                                focus.restore_settled(Duration::from_millis(90));
+                                pid_switched = wait_for(
+                                    Duration::from_millis(450),
+                                    Duration::from_millis(60),
+                                    || {
+                                        let mut b = 1400;
+                                        let t = sw.tree(24, &mut b, &|_| false);
+                                        (is_usage_win_title(&t.node.title, target_label)
+                                            || ui::is_usage_limits_view_loaded(sel, &t))
+                                        .then_some(())
+                                    },
+                                )
+                                .is_some();
+                                focus.restore_if_stolen();
+                            }
+                            if !pid_switched {
+                                if let Some(vd) = vdisp.filter(|v| v.is_active()) {
+                                    let _ = vd.left_click_global(cx, cy);
+                                    focus.restore_settled(Duration::from_millis(90));
+                                }
                             }
                         }
                     }

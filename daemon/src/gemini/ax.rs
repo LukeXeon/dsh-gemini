@@ -231,6 +231,59 @@ pub fn system_focused_pid() -> Option<i32> {
     }
 }
 
+/// Query WindowServer/HIServices via Mach IPC for both the currently focused application PID
+/// and its focused window's `CGWindowID` (via `_AXUIElementGetWindow`), enabling precise
+/// single-window focus restoration via SkyLight without raising unrelated windows.
+pub fn system_focused_target() -> Option<(i32, Option<u32>)> {
+    if !is_trusted() {
+        return None;
+    }
+    unsafe {
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(sys, 0.25);
+        let attr = cfstr("AXFocusedApplication");
+        let mut app_ref: CFTypeRef = ptr::null();
+        let err = AXUIElementCopyAttributeValue(sys, attr.as_concrete_TypeRef(), &mut app_ref);
+        CFRelease(sys as CFTypeRef);
+        if err != kAXErrorSuccess || app_ref.is_null() {
+            return None;
+        }
+        if !is_ax_element(app_ref) {
+            CFRelease(app_ref);
+            return None;
+        }
+        let app_el = app_ref as AXUIElementRef;
+        let mut pid: libc::pid_t = 0;
+        let pid_err = AXUIElementGetPid(app_el, &mut pid);
+        if pid_err != kAXErrorSuccess || pid <= 0 {
+            CFRelease(app_ref);
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(app_el, 0.2);
+        let win_attr = cfstr("AXFocusedWindow");
+        let mut win_ref: CFTypeRef = ptr::null();
+        let wid = if AXUIElementCopyAttributeValue(app_el, win_attr.as_concrete_TypeRef(), &mut win_ref)
+            == kAXErrorSuccess
+            && !win_ref.is_null()
+        {
+            let w = if is_ax_element(win_ref) {
+                super::skylight::ax_element_window_id(win_ref as AXUIElementRef)
+            } else {
+                None
+            };
+            CFRelease(win_ref);
+            w
+        } else {
+            None
+        };
+        CFRelease(app_ref);
+        Some((pid, wid))
+    }
+}
+
 /// Ask macOS to show the Accessibility permission prompt for this process.
 pub fn prompt_trust() -> bool {
     unsafe {
