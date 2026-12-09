@@ -4,60 +4,96 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
+    const ANCHOR_NAME = '--dsh-gemini-status'
+
     const EN_DICT = {
-      'pill.title': 'Gemini Desktop status',
-      'pill.offline': 'Gemini daemon offline',
-      'pill.ready': 'Gemini ready',
+      'pill.title': 'Gemini quota & status',
+      'pill.offline': 'Gemini offline',
+      'pill.needsLogin': 'Sign in needed',
+      'pill.needsAccessibility': 'Permission needed',
+      'pill.exhausted': 'Quota exhausted',
+      'pill.ready': 'Gemini',
       'pill.busy': 'Gemini busy',
       'pill.quota5h': '5h',
       'pill.quotaWeek': 'Wk',
-      'dialog.heading': 'Gemini Desktop runtime',
-      'dialog.phase': 'Status',
-      'dialog.model': 'Active model',
-      'dialog.mcp': 'MCP tools',
-      'dialog.mcpConnected': 'Connected ({tools} tools · {calls} calls)',
-      'dialog.mcpWaiting': 'Waiting ({tools} tools)',
-      'dialog.sessions': 'Concurrent AX slices',
-      'dialog.quotaEmpty': 'Quota metrics sync automatically while Gemini is idle.',
+      'dialog.heading': 'Gemini',
+      'dialog.model': 'Model',
+      'dialog.credits': 'Credits',
+      'dialog.quotaEmpty': 'Quota syncs automatically while idle.',
+      'dialog.noticeOffline': 'Gemini desktop is currently disconnected.',
+      'dialog.noticeLogin': 'Sign in to Gemini desktop to continue.',
+      'dialog.noticeAccessibility': 'Accessibility permission is required to connect.',
+      'dialog.noticeExhausted': 'Current usage quota has been reached.',
+      'dialog.noticeError': 'Gemini desktop encountered an error.',
+      'pool.fiveHour': '5-hour limit',
+      'pool.weekly': 'Weekly limit',
     }
 
     const ZH_DICT = {
-      'pill.title': 'Gemini Desktop 运行状态',
-      'pill.offline': 'Gemini 守护进程离线',
-      'pill.ready': 'Gemini 就绪',
-      'pill.busy': 'Gemini 调度中',
+      'pill.title': 'Gemini 额度与状态',
+      'pill.offline': 'Gemini 未连接',
+      'pill.needsLogin': '需要登录',
+      'pill.needsAccessibility': '需要权限',
+      'pill.exhausted': '额度已用尽',
+      'pill.ready': 'Gemini',
+      'pill.busy': 'Gemini 处理中',
       'pill.quota5h': '5h',
       'pill.quotaWeek': '周',
-      'dialog.heading': 'Gemini Desktop 运行时',
-      'dialog.phase': '驱动状态',
+      'dialog.heading': 'Gemini',
       'dialog.model': '当前模型',
-      'dialog.mcp': 'MCP 桥接',
-      'dialog.mcpConnected': '已连接（{tools} 个工具 · {calls} 次调用）',
-      'dialog.mcpWaiting': '待连接（{tools} 个工具）',
-      'dialog.sessions': '并发活跃会话',
-      'dialog.quotaEmpty': '额度进度会在 Gemini 空闲时自动同步。',
+      'dialog.credits': '剩余点数',
+      'dialog.quotaEmpty': '额度将在空闲时自动同步。',
+      'dialog.noticeOffline': 'Gemini 桌面端当前未连接。',
+      'dialog.noticeLogin': '请先登录 Gemini 桌面端。',
+      'dialog.noticeAccessibility': '需要授予辅助功能权限以继续使用。',
+      'dialog.noticeExhausted': '当前额度已用尽。',
+      'dialog.noticeError': 'Gemini 桌面端出现异常。',
+      'pool.fiveHour': '5 小时额度',
+      'pool.weekly': '每周额度',
     }
 
     const STYLES = [
-      '.dsh-gemini-dock-anchor{position:relative;display:inline-flex;min-width:0;font-size:12px;line-height:20px;}',
-      '.dsh-gemini-dock-pill{display:inline-flex;align-items:center;gap:6px;box-sizing:border-box;padding:1px 8px;border:none;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-variant-numeric:tabular-nums;cursor:pointer;white-space:nowrap;}',
-      '.dsh-gemini-dock-pill:hover,.dsh-gemini-dock-pill[aria-expanded="true"]{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);}',
-      '.dsh-gemini-dot{width:7px;height:7px;border-radius:999px;flex:none;}',
-      '.dsh-gemini-popover{position:fixed;z-index:9999;width:276px;box-sizing:border-box;padding:12px;border-radius:10px;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;}',
-      '.dsh-gemini-pop-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-weight:600;}',
-      '.dsh-gemini-pop-tier{font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);}',
-      '.dsh-gemini-pop-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 0;color:var(--dsw-alias-label-secondary);}',
-      '.dsh-gemini-pop-val{color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:168px;}',
-      '.dsh-gemini-pool{margin-top:8px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1);}',
-      '.dsh-gemini-pool-head{display:flex;justify-content:space-between;margin-bottom:4px;font-variant-numeric:tabular-nums;}',
-      '.dsh-gemini-bar-track{height:5px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);overflow:hidden;}',
+      `.dsh-gemini-dock-anchor{position:relative;display:inline-flex;flex:none;min-width:0;anchor-name:${ANCHOR_NAME};}`,
+      '.dsh-gemini-dock-pill{display:inline-flex;align-items:center;gap:5px;box-sizing:border-box;padding:1px 8px;border:none;border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);font-weight:400;font-variant-numeric:tabular-nums;line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease;}',
+      '.dsh-gemini-dock-pill:hover,.dsh-gemini-dock-pill[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);}',
+      '.dsh-gemini-dock-pill:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px;}',
+      '.dsh-gemini-dot{width:6px;height:6px;border-radius:999px;flex:none;}',
+      '.dsh-gemini-sep{color:var(--dsw-alias-separator-primary);}',
+      `.dsh-gemini-popover{position:fixed;z-index:1100;position-anchor:${ANCHOR_NAME};position-area:none;top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:calc(anchor(top) + 8px);left:anchor(left);right:12px;position-try-fallbacks:--dsh-gemini-window,--dsh-gemini-opposite,--dsh-gemini-wide-opposite,--dsh-gemini-tall,--dsh-gemini-viewport;align-self:end;justify-self:start;width:min(264px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100dvh - 12px - max(12px,var(--dsh-frame-overlay-top,12px)));height:fit-content;min-height:0;margin:0;overflow-x:hidden;overflow-y:auto;box-sizing:border-box;padding:12px;border:0;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2);}`,
+      '@position-try --dsh-gemini-window{left:12px;right:12px;justify-self:end;}',
+      '@position-try --dsh-gemini-opposite{top:calc(anchor(bottom) + 8px);bottom:12px;align-self:start;}',
+      '@position-try --dsh-gemini-wide-opposite{top:calc(anchor(bottom) + 8px);bottom:12px;left:12px;right:12px;align-self:start;justify-self:end;}',
+      '@position-try --dsh-gemini-tall{top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:12px;left:anchor(left);right:12px;align-self:end;justify-self:start;}',
+      '@position-try --dsh-gemini-viewport{top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:12px;left:12px;right:12px;align-self:end;justify-self:end;}',
+      '.dsh-gemini-popover[data-fallback="true"]{position-anchor:auto;top:auto;right:auto;}',
+      '.dsh-gemini-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
+      '.dsh-gemini-pop-title{font-weight:500;color:var(--dsw-alias-label-primary);}',
+      '.dsh-gemini-pop-tier{font-size:11px;line-height:16px;font-weight:500;padding:1px 6px;border-radius:var(--dsw-radius-xs,4px);background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);}',
+      '.dsh-gemini-notice{margin-top:8px;padding:6px 8px;border-radius:var(--dsw-radius-sm,6px);background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;}',
+      '.dsh-gemini-notice[data-tone="error"]{color:var(--dsw-alias-state-error-primary);}',
+      '.dsh-gemini-section{margin-top:8px;padding-top:8px;border-top:0.5px solid var(--dsw-alias-border-l2);display:flex;flex-direction:column;gap:10px;}',
+      '.dsh-gemini-pool{display:flex;flex-direction:column;gap:4px;}',
+      '.dsh-gemini-pool-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-variant-numeric:tabular-nums;}',
+      '.dsh-gemini-pool-name{color:var(--dsw-alias-label-secondary);}',
+      '.dsh-gemini-pool-val{font-weight:500;color:var(--dsw-alias-label-primary);}',
+      '.dsh-gemini-bar-track{height:4px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover);overflow:hidden;}',
       '.dsh-gemini-bar-fill{height:100%;border-radius:999px;}',
-      '.dsh-gemini-pool-sub{margin-top:3px;font-size:11px;color:var(--dsw-alias-label-secondary);}',
+      '.dsh-gemini-pool-sub{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);}',
+      '.dsh-gemini-meta{margin:8px 0 0;padding:8px 0 0;border-top:0.5px solid var(--dsw-alias-border-l2);display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;}',
+      '.dsh-gemini-meta dt{color:var(--dsw-alias-label-tertiary);font-weight:400;}',
+      '.dsh-gemini-meta dd{margin:0;text-align:right;color:var(--dsw-alias-label-primary);font-weight:500;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
     ].join('\n')
 
     function formatTemplate(template, vars) {
       if (!vars) return template
       return String(template).replace(/\{(\w+)\}/g, (_, k) => (vars[k] !== undefined ? String(vars[k]) : ''))
+    }
+
+    function supportsCssAnchor() {
+      return typeof CSS !== 'undefined'
+        && typeof CSS.supports === 'function'
+        && CSS.supports('anchor-name', '--a')
+        && CSS.supports('bottom', 'anchor(top)')
     }
 
     function stateDotColor(status) {
@@ -66,14 +102,29 @@ window.__ModuleLoader__.load({
         return 'var(--dsw-alias-state-error-primary)'
       }
       if (status.quota === 'low') return 'var(--dsw-alias-state-warn-primary)'
-      if (status.mcpConnected) return 'var(--dsw-alias-state-success-primary)'
-      return 'var(--dsw-alias-brand-primary)'
+      return 'var(--dsw-alias-state-success-primary)'
     }
 
     function barColor(remaining) {
       if (remaining <= 10) return 'var(--dsw-alias-state-error-primary)'
       if (remaining <= 25) return 'var(--dsw-alias-state-warn-primary)'
-      return 'var(--dsw-alias-brand-primary)'
+      return 'var(--dsw-alias-chart-messages,var(--dsw-alias-brand-primary))'
+    }
+
+    function degradedNotice(status, translate) {
+      if (!status.online) return { text: status.message || translate('dialog.noticeOffline'), tone: 'idle' }
+      if (status.phase === 'needsLogin') return { text: status.message || translate('dialog.noticeLogin'), tone: 'error' }
+      if (status.phase === 'needsAccessibility') return { text: status.message || translate('dialog.noticeAccessibility'), tone: 'error' }
+      if (status.quota === 'exhausted') return { text: status.message || translate('dialog.noticeExhausted'), tone: 'error' }
+      if (status.phase === 'error') return { text: status.message || translate('dialog.noticeError'), tone: 'error' }
+      return null
+    }
+
+    function poolLabel(pool, translate) {
+      if (pool.title) return pool.title
+      if (pool.kind === 'fiveHour') return translate('pool.fiveHour')
+      if (pool.kind === 'weekly') return translate('pool.weekly')
+      return pool.kind || ''
     }
 
     return {
@@ -120,7 +171,7 @@ window.__ModuleLoader__.load({
 
           const [status, setStatus] = React.useState(null)
           const [open, setOpen] = React.useState(false)
-          const [coords, setCoords] = React.useState({ left: 16, bottom: 56 })
+          const [fallbackCoords, setFallbackCoords] = React.useState(null)
           const btnRef = React.useRef(null)
           const popRef = React.useRef(null)
 
@@ -129,6 +180,20 @@ window.__ModuleLoader__.load({
             || (modelSelection.pending && modelSelection.pending.provider)
             || (modelSelection.lastUsed && modelSelection.lastUsed.provider)
           )) || null
+
+          const measureFallback = () => {
+            const el = btnRef.current
+            if (!el || typeof el.getBoundingClientRect !== 'function' || typeof window === 'undefined') {
+              return null
+            }
+            const rect = el.getBoundingClientRect()
+            const panelWidth = Math.min(264, Math.max(200, window.innerWidth - 24))
+            const maxLeft = Math.max(12, window.innerWidth - panelWidth - 12)
+            return {
+              left: Math.min(Math.max(12, rect.left), maxLeft),
+              bottom: Math.max(12, window.innerHeight - rect.top + 8),
+            }
+          }
 
           React.useEffect(() => {
             let cancelled = false
@@ -162,17 +227,12 @@ window.__ModuleLoader__.load({
 
           React.useEffect(() => {
             if (!open) return undefined
-            const updatePosition = () => {
-              const el = btnRef.current
-              if (!el || typeof el.getBoundingClientRect !== 'function') return
-              const rect = el.getBoundingClientRect()
-              const maxLeft = Math.max(12, window.innerWidth - 292)
-              setCoords({
-                left: Math.min(Math.max(12, rect.left), maxLeft),
-                bottom: Math.max(12, window.innerHeight - rect.top + 8),
-              })
+            const useAnchor = supportsCssAnchor()
+            const updateFallback = () => {
+              if (useAnchor) return
+              const next = measureFallback()
+              if (next) setFallbackCoords(next)
             }
-            updatePosition()
             const onKeyDown = (ev) => {
               if (ev.key === 'Escape') setOpen(false)
             }
@@ -187,14 +247,18 @@ window.__ModuleLoader__.load({
             if (typeof document !== 'undefined') {
               document.addEventListener('click', onPointerDown, true)
             }
-            window.addEventListener('resize', updatePosition)
+            if (!useAnchor) {
+              window.addEventListener('resize', updateFallback)
+            }
             return () => {
               window.removeEventListener('keydown', onKeyDown)
               window.removeEventListener('pointerdown', onPointerDown)
               if (typeof document !== 'undefined') {
                 document.removeEventListener('click', onPointerDown, true)
               }
-              window.removeEventListener('resize', updatePosition)
+              if (!useAnchor) {
+                window.removeEventListener('resize', updateFallback)
+              }
             }
           }, [open])
 
@@ -209,6 +273,12 @@ window.__ModuleLoader__.load({
           const summaryParts = []
           if (!status.online) {
             summaryParts.push(translate('pill.offline'))
+          } else if (status.phase === 'needsLogin') {
+            summaryParts.push(translate('pill.needsLogin'))
+          } else if (status.phase === 'needsAccessibility') {
+            summaryParts.push(translate('pill.needsAccessibility'))
+          } else if (status.quota === 'exhausted') {
+            summaryParts.push(translate('pill.exhausted'))
           } else {
             if (fiveHour && typeof fiveHour.percentRemaining === 'number') {
               summaryParts.push(`${translate('pill.quota5h')} ${fiveHour.percentRemaining}%`)
@@ -221,6 +291,28 @@ window.__ModuleLoader__.load({
             }
           }
 
+          const notice = degradedNotice(status, translate)
+          const hasMeta = Boolean(status.currentModel || status.creditsText)
+          const useFallback = !supportsCssAnchor() && fallbackCoords
+
+          const onToggle = () => {
+            if (!open && !supportsCssAnchor()) {
+              const next = measureFallback()
+              if (next) setFallbackCoords(next)
+            }
+            setOpen(v => !v)
+          }
+
+          const pillChildren = [
+            h('span', { key: 'dot', className: 'dsh-gemini-dot', style: { background: stateDotColor(status) } }),
+          ]
+          summaryParts.forEach((part, idx) => {
+            if (idx > 0) {
+              pillChildren.push(h('span', { key: `sep-${idx}`, className: 'dsh-gemini-sep', 'aria-hidden': 'true' }, '·'))
+            }
+            pillChildren.push(h('span', { key: `part-${idx}` }, part))
+          })
+
           const popoverNode = open ? h(
             'div',
             {
@@ -228,69 +320,52 @@ window.__ModuleLoader__.load({
               role: 'dialog',
               'aria-label': translate('dialog.heading'),
               className: 'dsh-gemini-popover',
-              style: { left: `${coords.left}px`, bottom: `${coords.bottom}px` },
+              'data-fallback': useFallback ? 'true' : undefined,
+              style: useFallback ? { left: `${fallbackCoords.left}px`, bottom: `${fallbackCoords.bottom}px` } : undefined,
             },
             h(
               'div',
               { className: 'dsh-gemini-pop-head' },
-              h('span', null, translate('dialog.heading')),
+              h('span', { className: 'dsh-gemini-pop-title' }, translate('dialog.heading')),
               status.accountTier ? h('span', { className: 'dsh-gemini-pop-tier' }, status.accountTier) : null,
             ),
+            notice ? h('div', { className: 'dsh-gemini-notice', 'data-tone': notice.tone }, notice.text) : null,
             h(
               'div',
-              { className: 'dsh-gemini-pop-row' },
-              h('span', null, translate('dialog.phase')),
-              h('span', { className: 'dsh-gemini-pop-val' }, status.online ? status.phase : translate('pill.offline')),
+              { className: 'dsh-gemini-section' },
+              pools.length > 0
+                ? pools.map((pool, idx) => {
+                    const rem = typeof pool.percentRemaining === 'number' ? pool.percentRemaining : 0
+                    return h(
+                      'div',
+                      { key: `${pool.kind || idx}`, className: 'dsh-gemini-pool' },
+                      h(
+                        'div',
+                        { className: 'dsh-gemini-pool-head' },
+                        h('span', { className: 'dsh-gemini-pool-name' }, poolLabel(pool, translate)),
+                        h('span', { className: 'dsh-gemini-pool-val' }, `${rem}%`),
+                      ),
+                      h(
+                        'div',
+                        { className: 'dsh-gemini-bar-track' },
+                        h('div', {
+                          className: 'dsh-gemini-bar-fill',
+                          style: { width: `${Math.max(0, Math.min(100, rem))}%`, background: barColor(rem) },
+                        }),
+                      ),
+                      pool.resetText ? h('div', { className: 'dsh-gemini-pool-sub' }, pool.resetText) : null,
+                    )
+                  })
+                : h('div', { className: 'dsh-gemini-pool-sub' }, translate('dialog.quotaEmpty')),
             ),
-            status.currentModel ? h(
-              'div',
-              { className: 'dsh-gemini-pop-row' },
-              h('span', null, translate('dialog.model')),
-              h('span', { className: 'dsh-gemini-pop-val' }, status.currentModel),
+            hasMeta ? h(
+              'dl',
+              { className: 'dsh-gemini-meta' },
+              status.currentModel ? h('dt', { key: 'model-dt' }, translate('dialog.model')) : null,
+              status.currentModel ? h('dd', { key: 'model-dd', title: status.currentModel }, status.currentModel) : null,
+              status.creditsText ? h('dt', { key: 'credits-dt' }, translate('dialog.credits')) : null,
+              status.creditsText ? h('dd', { key: 'credits-dd', title: status.creditsText }, status.creditsText) : null,
             ) : null,
-            h(
-              'div',
-              { className: 'dsh-gemini-pop-row' },
-              h('span', null, translate('dialog.mcp')),
-              h(
-                'span',
-                { className: 'dsh-gemini-pop-val' },
-                translate(status.mcpConnected ? 'dialog.mcpConnected' : 'dialog.mcpWaiting', {
-                  tools: status.toolCount || 0,
-                  calls: status.totalCalls || 0,
-                }),
-              ),
-            ),
-            h(
-              'div',
-              { className: 'dsh-gemini-pop-row' },
-              h('span', null, translate('dialog.sessions')),
-              h('span', { className: 'dsh-gemini-pop-val' }, String(status.activeSessions || 0)),
-            ),
-            pools.length > 0
-              ? pools.map((pool, idx) => {
-                  const rem = typeof pool.percentRemaining === 'number' ? pool.percentRemaining : 0
-                  return h(
-                    'div',
-                    { key: `${pool.kind || idx}`, className: 'dsh-gemini-pool' },
-                    h(
-                      'div',
-                      { className: 'dsh-gemini-pool-head' },
-                      h('span', null, pool.title || pool.kind),
-                      h('span', null, `${rem}%`),
-                    ),
-                    h(
-                      'div',
-                      { className: 'dsh-gemini-bar-track' },
-                      h('div', {
-                        className: 'dsh-gemini-bar-fill',
-                        style: { width: `${Math.max(0, Math.min(100, rem))}%`, background: barColor(rem) },
-                      }),
-                    ),
-                    pool.resetText ? h('div', { className: 'dsh-gemini-pool-sub' }, pool.resetText) : null,
-                  )
-                })
-              : h('div', { className: 'dsh-gemini-pool dsh-gemini-pool-sub' }, translate('dialog.quotaEmpty')),
           ) : null
 
           return h(
@@ -306,10 +381,9 @@ window.__ModuleLoader__.load({
                 'aria-haspopup': 'dialog',
                 'aria-expanded': open,
                 title: translate('pill.title'),
-                onClick: () => setOpen(v => !v),
+                onClick: onToggle,
               },
-              h('span', { className: 'dsh-gemini-dot', style: { background: stateDotColor(status) } }),
-              h('span', null, summaryParts.join(' · ')),
+              ...pillChildren,
             ),
             open ? (Portal ? h(Portal, null, popoverNode) : popoverNode) : null,
           )

@@ -524,6 +524,46 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
       'Hook call sequence must be identical across null and loaded renders to satisfy React Rules of Hooks',
     )
     assert.ok(first.hooks.includes('useDocumentPortal'))
+
+    // Render 3: open popover and verify native DSH styling, CSS anchor positioning, and clean user-facing copy
+    stateValues[0] = {
+      provider: 'gemini-desktop',
+      defaultProvider: 'gemini-desktop',
+      online: true,
+      phase: 'ready',
+      accountTier: 'Ultra',
+      currentModel: 'Gemini 3.1 Pro',
+      mcpConnected: true,
+      toolCount: 18,
+      totalCalls: 42,
+      activeSessions: 2,
+      quotaPools: [{ kind: 'fiveHour', percentRemaining: 85, resetText: 'Resets in 3h' }],
+    }
+    stateValues[1] = true
+    const opened = renderWithProps()
+    const serialize = (node) => {
+      if (node == null || typeof node === 'boolean') return ''
+      if (typeof node === 'string' || typeof node === 'number') return String(node)
+      if (Array.isArray(node)) return node.map(serialize).join(' ')
+      return serialize(node.children)
+    }
+    const styleNode = opened.tree.children.find(c => c && c.type === 'style')
+    const cssText = styleNode ? serialize(styleNode) : ''
+    assert.ok(cssText.includes('anchor-name:--dsh-gemini-status'), 'Should anchor pill via CSS Anchor Positioning')
+    assert.ok(cssText.includes('position-anchor:--dsh-gemini-status'), 'Popover should bind to pill anchor without frame-1 jump')
+    assert.ok(cssText.includes('var(--dsw-specific-menu)'), 'Popover should match DSH native menu surface token')
+    assert.ok(cssText.includes('var(--dsw-elevation-prominent)'), 'Popover should match DSH native prominent elevation shadow')
+
+    const portalNode = opened.tree.children[opened.tree.children.length - 1]
+    const dialogNode = portalNode && portalNode.children ? portalNode.children[0] : portalNode
+    assert.equal(dialogNode.props.role, 'dialog')
+    assert.equal(dialogNode.props.style, undefined, 'Should not set stale left:16px inline coordinates before measurement')
+    const dialogText = serialize(dialogNode)
+    assert.ok(dialogText.includes('85%'), 'Popover should display quota percentage')
+    assert.ok(dialogText.includes('Gemini 3.1 Pro'), 'Popover should display active model')
+    assert.ok(!dialogText.includes('MCP'), 'Popover should not expose confusing internal MCP bridge jargon')
+    assert.ok(!dialogText.includes('驱动状态'), 'Popover should not expose internal driver phase jargon')
+    assert.ok(!dialogText.includes('并发活跃会话'), 'Popover should not expose internal AX slice jargon')
   } finally {
     if (prevWindow === undefined) delete globalThis.window
     else globalThis.window = prevWindow
