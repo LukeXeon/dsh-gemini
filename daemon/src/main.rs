@@ -225,6 +225,8 @@ fn main() {
     let shutdown_gemini = gemini.clone();
 
     let app = tauri::Builder::default()
+        // tao activates the app on launch by default; a background launch must not take focus.
+        .activate_ignoring_other_apps(!background_launch)
         .manage(ManagedState {
             app_state: app_state.clone(),
             port,
