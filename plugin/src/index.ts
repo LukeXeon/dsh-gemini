@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -34,10 +35,31 @@ function dataDir(): string {
   return join(homedir(), '.dsh-gemini')
 }
 
-let latestMcpBridgeForTest: McpBridgeServer | null = null
+function loadOrCreateMcpToken(explicit?: string): string {
+  const direct = explicit?.trim()
+  if (direct) return direct
+  const dir = dataDir()
+  const path = join(dir, 'mcp.token')
+  try {
+    const existing = readFileSync(path, 'utf8').trim()
+    if (existing.length >= 16) {
+      try { chmodSync(path, 0o600) } catch {}
+      return existing
+    }
+  } catch {
+    // Generate new token below.
+  }
 
-export function getLatestMcpBridgeForTest(): McpBridgeServer | null {
-  return latestMcpBridgeForTest
+  const generated = randomBytes(24).toString('hex')
+  try {
+    mkdirSync(dir, { recursive: true })
+    const tmp = `${path}.tmp.${process.pid}`
+    writeFileSync(tmp, `${generated}\n`, { mode: 0o600 })
+    renameSync(tmp, path)
+  } catch {
+    // Sandboxed / ephemeral test runs fall back to the in-memory random token.
+  }
+  return generated
 }
 
 function extractChatIdFromSessionEvents(session: SessionLike | undefined, sid: string): string | undefined {
@@ -191,6 +213,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const config = resolvePluginConfig(rawConfig)
 
   const daemon = new DaemonClient(process.env.DSH_GEMINI_XPC_SERVICE)
+  const token = loadOrCreateMcpToken(config.mcpToken)
   const turnBridge = new TurnBridgeRegistry()
   const tokenTracker = new TokenUsageTracker()
 
@@ -217,9 +240,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         ackResetEpoch,
         updatedAt: Date.now(),
       })
-      if (res && res.mcpBrokerRegistered === false && mcpRef.nativeServer) {
-        void daemon.registerMcpEndpoint(mcpRef.nativeServer)
-      }
       if (typeof res?.resetEpoch === 'number' && res.resetEpoch > ackResetEpoch) {
         ackResetEpoch = res.resetEpoch
         tokenTracker.reset()
@@ -451,7 +471,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   }
   const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
 
-  const mcp = new McpBridgeServer({
+  const mcp = new McpBridgeServer(
+    token,
+    {
       listTools(): McpToolSchema[] {
         return collectTools()
       },
@@ -513,9 +535,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           isError: Boolean(first.isError),
         }
       },
-  })
+    },
+    config.mcpPort,
+  )
   mcpRef = mcp
-  latestMcpBridgeForTest = mcp
 
   const adapter = new GeminiDesktopAdapter(
     daemon,
@@ -662,7 +685,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         await mcp.stop()
         return
       }
-      ctx.logger.info(`dsh-gemini MCP bridge listening over native XPC (${collectTools().length} tools)`)
+      ctx.logger.info(`dsh-gemini MCP bridge listening on ${mcp.serverUrl} (${collectTools().length} tools)`)
 
       // Auto-start the standalone DSH Gemini Tauri daemon if offline.
       if (config.autoStartDaemon) {
@@ -679,10 +702,11 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         try {
           const reg = await daemon.registerMcp({
             serverName: config.mcpServerName,
+            serverUrl: mcp.serverUrl,
+            token,
             description:
               'DeepSeek Harness (DSH) local coding tools bridge. Use these tools for all local file operations, code search, and shell commands; pass _dsh_sid from the [DSH sid=...] message header.',
             restartIfChanged: true,
-            server: mcp.nativeServer,
           })
           restartedForMcp = reg.restarted
           ctx.logger.info(`dsh-gemini MCP registered (changed=${reg.changed}, restarted=${reg.restarted})`)
@@ -741,9 +765,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         void disposeLease.call(lease).catch(() => undefined)
       }
       void Promise.allSettled(pendingCleanupTasks)
-      if (latestMcpBridgeForTest === mcp) {
-        latestMcpBridgeForTest = null
-      }
       void mcp.stop()
     }
   }, 'dsh-gemini.lifecycle()')

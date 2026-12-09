@@ -954,15 +954,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dsh-gemini-mcp"
-version = "0.1.0"
-dependencies = [
- "dsh-gemini-xpc",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "dsh-gemini-xpc"
 version = "0.1.0"
 dependencies = [

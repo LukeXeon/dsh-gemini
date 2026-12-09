@@ -11,15 +11,16 @@
 ## 核心能力
 
 - **原生模型提供方**：在模型选择器中注册 `Gemini Desktop`（默认路由 `gemini-desktop`），复用 Gemini.app 侧栏对话、思考与回答流式输出及多模态图片输入。
-- **DSH 原生工具桥接**：通过匿名 macOS XPC 端点与 `DSH Gemini.app` 内置的 `dsh-gemini-mcp` stdio shim 提供零端口、零令牌的 MCP 桥接服务，向 Gemini 暴露默认 Agent Preset、活跃 Agent 与全局 `ctx.tools` 工具集，并随 `tools/change` 动态广播更新。
+- **DSH 原生工具桥接**：在本地 `127.0.0.1:41937/mcp`（可配置）提供 Bearer 认证的 MCP 桥接服务，向 Gemini 暴露默认 Agent Preset、活跃 Agent 与全局 `ctx.tools` 工具集，并随 `tools/change` 动态广播更新。
 - **会话生命周期同步**：随 DSH 会话停止、归档、取消归档自动停止或回收对应的 Gemini 侧栏对话；会话标题直接镜像 Gemini 侧栏生成的原生标题。
 - **配额状态胶囊**：通过 `/dsh-gemini/status` 与输入框底部 `conversation.composer.dock` 插槽实时显示 5 小时 / 周额度与运行状态。
 
 ## 凭据与本地文件
 
-全链路（插件 ↔ `DSH Gemini.app` ↔ `dsh-gemini-mcp` stdio shim）均采用 macOS 原生 XPC 通信，由内核按同 UID 鉴权，零本地 TCP 监听端口、零共享认证令牌文件。本地配置仅维护：
+本插件与 `DSH Gemini.app` 通过 macOS 原生 XPC（`io.dsh.gemini-daemon.xpc`）通信，由内核按同 UID 鉴权，无需本地共享 HTTP 令牌；本地文件仅用于 MCP 桥接与配置：
 
-- `~/.gemini/config/mcp_config.json`：仅维护独立的 `dsh` stdio MCP 服务条目（指向 `/Applications/DSH Gemini.app/Contents/MacOS/dsh-gemini-mcp`），不修改其他配置。
+- `~/.dsh-gemini/mcp.token`：本地 MCP 桥接认证令牌（`0600` 权限，未在配置中指定时自动生成）。
+- `~/.gemini/config/mcp_config.json`：仅维护独立的 `dsh` MCP 服务条目，不修改其他配置。
 
 ## 已知限制
 

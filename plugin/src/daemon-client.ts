@@ -1,7 +1,6 @@
 import {
   DEFAULT_XPC_SERVICE_NAME,
   createNativeXpcTransport,
-  type NativeXpcServerLike,
   type XpcTransport,
 } from './xpc-binding.js'
 
@@ -212,35 +211,12 @@ export class DaemonClient {
 
   async registerMcp(params: {
     serverName?: string
+    serverUrl: string
+    token: string
     description: string
     restartIfChanged?: boolean
-    server?: NativeXpcServerLike | null
   }): Promise<{ changed: boolean; restarted: boolean }> {
-    const { server, ...payload } = params
-    const transport = this.getTransport()
-    if (server && typeof transport.registerServerEndpoint === 'function') {
-      const raw = await transport.registerServerEndpoint(
-        'mcp_register',
-        JSON.stringify(payload),
-        server,
-        15_000,
-      )
-      return (raw ? JSON.parse(raw) : {}) as { changed: boolean; restarted: boolean }
-    }
-    return await this.callJson<{ changed: boolean; restarted: boolean }>('mcp_register', payload, undefined, 15_000)
-  }
-
-  async registerMcpEndpoint(server: NativeXpcServerLike): Promise<boolean> {
-    const transport = this.getTransport()
-    if (typeof transport.registerServerEndpoint !== 'function') {
-      return false
-    }
-    try {
-      await transport.registerServerEndpoint('mcp_register_endpoint', '{}', server, 5_000)
-      return true
-    } catch {
-      return false
-    }
+    return await this.callJson<{ changed: boolean; restarted: boolean }>('mcp_register', params, undefined, 15_000)
   }
 
   async stopChat(chatId: string): Promise<void> {
@@ -309,13 +285,9 @@ export class DaemonClient {
     await this.callJson('chat_press_card', { chatId, cardKey, buttonId }, undefined, 10_000).catch(() => undefined)
   }
 
-  async pushTelemetry(
-    payload: unknown,
-  ): Promise<{ resetEpoch?: number; mcpBrokerRegistered?: boolean } | undefined> {
+  async pushTelemetry(payload: unknown): Promise<{ resetEpoch?: number } | undefined> {
     try {
-      return await this.callJson<{ resetEpoch?: number; mcpBrokerRegistered?: boolean }>(
-        'telemetry', payload, undefined, 5_000,
-      )
+      return await this.callJson<{ resetEpoch?: number }>('telemetry', payload, undefined, 5_000)
     } catch {
       return undefined
     }

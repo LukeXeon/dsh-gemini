@@ -1,10 +1,11 @@
 # Bundle layer applied when a DSH profile lists @dsh-gemini/plugin (`dsh plugin --profile web add link:<checkout>/plugin`).
-# Both daemon control and MCP tool bridging run over native macOS XPC (`io.dsh.gemini-daemon.xpc`, same-UID kernel auth).
-# No local TCP ports or shared token files are required.
+# Communication with DSH Gemini.app uses native macOS XPC (`io.dsh.gemini-daemon.xpc`).
+# MCP bearer token is managed in ~/.dsh-gemini/mcp.token (0600).
 - insert:
     - id: dsh-gemini
       name: '@dsh-gemini/plugin'
       config:
         provider: 'gemini-desktop'
         mcpServerName: 'dsh'
+        mcpPort: 41937
         autoRegisterMcp: true

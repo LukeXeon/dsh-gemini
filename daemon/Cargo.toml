@@ -1,0 +1,39 @@
+[package]
+name = "dsh-gemini-daemon"
+version = "0.1.0"
+description = "Local macOS Accessibility daemon driving Gemini.app task mode for DeepSeek Harness (dsh)"
+edition = "2021"
+rust-version = "1.85"
+
+[[bin]]
+name = "dsh-gemini-daemon"
+path = "src/main.rs"
+
+[dependencies]
+dsh-gemini-xpc = { path = "../crates/dsh-gemini-xpc" }
+tokio = { version = "1", features = ["full"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+plist = "1"
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+dirs = "6"
+parking_lot = "0.12"
+libc = "0.2"
+
+accessibility-sys = "0.2"
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSURL", "NSError", "NSDate", "NSData", "NSGeometry", "NSBundle", "NSObject"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "bitflags", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "NSWindow", "NSPanel", "NSView", "NSResponder", "NSEvent", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSWorkspace", "NSImage", "NSImageView", "NSTextField", "NSControl", "NSButton", "NSColor", "NSFont", "NSBox", "NSScreen", "NSGraphics", "NSApplication"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGError"] }
+waterkit-automation = "0.3"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

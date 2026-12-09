@@ -7,6 +7,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="${DSH_GEMINI_APP_DIR:-/Applications}"
 APP_NAME="DSH Gemini.app"
 APP_PATH="$APP_DIR/$APP_NAME"
+LEGACY_APP_PATH="$HOME/Applications/$APP_NAME"
 BUNDLE_ID="io.dsh.gemini-daemon"
 XPC_SERVICE="io.dsh.gemini-daemon.xpc"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
@@ -18,17 +19,14 @@ if [[ ! -w "$APP_DIR" ]]; then
 fi
 
 BIN_SRC="$ROOT/target/release/dsh-gemini-daemon"
-SHIM_SRC="$ROOT/target/release/dsh-gemini-mcp"
-ICON_SRC="$ROOT/crates/daemon/icons/icon.icns"
+ICON_SRC="$ROOT/daemon/icons/icon.icns"
 
-echo "[dsh-gemini] Building release Tauri daemon and stdio MCP XPC shim from workspace root..."
-(cd "$ROOT" && cargo build -p dsh-gemini-daemon -p dsh-gemini-mcp --release)
+echo "[dsh-gemini] Building release Tauri daemon from workspace root..."
+(cd "$ROOT" && cargo build -p dsh-gemini-daemon --release)
 
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 cp -f "$BIN_SRC" "$APP_PATH/Contents/MacOS/dsh-gemini-daemon"
-cp -f "$SHIM_SRC" "$APP_PATH/Contents/MacOS/dsh-gemini-mcp"
 chmod +x "$APP_PATH/Contents/MacOS/dsh-gemini-daemon"
-chmod +x "$APP_PATH/Contents/MacOS/dsh-gemini-mcp"
 
 if [[ -f "$ICON_SRC" ]]; then
   cp -f "$ICON_SRC" "$APP_PATH/Contents/Resources/icon.icns"
@@ -135,5 +133,13 @@ cat > "$PLIST_PATH" <<EOF
 </plist>
 EOF
 plutil -lint "$PLIST_PATH" >/dev/null
+
+# Builds before the move to /Applications went to ~/Applications. Remove that copy so the plugin's
+# auto-launch and LaunchServices only see one bundle with this identifier.
+if [[ "$LEGACY_APP_PATH" != "$APP_PATH" && -d "$LEGACY_APP_PATH" ]] \
+  && [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$LEGACY_APP_PATH/Contents/Info.plist" 2>/dev/null || true)" == "$BUNDLE_ID" ]]; then
+  echo "[dsh-gemini] Removing the old build at $LEGACY_APP_PATH"
+  rm -rf "$LEGACY_APP_PATH"
+fi
 
 echo "[dsh-gemini] Built standalone app: $APP_PATH (LaunchAgent: $PLIST_PATH)"
