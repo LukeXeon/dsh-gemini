@@ -1366,7 +1366,6 @@ test('Config exports both native Schemastery AST for cordis_inspect and Standard
   assert.equal(Config.dict.daemonToken.meta.role, 'secret')
   assert.equal(Config.dict.mcpToken.meta.role, 'secret')
   assert.equal(Config.dict.cleanupChatOnArchive.meta.default, true)
-  assert.equal(Config.dict.cleanupChatOnCompact.meta.default, true)
 
   // 2. Standard Schema v1 runtime validation used by Cordis resolveConfig()
   assert.equal(Config['~standard'].version, 1)
@@ -1376,7 +1375,6 @@ test('Config exports both native Schemastery AST for cordis_inspect and Standard
   assert.equal(defaults.value.provider, 'gemini-desktop')
   assert.equal(defaults.value.mcpPort, 41937)
   assert.equal(defaults.value.cleanupChatOnArchive, true)
-  assert.equal(defaults.value.cleanupChatOnCompact, true)
 
   const badPort = Config['~standard'].validate({ mcpPort: 70000 })
   assert.ok(Array.isArray(badPort.issues) && badPort.issues.length === 1)
@@ -1768,7 +1766,7 @@ test('Session lifecycle events stop running chats, clean archived Gemini chats (
   }
 })
 
-test('Adapter isolates subagent_fork from parent chatId, rotates & cleans old chat after /compact, and maps canonical LlmFailure codes', async () => {
+test('Adapter isolates subagent_fork from parent chatId, fakes /compact without rotating chat, and maps canonical LlmFailure codes', async () => {
   const turnPayloads = []
   const deletedChats = []
   let nextError = null
@@ -1851,8 +1849,32 @@ test('Adapter isolates subagent_fork from parent chatId, rotates & cleans old ch
     assert.equal(childChunks.at(-1).replayState.response.geminiChatId, 'chat_gen_2')
     assert.equal(childChunks.at(-1).replayState.response.sessionId, 'sess_fork_child')
 
-    // 3. DSH /compact replaces parent history with <compacted-summary>:
-    // Must rotate parent session to a fresh Gemini chat seeded with summary and delete old bloated chat_gen_1!
+    // 3a. DSH compaction request (`purpose: 'compaction'`) returns a local no-op summary
+    // without hitting the daemon or touching any Gemini chat.
+    const compactionCallChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_parent',
+      purpose: 'compaction',
+      messages: [
+        { role: 'user', content: '父会话初始问题' },
+        { role: 'user', content: 'Create a handoff summary.' },
+      ],
+    })) {
+      compactionCallChunks.push(ch)
+    }
+    assert.equal(turnPayloads.length, 2, 'Compaction request must not invoke Gemini daemon')
+    assert.equal(deletedChats.length, 0, 'Compaction request must not delete any Gemini chat')
+    const summaryText = compactionCallChunks
+      .filter(ch => ch.type === 'text-delta')
+      .map(ch => ch.text)
+      .join('')
+    assert.ok(summaryText.trim().length > 0, 'Compaction request must emit non-empty placeholder text')
+    assert.equal(compactionCallChunks.at(-1).reason.kind, 'stop')
+
+    // 3b. Next turn after DSH commits <compacted-summary> (shrinking `messages`):
+    // Must keep reusing existing chat_gen_1, send only the new user prompt, and NOT delete chat_gen_1!
     const compactChunks = []
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
@@ -1867,12 +1889,12 @@ test('Adapter isolates subagent_fork from parent chatId, rotates & cleans old ch
       compactChunks.push(ch)
     }
     await new Promise(r => setTimeout(r, 40))
-    assert.equal(turnPayloads[2].chatId, undefined, 'Post-compaction turn must open a fresh Gemini chat')
-    assert.match(turnPayloads[2].text, /<compacted-summary>\n已完成的架构重构摘要\n<\/compacted-summary>/)
+    assert.equal(turnPayloads[2].chatId, 'chat_gen_1', 'Post-compaction turn must keep reusing existing Gemini chat')
+    assert.doesNotMatch(turnPayloads[2].text, /<compacted-summary>/, 'Post-compaction reused turn must not resend synthetic summary')
     assert.match(turnPayloads[2].text, /压缩后的下一步开发指令/)
-    assert.ok(deletedChats.includes('chat_gen_1'), 'Superseded pre-compaction Gemini chat must be deleted')
-    assert.equal(compactChunks.at(-1).replayState.response.geminiChatId, 'chat_gen_3')
-    assert.equal(compactChunks.at(-1).replayState.response.compactionCount, 1)
+    assert.equal(deletedChats.length, 0, 'Pre-compaction Gemini chat must not be deleted')
+    assert.equal(compactChunks.at(-1).replayState.response.geminiChatId, 'chat_gen_1')
+    assert.equal(compactChunks.at(-1).replayState.response.syncedCount, 4)
 
     // 4. Canonical BuiltinLlmFailureCode classification
     assert.equal(classifyGeminiFailureCode('当前 5 小时额度已用完，请稍后重试'), 'QUOTA')

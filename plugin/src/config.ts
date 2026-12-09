@@ -25,8 +25,6 @@ export interface PluginConfig {
   autoRegisterMcp?: boolean
   /** Whether archiving a DSH session automatically deletes its bound Gemini sidebar chat. */
   cleanupChatOnArchive?: boolean
-  /** Whether rotating to a fresh Gemini chat after DSH history compaction deletes the superseded Gemini chat. */
-  cleanupChatOnCompact?: boolean
 }
 
 export interface ResolvedPluginConfig {
@@ -40,7 +38,6 @@ export interface ResolvedPluginConfig {
   mcpToken: string
   autoRegisterMcp: boolean
   cleanupChatOnArchive: boolean
-  cleanupChatOnCompact: boolean
 }
 
 export interface StandardSchemaIssue {
@@ -94,7 +91,6 @@ export function resolvePluginConfig(raw: PluginConfig = {}): ResolvedPluginConfi
     mcpToken: raw.mcpToken ?? '',
     autoRegisterMcp: raw.autoRegisterMcp ?? true,
     cleanupChatOnArchive: raw.cleanupChatOnArchive ?? true,
-    cleanupChatOnCompact: raw.cleanupChatOnCompact ?? true,
   }
 }
 
@@ -152,7 +148,6 @@ export function validatePluginConfig(input: unknown): StandardSchemaResult<Resol
   const mcpToken = checkString('mcpToken')
   const autoRegisterMcp = checkBoolean('autoRegisterMcp')
   const cleanupChatOnArchive = checkBoolean('cleanupChatOnArchive')
-  const cleanupChatOnCompact = checkBoolean('cleanupChatOnCompact')
 
   let mcpPort: number | undefined
   if (raw.mcpPort !== undefined && raw.mcpPort !== null) {
@@ -179,7 +174,6 @@ export function validatePluginConfig(input: unknown): StandardSchemaResult<Resol
       ...(mcpToken !== undefined ? { mcpToken } : {}),
       ...(autoRegisterMcp !== undefined ? { autoRegisterMcp } : {}),
       ...(cleanupChatOnArchive !== undefined ? { cleanupChatOnArchive } : {}),
-      ...(cleanupChatOnCompact !== undefined ? { cleanupChatOnCompact } : {}),
     }),
   }
 }
@@ -274,13 +268,6 @@ export const Config: NativeSchemaNode & {
         description: {
           en: 'Automatically delete the bound Gemini sidebar chat when a DSH session is archived.',
           zh: '在 DSH 中归档会话时，自动回收并删除对应的 Gemini 侧栏对话。',
-        },
-      }),
-      cleanupChatOnCompact: node('boolean', {
-        default: true,
-        description: {
-          en: 'Automatically delete the superseded Gemini sidebar chat after history compaction rotates to a fresh chat.',
-          zh: 'DSH 触发上下文压缩并切换至新 Gemini 对话后，自动删除旧的膨胀对话。',
         },
       }),
     },

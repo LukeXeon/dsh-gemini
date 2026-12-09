@@ -47,6 +47,8 @@ const ABORT_GUARD_TTL_MS = 30_000
 const ANCHOR_SIZES = [32, 20, 12, 8] as const
 const MAX_REPLAY_TOOL_CHARS = 1_500
 const MAX_REPLAY_HISTORY_CHARS = 24_000
+const FAKE_COMPACTION_SUMMARY =
+  'Gemini Desktop manages conversation context natively in the existing chat session; history compaction is a no-op.'
 
 let nextClientTurnSeq = (Date.now() % 1_000_000_000) * 1000
 function allocateClientTurnId(): number {
@@ -317,7 +319,6 @@ class ActiveTurnController {
     private readonly images: string[],
     initialChatId: string | undefined,
     readonly initialMessageCount: number,
-    readonly initialCompactionCount: number,
     payload: SendTurnPayload,
     private releaseWindowLock?: () => void,
     private readonly onDelivered?: (chatId: string | undefined) => void,
@@ -674,7 +675,6 @@ export interface GeminiReplayState {
   geminiChatId: string
   syncedCount: number
   sessionId?: string
-  compactionCount?: number
 }
 
 export function isGeminiReplayState(v: unknown): v is GeminiReplayState {
@@ -687,14 +687,6 @@ function isCompactionCheckpointMessage(msg: RequestMessage): boolean {
   if (msg.role !== 'user') return false
   const text = extractTextFromMessage(msg)
   return text.includes('<compacted-summary>') && text.includes('</compacted-summary>')
-}
-
-function countCompactionCheckpoints(messages: readonly RequestMessage[]): number {
-  let count = 0
-  for (const m of messages) {
-    if (m && isCompactionCheckpointMessage(m)) count++
-  }
-  return count
 }
 
 function getMessageSourceKind(msg: RequestMessage): string | undefined {
@@ -914,7 +906,7 @@ function buildDeltaPrompt(
   const isAuxiliary = options.purpose !== undefined
   const messages = options.messages
 
-  // Auxiliary one-shot calls (title generation, compaction, etc.) always run in a fresh
+  // Auxiliary one-shot calls (title generation, etc.) always run in a fresh
   // temporary chat that gets deleted right after completion so the sidebar stays clean.
   if (isAuxiliary) {
     const chunks: string[] = []
@@ -929,18 +921,23 @@ function buildDeltaPrompt(
   }
 
   // Main conversation: send only messages added since the last synced Gemini chat state.
-  const canReuse = replay !== undefined && replay.syncedCount > 0 && replay.syncedCount < messages.length
+  // After a no-op compaction, DSH shrinks `messages` with a `<compacted-summary>` checkpoint
+  // (`syncedCount >= messages.length`); keep reusing the same Gemini chat and send only the
+  // current turn's new user messages.
+  const hasCompaction = messages.some(isCompactionCheckpointMessage)
+  const hasDeltaSlice = replay !== undefined && replay.syncedCount > 0 && replay.syncedCount < messages.length
+  const canReuse = replay !== undefined && (hasDeltaSlice || hasCompaction)
 
   let latestText = ''
   let imageRefs: ImageAttachmentRef[] = []
   let historyPrefix = ''
 
   if (canReuse) {
-    const effectiveSync = (deliveredCount > replay.syncedCount && deliveredCount < messages.length)
-      ? deliveredCount
-      : replay.syncedCount
-    const slice = messages.slice(effectiveSync)
-    const userMessages = slice.filter(m => m.role === 'user')
+    const sliceStart = hasDeltaSlice
+      ? ((deliveredCount > replay.syncedCount && deliveredCount < messages.length) ? deliveredCount : replay.syncedCount)
+      : findCurrentTurnSplitIndex(messages, 0)
+    const slice = messages.slice(sliceStart)
+    const userMessages = slice.filter(m => m.role === 'user' && !isCompactionCheckpointMessage(m))
     latestText = userMessages.map(extractTextFromMessage).filter(Boolean).join('\n\n').trim()
     imageRefs = extractImageRefs(userMessages)
   } else {
@@ -959,21 +956,17 @@ function buildDeltaPrompt(
       const tailHasRuntimeContext = tailUsers.some(m => getMessageSourceKind(m) === 'runtime-context')
 
       // Assemble prior context keeping the newest entries within MAX_REPLAY_HISTORY_CHARS,
-      // while always preserving `<compacted-summary>` checkpoints and first-turn workspace
-      // `<system-reminder>` blocks (`AGENTS.md`, `cwd`, `available_skills`), and explicitly marking
-      // earlier human prompts that were interrupted before receiving an assistant response.
+      // while preserving first-turn workspace `<system-reminder>` blocks (`AGENTS.md`, `cwd`,
+      // `available_skills`) and explicitly marking earlier human prompts that were interrupted
+      // before receiving an assistant response.
       const renderedPrior: Array<{ pinned: boolean; text: string }> = []
       for (let idx = 0; idx < priorSlice.length; idx++) {
         const m = priorSlice[idx]
         if (!m || m.role === 'system' || m.role === 'developer') continue
+        if (isCompactionCheckpointMessage(m)) continue
         if (isEphemeralTimeReminder(m) && tailHasTimeReminder) continue
         if (getMessageSourceKind(m) === 'runtime-context' && tailHasRuntimeContext) continue
 
-        if (isCompactionCheckpointMessage(m)) {
-          const t = summarizeHistoryMessage(m)
-          if (t) renderedPrior.push({ pinned: true, text: t })
-          continue
-        }
         if (isSystemReminderUserMessage(m)) {
           const rawReminder = extractTextFromMessage(m)
           if (rawReminder) {
@@ -1054,19 +1047,13 @@ function buildDeltaPrompt(
 }
 
 export interface AdapterExtraOptions {
-  cleanupChatOnCompact?: boolean
   syncStatePath?: string
-}
-
-interface DeliveredWatermark {
-  syncedCount: number
-  compactionCount: number
 }
 
 interface PersistedSyncStore {
   version: 1
   sync: Record<string, GeminiReplayState>
-  delivered: Record<string, DeliveredWatermark>
+  delivered: Record<string, number>
   deletedChats: string[]
 }
 
@@ -1081,11 +1068,10 @@ export class GeminiDesktopAdapter {
    * did not commit a `replayState` onto an `assistant/message`.
    */
   private readonly sessionSyncState = new Map<string, GeminiReplayState>()
-  private readonly sessionDelivered = new Map<string, DeliveredWatermark>()
+  private readonly sessionDelivered = new Map<string, number>()
   private readonly deletedChatIds = new Set<string>()
   private readonly sessionQueue = new SessionTurnQueue()
   private readonly pendingMainSetups = new Map<string, Promise<void>>()
-  private readonly cleanupChatOnCompact: boolean
   private readonly syncStatePath: string | undefined
 
   constructor(
@@ -1098,7 +1084,6 @@ export class GeminiDesktopAdapter {
     private readonly onToolsObserved?: (tools: readonly DshToolDefinition[]) => void,
     extraOptions: AdapterExtraOptions = {},
   ) {
-    this.cleanupChatOnCompact = extraOptions.cleanupChatOnCompact ?? true
     this.syncStatePath = extraOptions.syncStatePath
     this.loadPersistedSyncState()
   }
@@ -1125,17 +1110,8 @@ export class GeminiDesktopAdapter {
       }
       if (parsed.delivered && typeof parsed.delivered === 'object') {
         for (const [sid, wm] of Object.entries(parsed.delivered).slice(-MAX_SYNC_SESSIONS)) {
-          if (
-            sid
-            && wm
-            && typeof wm === 'object'
-            && typeof wm.syncedCount === 'number'
-            && wm.syncedCount > 0
-          ) {
-            this.sessionDelivered.set(sid, {
-              syncedCount: wm.syncedCount,
-              compactionCount: typeof wm.compactionCount === 'number' ? wm.compactionCount : 0,
-            })
+          if (sid && typeof wm === 'number' && wm > 0) {
+            this.sessionDelivered.set(sid, wm)
           }
         }
       }
@@ -1183,18 +1159,17 @@ export class GeminiDesktopAdapter {
     this.persistSyncState()
   }
 
-  private setDeliveredWatermark(sid: string, syncedCount: number, compactionCount: number): void {
+  private setDeliveredWatermark(sid: string, syncedCount: number, force = false): void {
     if (syncedCount <= 0) return
     const prev = this.sessionDelivered.get(sid)
-    if (prev) {
-      if (compactionCount < prev.compactionCount) return
-      if (compactionCount === prev.compactionCount && syncedCount <= prev.syncedCount) return
+    if (prev !== undefined) {
+      if (!force && syncedCount <= prev) return
       this.sessionDelivered.delete(sid)
     } else if (this.sessionDelivered.size >= MAX_SYNC_SESSIONS) {
       const oldest = this.sessionDelivered.keys().next().value
       if (oldest !== undefined) this.sessionDelivered.delete(oldest)
     }
-    this.sessionDelivered.set(sid, { syncedCount, compactionCount })
+    this.sessionDelivered.set(sid, syncedCount)
   }
 
   private setSessionSync(sid: string, state: GeminiReplayState): void {
@@ -1205,7 +1180,7 @@ export class GeminiDesktopAdapter {
       if (oldest !== undefined) this.sessionSyncState.delete(oldest)
     }
     this.sessionSyncState.set(sid, state)
-    this.setDeliveredWatermark(sid, state.syncedCount, state.compactionCount ?? 0)
+    this.setDeliveredWatermark(sid, state.syncedCount, true)
     this.persistSyncState()
   }
 
@@ -1213,7 +1188,6 @@ export class GeminiDesktopAdapter {
     sid: string | undefined,
     chatId: string | undefined,
     syncedCount: number,
-    compactionCount: number,
   ): void {
     if (!sid || syncedCount <= 0) return
     if (chatId && !this.deletedChatIds.has(chatId)) {
@@ -1221,24 +1195,22 @@ export class GeminiDesktopAdapter {
         geminiChatId: chatId,
         syncedCount,
         sessionId: sid,
-        compactionCount,
       })
       return
     }
-    this.setDeliveredWatermark(sid, syncedCount, compactionCount)
+    this.setDeliveredWatermark(sid, syncedCount)
     this.persistSyncState()
   }
 
   private resolveReplayState(
     sid: string | undefined,
     messages: readonly RequestMessage[],
-  ): { replay: GeminiReplayState | undefined; supersededChatId?: string; deliveredCount: number } {
-    const currentCompactions = countCompactionCheckpoints(messages)
+  ): { replay: GeminiReplayState | undefined; deliveredCount: number } {
+    const hasCompaction = messages.some(isCompactionCheckpointMessage)
     const rawPersisted = findLastReplayState(messages, sid)
     let deliveredCount = 0
     if (
       rawPersisted
-      && currentCompactions === (rawPersisted.compactionCount ?? 0)
       && rawPersisted.syncedCount > 0
       && rawPersisted.syncedCount < messages.length
     ) {
@@ -1253,32 +1225,25 @@ export class GeminiDesktopAdapter {
     if (sid) {
       const deliv = this.sessionDelivered.get(sid)
       if (
-        deliv
-        && currentCompactions === deliv.compactionCount
-        && deliv.syncedCount > 0
-        && deliv.syncedCount < messages.length
+        deliv !== undefined
+        && deliv > 0
+        && deliv < messages.length
       ) {
-        deliveredCount = Math.max(deliveredCount, deliv.syncedCount)
+        deliveredCount = Math.max(deliveredCount, deliv)
       }
       const mem = this.sessionSyncState.get(sid)
       if (mem && !this.deletedChatIds.has(mem.geminiChatId)) {
-        // If DSH compacted history (`messages` shrank or gained a new `<compacted-summary>`),
-        // the old Gemini chat holds pre-compaction bloated context and must be rotated.
-        if (currentCompactions > (mem.compactionCount ?? 0)) {
-          return { replay: undefined, supersededChatId: mem.geminiChatId, deliveredCount: 0 }
-        }
         if (mem.syncedCount > 0 && mem.syncedCount < messages.length) {
           deliveredCount = Math.max(deliveredCount, mem.syncedCount)
           if (!candidate || (mem.geminiChatId === candidate.geminiChatId && mem.syncedCount > candidate.syncedCount)) {
             candidate = mem
           }
+        } else if (hasCompaction && !candidate) {
+          candidate = mem
         }
       }
     }
 
-    if (candidate && currentCompactions > (candidate.compactionCount ?? 0)) {
-      return { replay: undefined, supersededChatId: candidate.geminiChatId, deliveredCount: 0 }
-    }
     return { replay: candidate, deliveredCount }
   }
 
@@ -1352,9 +1317,33 @@ export class GeminiDesktopAdapter {
       this.onToolsObserved?.(options.tools)
     }
 
+    // Gemini Desktop does not support in-place context compaction; acknowledge DSH compaction
+    // requests locally with a lightweight synthetic checkpoint while keeping the active chat intact.
+    if (options.purpose === 'compaction') {
+      if (options.signal?.aborted) {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'aborted',
+            failure: { message: 'Aborted by user', code: 'ABORTED' },
+          },
+        }
+        return
+      }
+      const compactSid = options.sessionId ? String(options.sessionId) : undefined
+      if (compactSid && this.sessionDelivered.delete(compactSid)) {
+        this.persistSyncState()
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: FAKE_COMPACTION_SUMMARY }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: FAKE_COMPACTION_SUMMARY } }
+      yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
+
     const isAuxiliary = options.purpose !== undefined
     const sid = options.sessionId ? String(options.sessionId) : undefined
-    const currentCompactions = isAuxiliary ? 0 : countCompactionCheckpoints(options.messages)
 
     // Check if we are resuming an active Gemini turn after DSH executed tool-calls for step N.
     let turn: ActiveTurnController | undefined
@@ -1378,7 +1367,6 @@ export class GeminiDesktopAdapter {
     }
 
     let replay: GeminiReplayState | undefined
-    let supersededCompactedChatId: string | undefined
     let reusedChatId: string | undefined
     let deliveredCount = 0
     const model = options.model === 'default' ? undefined : options.model
@@ -1458,16 +1446,7 @@ export class GeminiDesktopAdapter {
         if (!isAuxiliary) {
           const resolved = this.resolveReplayState(sid, options.messages)
           replay = resolved.replay
-          supersededCompactedChatId = resolved.supersededChatId
           deliveredCount = resolved.deliveredCount
-          if (supersededCompactedChatId) {
-            this.deletedChatIds.add(supersededCompactedChatId)
-            if (sid) {
-              this.sessionSyncState.delete(sid)
-              this.sessionDelivered.delete(sid)
-            }
-            this.persistSyncState()
-          }
         }
         const built = buildDeltaPrompt(options, replay, this.mcpServerName, deliveredCount)
         reusedChatId = built.chatId
@@ -1481,11 +1460,10 @@ export class GeminiDesktopAdapter {
           images,
           built.chatId,
           initialMsgCount,
-          currentCompactions,
           { turnId, chatId: built.chatId, text: built.text, images, model, auxiliary: isAuxiliary },
           releaseWindowLock,
           !isAuxiliary && sid
-            ? (cid) => { this.recordTurnDelivered(sid, cid, initialMsgCount, currentCompactions) }
+            ? (cid) => { this.recordTurnDelivered(sid, cid, initialMsgCount) }
             : undefined,
           !isAuxiliary ? clearMainSetup : undefined,
         )
@@ -1563,11 +1541,10 @@ export class GeminiDesktopAdapter {
         images,
         undefined,
         initialMsgCount,
-        currentCompactions,
         { turnId: retryTurnId, text: built.text, images, model, auxiliary: false },
         heldLock,
         sid
-          ? (cid) => { this.recordTurnDelivered(sid, cid, initialMsgCount, currentCompactions) }
+          ? (cid) => { this.recordTurnDelivered(sid, cid, initialMsgCount) }
           : undefined,
       )
       if (sid) {
@@ -1642,7 +1619,7 @@ export class GeminiDesktopAdapter {
             turn.activeChatId = ev.chatId
           }
           if (!isAuxiliary) {
-            this.recordTurnDelivered(sid, turn.activeChatId, turn.initialMessageCount, turn.initialCompactionCount)
+            this.recordTurnDelivered(sid, turn.activeChatId, turn.initialMessageCount)
           }
           continue
         }
@@ -1650,7 +1627,7 @@ export class GeminiDesktopAdapter {
           turn.activeChatId = ev.chatId
           turn.deliveredToGemini = true
           if (!isAuxiliary) {
-            this.recordTurnDelivered(sid, ev.chatId, turn.initialMessageCount, turn.initialCompactionCount)
+            this.recordTurnDelivered(sid, ev.chatId, turn.initialMessageCount)
           }
           continue
         }
@@ -1667,7 +1644,7 @@ export class GeminiDesktopAdapter {
           if (!turn.deliveredToGemini && ev.chatId) {
             turn.deliveredToGemini = true
             if (!isAuxiliary) {
-              this.recordTurnDelivered(sid, ev.chatId, turn.initialMessageCount, turn.initialCompactionCount)
+              this.recordTurnDelivered(sid, ev.chatId, turn.initialMessageCount)
             }
           }
           if (ev.card && ev.card.buttons.length > 0 && !turn.pressedCards.has(ev.card.key)) {
@@ -1786,16 +1763,6 @@ export class GeminiDesktopAdapter {
         } else {
           await turn.disposeAndSettle(shouldAbortGemini, true)
         }
-        // Reclaim superseded pre-compaction Gemini chat after the fresh compacted chat succeeded.
-        if (
-          !isAuxiliary
-          && completedNormally
-          && this.cleanupChatOnCompact
-          && supersededCompactedChatId
-          && supersededCompactedChatId !== turn.activeChatId
-        ) {
-          void this.daemon.deleteChat(supersededCompactedChatId)
-        }
       }
     }
 
@@ -1806,7 +1773,6 @@ export class GeminiDesktopAdapter {
             geminiChatId: turn.activeChatId,
             syncedCount: turn.initialMessageCount,
             ...(sid ? { sessionId: sid } : {}),
-            ...(turn.initialCompactionCount > 0 ? { compactionCount: turn.initialCompactionCount } : {}),
           } satisfies GeminiReplayState,
         }
         : undefined
@@ -1852,7 +1818,6 @@ export class GeminiDesktopAdapter {
             geminiChatId: turn.activeChatId,
             syncedCount: turn.initialMessageCount,
             ...(sid ? { sessionId: sid } : {}),
-            ...(turn.initialCompactionCount > 0 ? { compactionCount: turn.initialCompactionCount } : {}),
           } satisfies GeminiReplayState,
         }
         : undefined
@@ -1874,7 +1839,6 @@ export class GeminiDesktopAdapter {
           // +1 accounts for the assistant message DSH is about to commit for this turn.
           syncedCount: options.messages.length + 1,
           ...(sid ? { sessionId: sid } : {}),
-          ...(turn.initialCompactionCount > 0 ? { compactionCount: turn.initialCompactionCount } : {}),
         } satisfies GeminiReplayState,
       }
       : undefined

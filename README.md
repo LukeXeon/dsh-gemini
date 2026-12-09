@@ -19,10 +19,10 @@
 DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff · 终端)
   └── @dsh-gemini/plugin (轻量 Cordis Host + Client 插件，仅依赖 ai-tokenizer，导出原生 Config Schema)
         ├── GeminiDesktopAdapter (ctx.llm -> provider: "gemini-desktop")
-        │     ├── 维护 replayState（复用同一 Gemini 对话，隔离 subagent_fork，/compact 后自动轮换新对话并清理旧对话）
+        │     ├── 维护 replayState（复用同一 Gemini 对话，隔离 subagent_fork，/compact 本地占位应答并保持原对话）
         │     ├── Step-Yielding TurnBridge（将 MCP 工具调用原生 yield 为 DSH tool-call，支持 ImageBlock 多模态回传）
         │     ├── 物化粘贴图片附件传给 Gemini，结束后自动清理临时文件
-        │     ├── 辅助请求（如会话标题生成、压缩摘要）自动新建临时对话并在结束后删除
+        │     ├── 辅助请求（如会话标题生成）自动新建临时对话并在结束后删除
         │     └── 消费 daemon SSE，输出 reasoning-delta / text-delta / usage 及标准 LlmFailure 错误码（QUOTA/AUTH 等）
         ├── DSH 宿主事件与前端槽位集成
         │     ├── 监听 workspace/session-stop · session-archived · session-unarchiving 自动停止并回收 Gemini 侧栏对话
@@ -49,9 +49,9 @@ DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff �
 
 由于底层驱动的是 **Gemini 桌面客户端 UI（而非无状态 HTTP API）**，这套架构存在以下固有边界，无法凭空绕过：
 
-- **上下文压缩（Compaction）采用对话轮换而非原地改写**：
-  - Gemini 对话的云端上下文由 Gemini 客户端持有，本地无法通过 AX API 原地删减同一对话内的旧气泡。
-  - 当 DSH 触发上下文压缩（写入 `<compacted-summary>` 检查点）时，插件会在辅助临时对话中生成摘要后自动删除该临时对话，并在下一轮**自动将主会话无缝轮换至全新的 Gemini 对话**（注入 `<compacted-summary>` 与保留的近期历史），同时在后台自动回收旧的膨胀对话（可通过 `cleanupChatOnCompact` 配置）。
+- **上下文压缩（Compaction）为轻量空操作（假装压缩）**：
+  - Gemini 桌面版客户端原生管理云端对话上下文，不支持原地上下文压缩。
+  - 当 DSH 触发 `/compact` 或自动压缩（`purpose: 'compaction'`）时，插件不唤起 Gemini 窗口，直接本地返回轻量占位摘要完成检查点；后续轮次继续复用原有 Gemini 对话，不轮换也不删除旧对话。
 - **Token 用量为本地估算值**：
   - Gemini 桌面版界面不暴露服务端计费的精确 prompt/completion token 计数；插件通过开源库 [ai-tokenizer](https://github.com/coder/ai-tokenizer)（采用 Gemini 3 Pro 校准系数）在本地估算每轮输入、缓存复用、推理与输出 token，并上报给 DSH `usage` 通道及控制面板展示。
 - **工具循环由 Gemini 主导，而非 DSH LLM 循环主导**：

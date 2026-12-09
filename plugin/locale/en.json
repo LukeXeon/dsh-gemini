@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Gemini Desktop",
-    "description": "Drives macOS Gemini.app task mode off-screen via virtual display + Accessibility API, bridging native MCP multimodal tool calls, session archival lifecycle, compaction rotation, and live composer quota telemetry into DeepSeek Harness."
+    "description": "Drives macOS Gemini.app task mode off-screen via virtual display + Accessibility API, bridging native MCP multimodal tool calls, session archival lifecycle, and live composer quota telemetry into DeepSeek Harness."
   }
 }

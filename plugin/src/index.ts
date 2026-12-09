@@ -452,7 +452,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       }
     },
     {
-      cleanupChatOnCompact: config.cleanupChatOnCompact,
       syncStatePath: join(dataDir(), 'session_sync.json'),
     },
   )
