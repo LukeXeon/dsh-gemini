@@ -281,6 +281,16 @@ pub struct SendTurnRequest {
     #[serde(default)]
     pub images: Vec<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub auxiliary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendTurnOutcome {
+    pub submitted: bool,
+    pub chat_id: Option<String>,
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -327,6 +337,11 @@ pub struct PressCardRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum StreamEvent {
+    Submitted {
+        turn_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
+    },
     Started {
         chat_id: String,
         turn_id: i64,
@@ -380,6 +395,24 @@ mod tests {
 
     #[test]
     fn stream_event_fields_are_camel_case() {
+        let sub_new = serde_json::to_value(StreamEvent::Submitted {
+            turn_id: 7,
+            chat_id: None,
+        })
+        .unwrap();
+        assert_eq!(sub_new["type"], "submitted");
+        assert_eq!(sub_new["turnId"], 7);
+        assert!(sub_new.get("chatId").is_none());
+
+        let sub_reuse = serde_json::to_value(StreamEvent::Submitted {
+            turn_id: 8,
+            chat_id: Some("c_1".into()),
+        })
+        .unwrap();
+        assert_eq!(sub_reuse["type"], "submitted");
+        assert_eq!(sub_reuse["turnId"], 8);
+        assert_eq!(sub_reuse["chatId"], "c_1");
+
         let s = serde_json::to_value(StreamEvent::Started {
             chat_id: "c_1".into(),
             turn_id: 7,

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -14,7 +15,7 @@ use super::ax::{El, Tree};
 use super::strings::GeminiStrings;
 use super::ui::{self, ids, ChatPane, Row, Selectors, SidebarEntry};
 use super::virtual_display::VirtualDisplayHandle;
-use crate::types::QuotaDetails;
+use crate::types::{QuotaDetails, SendTurnOutcome};
 
 const MAX_MODEL_CYCLE_STEPS: usize = 32;
 
@@ -362,7 +363,7 @@ impl Driver {
 
     /// Best-effort: paste local image files into Gemini's composer via NSPasteboard + Edit->Paste,
     /// restoring the user's previous clipboard contents afterwards.
-    fn paste_images(&self, input: &El, images: &[PathBuf]) {
+    fn paste_images(&self, input: &El, images: &[PathBuf], cancel: Option<&AtomicBool>) {
         if images.is_empty() {
             return;
         }
@@ -392,6 +393,9 @@ impl Driver {
 
         let mut expected_change_count = pb.changeCount();
         for path in images {
+            if cancel.map(|c| c.load(Ordering::Acquire)).unwrap_or(false) {
+                break;
+            }
             let Ok(bytes) = std::fs::read(path) else {
                 log::warn!("读取待粘贴图片失败：{}", path.display());
                 continue;
@@ -437,27 +441,65 @@ impl Driver {
         }
     }
 
+    /// Clicks `stop_button` directly on the currently displayed chat pane if present.
+    /// Used when a newly submitted turn is cancelled before its sidebar `chat_id` is even known.
+    pub fn stop_current_pane(&self) -> bool {
+        if let Ok(p) = self.pane() {
+            if let Some(b) = p.stop {
+                return b.press().is_ok();
+            }
+        }
+        false
+    }
+
     /// Put `text` (and optional `images`) in the composer and submit it.
-    pub fn type_and_send(&self, text: &str, images: &[PathBuf]) -> Result<()> {
+    ///
+    /// Returns `Ok(false)` if `cancel` fired BEFORE `send.press()` was clicked (cleaning any draft
+    /// text from the composer so Gemini never receives it), or `Ok(true)` once `send.press()`
+    /// succeeded (invoking `on_submitted` immediately at the hardware click boundary).
+    pub fn type_and_send_cancellable(
+        &self,
+        text: &str,
+        images: &[PathBuf],
+        cancel: &AtomicBool,
+        on_submitted: &mut dyn FnMut(),
+    ) -> Result<bool> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let _focus = app::FocusPreserver::capture(true);
         // Allow up to 600ms for SwiftUI to unmount `stop_button` after switching from another active session.
         let pane = wait_for(Duration::from_millis(600), Duration::from_millis(80), || {
+            if cancel.load(Ordering::Acquire) {
+                return self.pane().ok();
+            }
             self.pane().ok().filter(|p| p.stop.is_none() && p.input.is_some())
         })
         .or_else(|| self.pane().ok())
         .ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let input = pane.input.ok_or_else(|| anyhow!("找不到 Gemini 的输入框"))?;
         if pane.stop.is_some() {
             bail!("Gemini 正在回答当前会话的上一条消息，无法发送");
         }
         if !images.is_empty() {
-            self.paste_images(&input, images);
+            self.paste_images(&input, images, Some(cancel));
+            if cancel.load(Ordering::Acquire) {
+                let _ = input.set_str("AXValue", "");
+                return Ok(false);
+            }
         }
         // Avoid setting `AXFocused = true` for plain-text background sends so AppKit/IME never
         // nudges foreground focus; fall back to `AXFocused` only if direct `AXValue` assignment needs it.
         if input.set_str("AXValue", text).is_err() {
             let _ = input.set_bool("AXFocused", true);
             input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
+        }
+        if cancel.load(Ordering::Acquire) {
+            let _ = input.set_str("AXValue", "");
+            return Ok(false);
         }
         let want = norm(text);
         let min_chars = want.chars().count().saturating_sub(4);
@@ -468,43 +510,176 @@ impl Driver {
                 .then_some(())
         };
         if wait_for(Duration::from_millis(300), Duration::from_millis(50), matches_want).is_none() {
+            if cancel.load(Ordering::Acquire) {
+                let _ = input.set_str("AXValue", "");
+                return Ok(false);
+            }
             let _ = input.set_bool("AXFocused", true);
             let _ = input.set_str("AXValue", text);
-            wait_for(Duration::from_secs(3), Duration::from_millis(60), matches_want)
-                .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
+            wait_for(Duration::from_secs(3), Duration::from_millis(60), || {
+                if cancel.load(Ordering::Acquire) {
+                    return Some(());
+                }
+                matches_want()
+            })
+            .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
+        }
+        if cancel.load(Ordering::Acquire) {
+            let _ = input.set_str("AXValue", "");
+            return Ok(false);
         }
         let send_wait = if images.is_empty() { Duration::from_secs(4) } else { Duration::from_secs(15) };
-        let send = wait_for(send_wait, Duration::from_millis(100), || {
+        let mut cancelled_before_press = false;
+        let send = wait_for(send_wait, Duration::from_millis(80), || {
+            if cancel.load(Ordering::Acquire) {
+                cancelled_before_press = true;
+                return None;
+            }
             self.pane().ok()?.send.filter(|(_, enabled)| *enabled).map(|(e, _)| e)
-        })
-        .ok_or_else(|| anyhow!("发送按钮不可用"))?;
+        });
+        if cancelled_before_press || cancel.load(Ordering::Acquire) {
+            let _ = input.set_str("AXValue", "");
+            return Ok(false);
+        }
+        let send = send.ok_or_else(|| anyhow!("发送按钮不可用"))?;
         send.press().map_err(|e| anyhow!("点击发送失败（AX 错误 {e}）"))?;
+        on_submitted();
+
         // Accepted once the composer clears or the stop button appears.
-        wait_for(Duration::from_secs(8), Duration::from_millis(120), || {
-            let p = self.pane().ok()?;
-            (p.stop.is_some() || p.input_value.trim().is_empty()).then_some(())
-        })
-        .ok_or_else(|| anyhow!("消息似乎没有发出去（输入框没有清空）"))
+        // If cancelled right after clicking Send, click `stop_button` as soon as it mounts.
+        let post_start = Instant::now();
+        loop {
+            if let Ok(p) = self.pane() {
+                if cancel.load(Ordering::Acquire) {
+                    if let Some(stop_btn) = p.stop {
+                        let _ = stop_btn.press();
+                        return Ok(true);
+                    }
+                    if p.input_value.trim().is_empty() && post_start.elapsed() >= Duration::from_millis(900) {
+                        return Ok(true);
+                    }
+                } else if p.stop.is_some() || p.input_value.trim().is_empty() {
+                    return Ok(true);
+                }
+            }
+            if post_start.elapsed() >= Duration::from_secs(8) {
+                bail!("消息似乎没有发出去（输入框没有清空）");
+            }
+            sleep_ms(90);
+        }
     }
 
-    /// Start a new task-mode chat with `text`; returns the new chat id.
-    pub fn new_task(&self, text: &str, images: &[PathBuf], model: Option<&str>) -> Result<String> {
+    /// Start a new task-mode chat with `text`, supporting pre-send cancellation and
+    /// immediate active-pane stop + sidebar `chat_id` harvesting when cancelled right after Send.
+    pub fn new_task_cancellable(
+        &self,
+        text: &str,
+        images: &[PathBuf],
+        model: Option<&str>,
+        cancel: &AtomicBool,
+        on_submitted: &mut dyn FnMut(),
+    ) -> Result<SendTurnOutcome> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: None,
+                stopped: true,
+            });
+        }
         let before: HashSet<String> = self.sidebar().into_iter().map(|e| e.chat_id).collect();
         self.press_new_chat()?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: None,
+                stopped: true,
+            });
+        }
         self.ensure_task_mode()?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: None,
+                stopped: true,
+            });
+        }
         if let Some(m) = model {
             self.select_model(m)?;
         }
-        self.type_and_send(text, images)?;
-        wait_for(Duration::from_secs(20), Duration::from_millis(250), || {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: None,
+                stopped: true,
+            });
+        }
+        let submitted = self.type_and_send_cancellable(text, images, cancel, on_submitted)?;
+        if !submitted {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: None,
+                stopped: true,
+            });
+        }
+
+        let find_new_chat_id = || -> Option<String> {
             let entries = self.sidebar();
             entries
                 .iter()
                 .find(|e| e.selected && !before.contains(&e.chat_id))
                 .or_else(|| entries.iter().find(|e| !before.contains(&e.chat_id)))
                 .map(|e| e.chat_id.clone())
-        })
-        .ok_or_else(|| anyhow!("消息已发送，但没有在 Gemini 侧栏里找到新对话"))
+        };
+
+        let wait_start = Instant::now();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                // Stop generation immediately on the active pane without waiting for sidebar sync.
+                let mut pane_stopped = self.stop_current_pane();
+                let harvest_start = Instant::now();
+                while harvest_start.elapsed() < Duration::from_millis(3500) {
+                    if !pane_stopped {
+                        pane_stopped = self.stop_current_pane();
+                    }
+                    if let Some(cid) = find_new_chat_id() {
+                        let _ = self.stop(&cid);
+                        return Ok(SendTurnOutcome {
+                            submitted: true,
+                            chat_id: Some(cid),
+                            stopped: true,
+                        });
+                    }
+                    sleep_ms(160);
+                }
+                let _ = self.stop_current_pane();
+                return Ok(SendTurnOutcome {
+                    submitted: true,
+                    chat_id: find_new_chat_id(),
+                    stopped: true,
+                });
+            }
+
+            if let Some(cid) = find_new_chat_id() {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = self.stop(&cid);
+                    return Ok(SendTurnOutcome {
+                        submitted: true,
+                        chat_id: Some(cid),
+                        stopped: true,
+                    });
+                }
+                return Ok(SendTurnOutcome {
+                    submitted: true,
+                    chat_id: Some(cid),
+                    stopped: false,
+                });
+            }
+
+            if wait_start.elapsed() >= Duration::from_secs(20) {
+                bail!("消息已发送，但没有在 Gemini 侧栏里找到新对话");
+            }
+            sleep_ms(200);
+        }
     }
 
     /// Show `chat_id` in the main window.
@@ -538,15 +713,64 @@ impl Driver {
         Ok(())
     }
 
-    pub fn send_in_chat(&self, chat_id: &str, text: &str, images: &[PathBuf], model: Option<&str>) -> Result<()> {
+    pub fn send_in_chat_cancellable(
+        &self,
+        chat_id: &str,
+        text: &str,
+        images: &[PathBuf],
+        model: Option<&str>,
+        cancel: &AtomicBool,
+        on_submitted: &mut dyn FnMut(),
+    ) -> Result<SendTurnOutcome> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: Some(chat_id.to_string()),
+                stopped: true,
+            });
+        }
         self.open_chat(chat_id)?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: Some(chat_id.to_string()),
+                stopped: true,
+            });
+        }
         if let Some(m) = model {
             if self.current_model().as_deref() != Some(m) {
                 // Model switching inside an existing chat is best effort.
                 let _ = self.select_model(m);
             }
         }
-        self.type_and_send(text, images)
+        if cancel.load(Ordering::Acquire) {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: Some(chat_id.to_string()),
+                stopped: true,
+            });
+        }
+        let submitted = self.type_and_send_cancellable(text, images, cancel, on_submitted)?;
+        if !submitted {
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: Some(chat_id.to_string()),
+                stopped: true,
+            });
+        }
+        if cancel.load(Ordering::Acquire) {
+            let _ = self.stop(chat_id);
+            return Ok(SendTurnOutcome {
+                submitted: true,
+                chat_id: Some(chat_id.to_string()),
+                stopped: true,
+            });
+        }
+        Ok(SendTurnOutcome {
+            submitted: true,
+            chat_id: Some(chat_id.to_string()),
+            stopped: false,
+        })
     }
 
     pub fn stop(&self, chat_id: &str) -> Result<()> {

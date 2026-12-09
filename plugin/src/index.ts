@@ -451,7 +451,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         notifyIfToolsCatalogChanged()
       }
     },
-    { cleanupChatOnCompact: config.cleanupChatOnCompact },
+    {
+      cleanupChatOnCompact: config.cleanupChatOnCompact,
+      syncStatePath: join(dataDir(), 'session_sync.json'),
+    },
   )
 
   const resolveSessionChatId = (sid: string): string | undefined => {

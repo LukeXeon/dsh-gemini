@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { mkdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type {
   AssistantMessage,
   AttachmentStoreLike,
@@ -17,7 +18,7 @@ import type {
   RequestMessage,
   StreamChunk,
 } from './dsh-types.js'
-import type { DaemonClient, DaemonStreamEvent } from './daemon-client.js'
+import type { DaemonClient, DaemonStreamEvent, SendTurnPayload } from './daemon-client.js'
 import type { McpToolContentBlock } from './mcp-bridge.js'
 import { estimateTurnUsage, type TokenUsageTracker } from './tokenizer.js'
 
@@ -46,6 +47,12 @@ const ABORT_GUARD_TTL_MS = 30_000
 const ANCHOR_SIZES = [32, 20, 12, 8] as const
 const MAX_REPLAY_TOOL_CHARS = 1_500
 const MAX_REPLAY_HISTORY_CHARS = 24_000
+
+let nextClientTurnSeq = (Date.now() % 1_000_000_000) * 1000
+function allocateClientTurnId(): number {
+  nextClientTurnSeq += 1
+  return nextClientTurnSeq
+}
 
 /**
  * Maps Gemini daemon / UI failure strings onto canonical DSH `BuiltinLlmFailureCode`s
@@ -293,6 +300,7 @@ class ActiveTurnController {
   private waiter: (() => void) | null = null
   private readonly sseAbort = new AbortController()
   private disposed = false
+  private settlePromise: Promise<void> | null = null
 
   readonly awaitingResults = new Map<string, PendingToolCall>()
   readonly pressedCards = new Set<string>()
@@ -303,14 +311,17 @@ class ActiveTurnController {
   totalReasoning = ''
 
   constructor(
+    readonly turnId: number,
     readonly sessionId: string,
     private readonly daemon: DaemonClient,
     private readonly images: string[],
     initialChatId: string | undefined,
     readonly initialMessageCount: number,
     readonly initialCompactionCount: number,
-    payload: { chatId?: string; text: string; images: string[]; model?: string },
+    payload: SendTurnPayload,
     private releaseWindowLock?: () => void,
+    private readonly onDelivered?: (chatId: string | undefined) => void,
+    private readonly onMainReady?: () => void,
   ) {
     this.activeChatId = initialChatId
     void this.pumpSse(payload)
@@ -329,19 +340,36 @@ class ActiveTurnController {
     w?.()
   }
 
-  private async pumpSse(payload: { chatId?: string; text: string; images: string[]; model?: string }): Promise<void> {
+  private async pumpSse(payload: SendTurnPayload): Promise<void> {
     try {
       for await (const ev of this.daemon.sendTurnStream(payload, this.sseAbort.signal)) {
         if (this.disposed) return
-        if (ev.type === 'started' || ev.type === 'observation' || ev.type === 'done') {
-          this.activeChatId = ev.chatId
+        if (ev.type === 'submitted') {
+          this.deliveredToGemini = true
+          if (ev.chatId) {
+            this.activeChatId = ev.chatId
+          }
+          this.onDelivered?.(this.activeChatId)
+        } else if (ev.type === 'started' || ev.type === 'observation' || ev.type === 'done') {
+          if (ev.chatId) {
+            this.activeChatId = ev.chatId
+          }
+          if (ev.type === 'started' || ev.type === 'observation') {
+            this.deliveredToGemini = true
+            this.onDelivered?.(this.activeChatId)
+          }
+          this.onMainReady?.()
+        } else if (ev.type === 'error') {
+          this.onMainReady?.()
         }
         this.push({ kind: 'sse', ev })
       }
+      this.onMainReady?.()
       if (!this.disposed) {
         this.push({ kind: 'sse-end' })
       }
     } catch (err: unknown) {
+      this.onMainReady?.()
       if (this.disposed) return
       const isAbort = Boolean(
         this.sseAbort.signal.aborted
@@ -454,20 +482,11 @@ class ActiveTurnController {
     })
   }
 
-  dispose(abortGemini: boolean, releaseWindow = true): void {
-    if (this.disposed) {
-      if (releaseWindow) {
-        const rel = this.releaseWindowLock
-        this.releaseWindowLock = undefined
-        rel?.()
-      }
-      return
-    }
+  private teardownLocalState(): void {
+    if (this.disposed) return
     this.disposed = true
+    this.onMainReady?.()
     this.sseAbort.abort()
-    if (abortGemini && this.activeChatId) {
-      void this.daemon.stopChat(this.activeChatId)
-    }
     const cancelResult: McpToolResult = {
       content: [{ type: 'text', text: 'Tool call cancelled because the DSH turn ended' }],
       isError: true,
@@ -488,6 +507,61 @@ class ActiveTurnController {
     for (const imgPath of this.images) {
       void unlink(imgPath).catch(() => undefined)
     }
+  }
+
+  /**
+   * Disposes the turn and, when `abortGemini` is true, awaits daemon turn-stop settlement
+   * (including active-pane Stop + first-message sidebar `chatId` harvest) BEFORE releasing
+   * the per-session mutex so a follow-up turn never races an unsettled first message.
+   */
+  async disposeAndSettle(abortGemini: boolean, releaseWindow = true): Promise<void> {
+    this.teardownLocalState()
+    if (!abortGemini) {
+      if (this.settlePromise) {
+        await this.settlePromise
+      }
+      if (releaseWindow) {
+        const rel = this.releaseWindowLock
+        this.releaseWindowLock = undefined
+        rel?.()
+      }
+      return
+    }
+
+    if (!this.settlePromise) {
+      this.settlePromise = (async () => {
+        const outcome = await this.daemon.stopTurn(this.turnId)
+        if (outcome && typeof outcome.submitted === 'boolean') {
+          if (outcome.submitted) {
+            this.deliveredToGemini = true
+            if (outcome.chatId) {
+              this.activeChatId = outcome.chatId
+            }
+            this.onDelivered?.(this.activeChatId)
+          }
+        } else if (this.activeChatId) {
+          await this.daemon.stopChat(this.activeChatId)
+        }
+      })().catch(() => undefined)
+    }
+
+    try {
+      await this.settlePromise
+    } finally {
+      if (releaseWindow) {
+        const rel = this.releaseWindowLock
+        this.releaseWindowLock = undefined
+        rel?.()
+      }
+    }
+  }
+
+  dispose(abortGemini: boolean, releaseWindow = true): void {
+    if (abortGemini) {
+      void this.disposeAndSettle(true, releaseWindow)
+      return
+    }
+    this.teardownLocalState()
     if (releaseWindow) {
       const rel = this.releaseWindowLock
       this.releaseWindowLock = undefined
@@ -561,7 +635,7 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     if (!active) return undefined
     const chatId = active.activeChatId
     this.turns.delete(sessionId)
-    active.dispose(true)
+    void active.disposeAndSettle(true, true)
     return chatId
   }
 
@@ -621,6 +695,98 @@ function countCompactionCheckpoints(messages: readonly RequestMessage[]): number
     if (m && isCompactionCheckpointMessage(m)) count++
   }
   return count
+}
+
+function getMessageSourceKind(msg: RequestMessage): string | undefined {
+  if (!msg.source || typeof msg.source !== 'object') return undefined
+  const kind = (msg.source as Record<string, unknown>).kind
+  return typeof kind === 'string' ? kind : undefined
+}
+
+function getHumanRpcId(msg: RequestMessage): string | undefined {
+  if (!msg.source || typeof msg.source !== 'object') return undefined
+  const rpcId = (msg.source as Record<string, unknown>).rpcId
+  return typeof rpcId === 'string' && rpcId.length > 0 ? rpcId : undefined
+}
+
+function isSystemReminderUserMessage(msg: RequestMessage): boolean {
+  if (msg.role !== 'user' || isCompactionCheckpointMessage(msg)) return false
+  const kind = getMessageSourceKind(msg)
+  if (kind !== undefined && kind !== 'user' && kind !== 'retry') {
+    return true
+  }
+  const trimmed = extractTextFromMessage(msg)
+  return trimmed.startsWith('<system-reminder>') && trimmed.endsWith('</system-reminder>')
+}
+
+function isEphemeralTimeReminder(msg: RequestMessage): boolean {
+  if (!isSystemReminderUserMessage(msg)) return false
+  if (getMessageSourceKind(msg) === 'time-context') return true
+  const trimmed = extractTextFromMessage(msg)
+  return /^<system-reminder>\s*Time sampled while preparing turn \d+, step \d+:/i.test(trimmed)
+}
+
+function isHumanUserPrompt(msg: RequestMessage): boolean {
+  return msg.role === 'user' && !isCompactionCheckpointMessage(msg) && !isSystemReminderUserMessage(msg)
+}
+
+/**
+ * Determines where the current turn's trailing user messages start when building a fresh
+ * Gemini chat prompt (`canReuse === false`).
+ *
+ * Respects:
+ * 1. `deliveredCount`: watermark of messages already delivered to Gemini in earlier (possibly aborted) turns.
+ * 2. Structural DSH turn boundaries: `<system-reminder>` blocks always trail a turn's human prompt, so a
+ *    `<system-reminder>` preceding the current human prompt (or a distinct `rpcId` after prior turns) marks
+ *    an earlier aborted turn that produced no `assistant/message`.
+ */
+function findCurrentTurnSplitIndex(
+  messages: readonly RequestMessage[],
+  deliveredCount: number,
+): number {
+  const clampedDelivered = (deliveredCount > 0 && deliveredCount < messages.length) ? deliveredCount : 0
+  const hasAssistantOrToolOrCompact = messages.some(
+    m => m.role === 'assistant' || m.role === 'tool' || isCompactionCheckpointMessage(m),
+  )
+
+  let tailStart = messages.length
+  let seenHumanPrompt = false
+  let currentHumanRpcId: string | undefined
+
+  while (tailStart > 0) {
+    const prev = messages[tailStart - 1]
+    if (!prev || prev.role !== 'user' || isCompactionCheckpointMessage(prev)) {
+      break
+    }
+    if (isSystemReminderUserMessage(prev)) {
+      if (seenHumanPrompt) {
+        break
+      }
+      tailStart--
+      continue
+    }
+    const rpcId = getHumanRpcId(prev)
+    if (
+      seenHumanPrompt
+      && (hasAssistantOrToolOrCompact || clampedDelivered > 0)
+      && currentHumanRpcId !== undefined
+      && rpcId !== undefined
+      && rpcId !== currentHumanRpcId
+    ) {
+      break
+    }
+    seenHumanPrompt = true
+    if (rpcId !== undefined && currentHumanRpcId === undefined) {
+      currentHumanRpcId = rpcId
+    }
+    tailStart--
+  }
+
+  const hasPriorTurnMessages = tailStart > 0 && messages.slice(0, tailStart).some(
+    m => m.role === 'user' || m.role === 'assistant' || m.role === 'tool',
+  )
+  const structuralSplit = (hasAssistantOrToolOrCompact || hasPriorTurnMessages) ? tailStart : 0
+  return Math.max(structuralSplit, clampedDelivered)
 }
 
 /**
@@ -743,6 +909,7 @@ function buildDeltaPrompt(
   options: GenerateOptions,
   replay: GeminiReplayState | undefined,
   mcpServerName: string,
+  deliveredCount = 0,
 ): { text: string; imageRefs: ImageAttachmentRef[]; chatId?: string } {
   const isAuxiliary = options.purpose !== undefined
   const messages = options.messages
@@ -769,47 +936,87 @@ function buildDeltaPrompt(
   let historyPrefix = ''
 
   if (canReuse) {
-    const slice = messages.slice(replay.syncedCount)
+    const effectiveSync = (deliveredCount > replay.syncedCount && deliveredCount < messages.length)
+      ? deliveredCount
+      : replay.syncedCount
+    const slice = messages.slice(effectiveSync)
     const userMessages = slice.filter(m => m.role === 'user')
     latestText = userMessages.map(extractTextFromMessage).filter(Boolean).join('\n\n').trim()
     imageRefs = extractImageRefs(userMessages)
   } else {
-    // Check whether this fresh Gemini chat is resuming an already multi-turn or compacted DSH
-    // session (e.g. after `/compact`, `subagent_fork`, or recovery from a deleted Gemini chat).
-    const hasPriorTurns = messages.some(
-      m => m.role === 'assistant' || m.role === 'tool' || isCompactionCheckpointMessage(m),
-    )
-    if (!hasPriorTurns) {
+    const splitIdx = findCurrentTurnSplitIndex(messages, deliveredCount)
+    if (splitIdx <= 0) {
       const userMessages = messages.filter(m => m.role === 'user')
       latestText = userMessages.map(extractTextFromMessage).filter(Boolean).join('\n\n').trim()
       imageRefs = extractImageRefs(userMessages)
     } else {
-      // Split trailing current-turn user messages from prior context history.
-      let tailStart = messages.length
-      while (tailStart > 0) {
-        const prev = messages[tailStart - 1]
-        if (prev && prev.role === 'user' && !isCompactionCheckpointMessage(prev)) {
-          tailStart--
-        } else {
-          break
-        }
-      }
-      const priorSlice = messages.slice(0, tailStart)
-      const tailUsers = messages.slice(tailStart).filter(m => m.role === 'user')
+      const priorSlice = messages.slice(0, splitIdx)
+      const tailUsers = messages.slice(splitIdx).filter(m => m.role === 'user')
       latestText = tailUsers.map(extractTextFromMessage).filter(Boolean).join('\n\n').trim()
       imageRefs = extractImageRefs(tailUsers)
 
+      const tailHasTimeReminder = tailUsers.some(isEphemeralTimeReminder)
+      const tailHasRuntimeContext = tailUsers.some(m => getMessageSourceKind(m) === 'runtime-context')
+
       // Assemble prior context keeping the newest entries within MAX_REPLAY_HISTORY_CHARS,
-      // while always preserving any leading `<compacted-summary>` checkpoint.
-      const renderedPrior = priorSlice
-        .map(m => ({ checkpoint: isCompactionCheckpointMessage(m), text: summarizeHistoryMessage(m) }))
-        .filter((item): item is { checkpoint: boolean; text: string } => Boolean(item.text))
+      // while always preserving `<compacted-summary>` checkpoints and first-turn workspace
+      // `<system-reminder>` blocks (`AGENTS.md`, `cwd`, `available_skills`), and explicitly marking
+      // earlier human prompts that were interrupted before receiving an assistant response.
+      const renderedPrior: Array<{ pinned: boolean; text: string }> = []
+      for (let idx = 0; idx < priorSlice.length; idx++) {
+        const m = priorSlice[idx]
+        if (!m || m.role === 'system' || m.role === 'developer') continue
+        if (isEphemeralTimeReminder(m) && tailHasTimeReminder) continue
+        if (getMessageSourceKind(m) === 'runtime-context' && tailHasRuntimeContext) continue
+
+        if (isCompactionCheckpointMessage(m)) {
+          const t = summarizeHistoryMessage(m)
+          if (t) renderedPrior.push({ pinned: true, text: t })
+          continue
+        }
+        if (isSystemReminderUserMessage(m)) {
+          const rawReminder = extractTextFromMessage(m)
+          if (rawReminder) {
+            renderedPrior.push({ pinned: !isEphemeralTimeReminder(m), text: rawReminder })
+          }
+          continue
+        }
+        if (isHumanUserPrompt(m)) {
+          const promptText = extractTextFromMessage(m)
+          if (!promptText) continue
+          let answered = false
+          for (let j = idx + 1; j < priorSlice.length; j++) {
+            const nextMsg = priorSlice[j]
+            if (!nextMsg) continue
+            if (isHumanUserPrompt(nextMsg)) break
+            if (nextMsg.role === 'tool') {
+              answered = true
+              break
+            }
+            if (nextMsg.role === 'assistant' && summarizeHistoryMessage(nextMsg) !== undefined) {
+              answered = true
+              break
+            }
+          }
+          renderedPrior.push({
+            pinned: false,
+            text: answered
+              ? `[user]\n${promptText}`
+              : `[user (该条消息已被用户中断，无需继续执行)]\n${promptText}`,
+          })
+          continue
+        }
+        const summary = summarizeHistoryMessage(m)
+        if (summary) {
+          renderedPrior.push({ pinned: false, text: summary })
+        }
+      }
 
       if (renderedPrior.length > 0) {
-        const checkpoints = renderedPrior.filter(x => x.checkpoint).map(x => x.text)
-        const others = renderedPrior.filter(x => !x.checkpoint).map(x => x.text)
+        const pinnedItems = renderedPrior.filter(x => x.pinned).map(x => x.text)
+        const others = renderedPrior.filter(x => !x.pinned).map(x => x.text)
         const selectedTail: string[] = []
-        let budget = Math.max(4_000, MAX_REPLAY_HISTORY_CHARS - checkpoints.join('\n\n').length)
+        let budget = Math.max(4_000, MAX_REPLAY_HISTORY_CHARS - pinnedItems.join('\n\n').length)
         for (let i = others.length - 1; i >= 0; i--) {
           const entry = others[i]!
           if (entry.length > budget && selectedTail.length > 0) break
@@ -817,7 +1024,7 @@ function buildDeltaPrompt(
           budget -= entry.length + 2
           if (budget <= 0) break
         }
-        const combined = [...checkpoints, ...selectedTail].join('\n\n').trim()
+        const combined = [...pinnedItems, ...selectedTail].join('\n\n').trim()
         if (combined) {
           historyPrefix = `<conversation-history>\n${combined}\n</conversation-history>\n\n`
         }
@@ -848,6 +1055,19 @@ function buildDeltaPrompt(
 
 export interface AdapterExtraOptions {
   cleanupChatOnCompact?: boolean
+  syncStatePath?: string
+}
+
+interface DeliveredWatermark {
+  syncedCount: number
+  compactionCount: number
+}
+
+interface PersistedSyncStore {
+  version: 1
+  sync: Record<string, GeminiReplayState>
+  delivered: Record<string, DeliveredWatermark>
+  deletedChats: string[]
 }
 
 /**
@@ -856,14 +1076,17 @@ export interface AdapterExtraOptions {
 export class GeminiDesktopAdapter {
   private cachedModels: string[] = []
   /**
-   * In-memory sync watermark per session. Protects against aborted turns where Gemini
-   * already received the user message (daemon emitted `started` with a `chatId`) but DSH
+   * Sync watermark per session (optionally persisted to `syncStatePath`). Protects against
+   * aborted turns and `dsh web` restarts where Gemini already received the user message, as DSH
    * did not commit a `replayState` onto an `assistant/message`.
    */
   private readonly sessionSyncState = new Map<string, GeminiReplayState>()
+  private readonly sessionDelivered = new Map<string, DeliveredWatermark>()
   private readonly deletedChatIds = new Set<string>()
   private readonly sessionQueue = new SessionTurnQueue()
+  private readonly pendingMainSetups = new Map<string, Promise<void>>()
   private readonly cleanupChatOnCompact: boolean
+  private readonly syncStatePath: string | undefined
 
   constructor(
     private readonly daemon: DaemonClient,
@@ -876,6 +1099,68 @@ export class GeminiDesktopAdapter {
     extraOptions: AdapterExtraOptions = {},
   ) {
     this.cleanupChatOnCompact = extraOptions.cleanupChatOnCompact ?? true
+    this.syncStatePath = extraOptions.syncStatePath
+    this.loadPersistedSyncState()
+  }
+
+  private loadPersistedSyncState(): void {
+    if (!this.syncStatePath) return
+    try {
+      const raw = readFileSync(this.syncStatePath, 'utf8')
+      const parsed = JSON.parse(raw) as Partial<PersistedSyncStore>
+      if (!parsed || typeof parsed !== 'object') return
+      if (Array.isArray(parsed.deletedChats)) {
+        for (const cid of parsed.deletedChats.slice(-MAX_SYNC_SESSIONS)) {
+          if (typeof cid === 'string' && cid.length > 0) {
+            this.deletedChatIds.add(cid)
+          }
+        }
+      }
+      if (parsed.sync && typeof parsed.sync === 'object') {
+        for (const [sid, state] of Object.entries(parsed.sync).slice(-MAX_SYNC_SESSIONS)) {
+          if (sid && isGeminiReplayState(state) && !this.deletedChatIds.has(state.geminiChatId)) {
+            this.sessionSyncState.set(sid, state)
+          }
+        }
+      }
+      if (parsed.delivered && typeof parsed.delivered === 'object') {
+        for (const [sid, wm] of Object.entries(parsed.delivered).slice(-MAX_SYNC_SESSIONS)) {
+          if (
+            sid
+            && wm
+            && typeof wm === 'object'
+            && typeof wm.syncedCount === 'number'
+            && wm.syncedCount > 0
+          ) {
+            this.sessionDelivered.set(sid, {
+              syncedCount: wm.syncedCount,
+              compactionCount: typeof wm.compactionCount === 'number' ? wm.compactionCount : 0,
+            })
+          }
+        }
+      }
+    } catch {
+      // Missing or unreadable state file starts fresh in memory.
+    }
+  }
+
+  private persistSyncState(): void {
+    if (!this.syncStatePath) return
+    try {
+      const dir = dirname(this.syncStatePath)
+      mkdirSync(dir, { recursive: true })
+      const payload: PersistedSyncStore = {
+        version: 1,
+        sync: Object.fromEntries(this.sessionSyncState.entries()),
+        delivered: Object.fromEntries(this.sessionDelivered.entries()),
+        deletedChats: [...this.deletedChatIds].slice(-MAX_SYNC_SESSIONS),
+      }
+      const tmp = `${this.syncStatePath}.tmp.${process.pid}`
+      writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 })
+      renameSync(tmp, this.syncStatePath)
+    } catch {
+      // Ephemeral / read-only sandbox runs fall back cleanly to in-memory tracking.
+    }
   }
 
   /** Returns the currently bound Gemini sidebar `chatId` for `sid`, if known and not deleted. */
@@ -895,6 +1180,21 @@ export class GeminiDesktopAdapter {
     if (chatId) {
       this.deletedChatIds.add(chatId)
     }
+    this.persistSyncState()
+  }
+
+  private setDeliveredWatermark(sid: string, syncedCount: number, compactionCount: number): void {
+    if (syncedCount <= 0) return
+    const prev = this.sessionDelivered.get(sid)
+    if (prev) {
+      if (compactionCount < prev.compactionCount) return
+      if (compactionCount === prev.compactionCount && syncedCount <= prev.syncedCount) return
+      this.sessionDelivered.delete(sid)
+    } else if (this.sessionDelivered.size >= MAX_SYNC_SESSIONS) {
+      const oldest = this.sessionDelivered.keys().next().value
+      if (oldest !== undefined) this.sessionDelivered.delete(oldest)
+    }
+    this.sessionDelivered.set(sid, { syncedCount, compactionCount })
   }
 
   private setSessionSync(sid: string, state: GeminiReplayState): void {
@@ -905,28 +1205,70 @@ export class GeminiDesktopAdapter {
       if (oldest !== undefined) this.sessionSyncState.delete(oldest)
     }
     this.sessionSyncState.set(sid, state)
+    this.setDeliveredWatermark(sid, state.syncedCount, state.compactionCount ?? 0)
+    this.persistSyncState()
+  }
+
+  private recordTurnDelivered(
+    sid: string | undefined,
+    chatId: string | undefined,
+    syncedCount: number,
+    compactionCount: number,
+  ): void {
+    if (!sid || syncedCount <= 0) return
+    if (chatId && !this.deletedChatIds.has(chatId)) {
+      this.setSessionSync(sid, {
+        geminiChatId: chatId,
+        syncedCount,
+        sessionId: sid,
+        compactionCount,
+      })
+      return
+    }
+    this.setDeliveredWatermark(sid, syncedCount, compactionCount)
+    this.persistSyncState()
   }
 
   private resolveReplayState(
     sid: string | undefined,
     messages: readonly RequestMessage[],
-  ): { replay: GeminiReplayState | undefined; supersededChatId?: string } {
+  ): { replay: GeminiReplayState | undefined; supersededChatId?: string; deliveredCount: number } {
     const currentCompactions = countCompactionCheckpoints(messages)
     const rawPersisted = findLastReplayState(messages, sid)
+    let deliveredCount = 0
+    if (
+      rawPersisted
+      && currentCompactions === (rawPersisted.compactionCount ?? 0)
+      && rawPersisted.syncedCount > 0
+      && rawPersisted.syncedCount < messages.length
+    ) {
+      deliveredCount = Math.max(deliveredCount, rawPersisted.syncedCount)
+    }
+
     const persisted = (rawPersisted && !this.deletedChatIds.has(rawPersisted.geminiChatId))
       ? rawPersisted
       : undefined
 
     let candidate = persisted
     if (sid) {
+      const deliv = this.sessionDelivered.get(sid)
+      if (
+        deliv
+        && currentCompactions === deliv.compactionCount
+        && deliv.syncedCount > 0
+        && deliv.syncedCount < messages.length
+      ) {
+        deliveredCount = Math.max(deliveredCount, deliv.syncedCount)
+      }
       const mem = this.sessionSyncState.get(sid)
       if (mem && !this.deletedChatIds.has(mem.geminiChatId)) {
         // If DSH compacted history (`messages` shrank or gained a new `<compacted-summary>`),
         // the old Gemini chat holds pre-compaction bloated context and must be rotated.
         if (currentCompactions > (mem.compactionCount ?? 0)) {
-          return { replay: undefined, supersededChatId: mem.geminiChatId }
+          return { replay: undefined, supersededChatId: mem.geminiChatId, deliveredCount: 0 }
         }
         if (mem.syncedCount > 0 && mem.syncedCount < messages.length) {
+          deliveredCount = Math.max(deliveredCount, mem.syncedCount)
           if (!candidate || (mem.geminiChatId === candidate.geminiChatId && mem.syncedCount > candidate.syncedCount)) {
             candidate = mem
           }
@@ -935,9 +1277,9 @@ export class GeminiDesktopAdapter {
     }
 
     if (candidate && currentCompactions > (candidate.compactionCount ?? 0)) {
-      return { replay: undefined, supersededChatId: candidate.geminiChatId }
+      return { replay: undefined, supersededChatId: candidate.geminiChatId, deliveredCount: 0 }
     }
-    return { replay: candidate }
+    return { replay: candidate, deliveredCount }
   }
 
   providerInfo(provider: string): LlmProviderInfo {
@@ -1029,26 +1371,79 @@ export class GeminiDesktopAdapter {
           turn = existing
           resumed = true
         } else {
-          existing.dispose(false)
           this.activeRegistry.deleteTurn?.(sid, existing)
+          await existing.disposeAndSettle(true, true)
         }
-      } else if (existing) {
-        existing.dispose(false)
-        this.activeRegistry.deleteTurn?.(sid, existing)
       }
     }
 
     let replay: GeminiReplayState | undefined
     let supersededCompactedChatId: string | undefined
     let reusedChatId: string | undefined
+    let deliveredCount = 0
     const model = options.model === 'default' ? undefined : options.model
 
     if (!turn) {
+      // On Turn 1, DSH's `session-title` plugin fires an auxiliary request concurrently with
+      // `request/header` right before the main turn enters `stream()`. Yield briefly and await
+      // any in-flight main-turn chat creation so auxiliary requests never hijack Gemini's window first.
+      if (isAuxiliary && sid) {
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 20)
+          t.unref?.()
+        })
+        const pendingMain = this.pendingMainSetups.get(sid)
+        if (pendingMain && !options.signal?.aborted) {
+          let guardTimer: ReturnType<typeof setTimeout> | undefined
+          let onAuxAbort: (() => void) | undefined
+          try {
+            await Promise.race([
+              pendingMain,
+              new Promise<void>((r) => {
+                guardTimer = setTimeout(r, 15_000)
+                guardTimer.unref?.()
+              }),
+              ...(options.signal
+                ? [new Promise<void>((r) => {
+                  onAuxAbort = () => r()
+                  options.signal!.addEventListener('abort', onAuxAbort, { once: true })
+                })]
+                : []),
+            ])
+          } finally {
+            if (guardTimer) clearTimeout(guardTimer)
+            if (onAuxAbort && options.signal) {
+              options.signal.removeEventListener('abort', onAuxAbort)
+            }
+          }
+        }
+      }
+
+      let resolveMainSetup: (() => void) | undefined
+      let mainSetupPromise: Promise<void> | undefined
+      if (!isAuxiliary && sid) {
+        mainSetupPromise = new Promise<void>((resolve) => {
+          resolveMainSetup = resolve
+        })
+        this.pendingMainSetups.set(sid, mainSetupPromise)
+      }
+      const clearMainSetup = () => {
+        if (resolveMainSetup) {
+          const fn = resolveMainSetup
+          resolveMainSetup = undefined
+          fn()
+        }
+        if (sid && mainSetupPromise && this.pendingMainSetups.get(sid) === mainSetupPromise) {
+          this.pendingMainSetups.delete(sid)
+        }
+      }
+
       const queueKey = isAuxiliary
         ? `aux:${randomUUID()}`
         : `session:${sid ?? 'default'}`
       const acquired = await this.sessionQueue.acquire(queueKey, options.signal)
       if (acquired === 'aborted') {
+        clearMainSetup()
         yield {
           type: 'finish',
           reason: {
@@ -1064,30 +1459,45 @@ export class GeminiDesktopAdapter {
           const resolved = this.resolveReplayState(sid, options.messages)
           replay = resolved.replay
           supersededCompactedChatId = resolved.supersededChatId
+          deliveredCount = resolved.deliveredCount
           if (supersededCompactedChatId) {
             this.deletedChatIds.add(supersededCompactedChatId)
-            if (sid) this.sessionSyncState.delete(sid)
+            if (sid) {
+              this.sessionSyncState.delete(sid)
+              this.sessionDelivered.delete(sid)
+            }
+            this.persistSyncState()
           }
         }
-        const built = buildDeltaPrompt(options, replay, this.mcpServerName)
+        const built = buildDeltaPrompt(options, replay, this.mcpServerName, deliveredCount)
         reusedChatId = built.chatId
         const images = await materializeImages(built.imageRefs, this.getAttachments(), options.signal)
+        const turnId = allocateClientTurnId()
+        const initialMsgCount = options.messages.length
         turn = new ActiveTurnController(
+          turnId,
           sid ?? 'default',
           this.daemon,
           images,
           built.chatId,
-          options.messages.length,
+          initialMsgCount,
           currentCompactions,
-          { chatId: built.chatId, text: built.text, images, model },
+          { turnId, chatId: built.chatId, text: built.text, images, model, auxiliary: isAuxiliary },
           releaseWindowLock,
+          !isAuxiliary && sid
+            ? (cid) => { this.recordTurnDelivered(sid, cid, initialMsgCount, currentCompactions) }
+            : undefined,
+          !isAuxiliary ? clearMainSetup : undefined,
         )
         releaseWindowLock = undefined
         if (!isAuxiliary && sid) {
           this.activeRegistry.registerTurn?.(sid, turn)
         }
       } finally {
-        releaseWindowLock?.()
+        if (releaseWindowLock) {
+          clearMainSetup()
+          releaseWindowLock()
+        }
       }
     } else {
       replay = isAuxiliary ? undefined : this.resolveReplayState(sid, options.messages).replay
@@ -1134,23 +1544,31 @@ export class GeminiDesktopAdapter {
       }
       this.deletedChatIds.add(reusedChatId)
       if (sid) this.sessionSyncState.delete(sid)
+      this.persistSyncState()
       const heldLock = turn!.detachWindowLock()
       if (sid) this.activeRegistry.deleteTurn?.(sid, turn!)
       turn!.dispose(false, false)
 
       reusedChatId = undefined
       replay = undefined
-      const built = buildDeltaPrompt(options, undefined, this.mcpServerName)
+      const fallbackDelivered = !isAuxiliary ? this.resolveReplayState(sid, options.messages).deliveredCount : 0
+      const built = buildDeltaPrompt(options, undefined, this.mcpServerName, fallbackDelivered)
       const images = await materializeImages(built.imageRefs, this.getAttachments(), options.signal)
+      const retryTurnId = allocateClientTurnId()
+      const initialMsgCount = options.messages.length
       turn = new ActiveTurnController(
+        retryTurnId,
         sid ?? 'default',
         this.daemon,
         images,
         undefined,
-        options.messages.length,
+        initialMsgCount,
         currentCompactions,
-        { text: built.text, images, model },
+        { turnId: retryTurnId, text: built.text, images, model, auxiliary: false },
         heldLock,
+        sid
+          ? (cid) => { this.recordTurnDelivered(sid, cid, initialMsgCount, currentCompactions) }
+          : undefined,
       )
       if (sid) {
         this.activeRegistry.registerTurn?.(sid, turn)
@@ -1218,16 +1636,21 @@ export class GeminiDesktopAdapter {
 
         // Handle daemon SSE event
         const ev = item.ev
+        if (ev.type === 'submitted') {
+          turn.deliveredToGemini = true
+          if (ev.chatId) {
+            turn.activeChatId = ev.chatId
+          }
+          if (!isAuxiliary) {
+            this.recordTurnDelivered(sid, turn.activeChatId, turn.initialMessageCount, turn.initialCompactionCount)
+          }
+          continue
+        }
         if (ev.type === 'started') {
           turn.activeChatId = ev.chatId
           turn.deliveredToGemini = true
-          if (!isAuxiliary && sid && ev.chatId) {
-            this.setSessionSync(sid, {
-              geminiChatId: ev.chatId,
-              syncedCount: turn.initialMessageCount,
-              sessionId: sid,
-              compactionCount: turn.initialCompactionCount,
-            })
+          if (!isAuxiliary) {
+            this.recordTurnDelivered(sid, ev.chatId, turn.initialMessageCount, turn.initialCompactionCount)
           }
           continue
         }
@@ -1243,13 +1666,8 @@ export class GeminiDesktopAdapter {
           turn.activeChatId = ev.chatId
           if (!turn.deliveredToGemini && ev.chatId) {
             turn.deliveredToGemini = true
-            if (!isAuxiliary && sid) {
-              this.setSessionSync(sid, {
-                geminiChatId: ev.chatId,
-                syncedCount: turn.initialMessageCount,
-                sessionId: sid,
-                compactionCount: turn.initialCompactionCount,
-              })
+            if (!isAuxiliary) {
+              this.recordTurnDelivered(sid, ev.chatId, turn.initialMessageCount, turn.initialCompactionCount)
             }
           }
           if (ev.card && ev.card.buttons.length > 0 && !turn.pressedCards.has(ev.card.key)) {
@@ -1347,7 +1765,6 @@ export class GeminiDesktopAdapter {
     } finally {
       if (finishedReason !== 'tool-calls') {
         leaveSession?.()
-        const chatToDelete = isAuxiliary ? turn.activeChatId : undefined
         const shouldAbortGemini = finishedReason === 'aborted' || !completedNormally
         if (!isAuxiliary && sid) {
           if (shouldAbortGemini) {
@@ -1355,16 +1772,19 @@ export class GeminiDesktopAdapter {
           }
           this.activeRegistry.deleteTurn?.(sid, turn)
         }
-        if (chatToDelete) {
+        if (isAuxiliary) {
           const releaseLock = turn.detachWindowLock()
-          turn.dispose(shouldAbortGemini, false)
+          await turn.disposeAndSettle(shouldAbortGemini, false)
+          const chatToDelete = turn.activeChatId
           try {
-            await this.daemon.deleteChat(chatToDelete)
+            if (chatToDelete) {
+              await this.daemon.deleteChat(chatToDelete)
+            }
           } finally {
             releaseLock?.()
           }
         } else {
-          turn.dispose(shouldAbortGemini, true)
+          await turn.disposeAndSettle(shouldAbortGemini, true)
         }
         // Reclaim superseded pre-compaction Gemini chat after the fresh compacted chat succeeded.
         if (
@@ -1380,7 +1800,21 @@ export class GeminiDesktopAdapter {
     }
 
     if (finishedReason === 'tool-calls') {
-      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      const stepReplayState = (!isAuxiliary && turn.activeChatId)
+        ? {
+          response: {
+            geminiChatId: turn.activeChatId,
+            syncedCount: turn.initialMessageCount,
+            ...(sid ? { sessionId: sid } : {}),
+            ...(turn.initialCompactionCount > 0 ? { compactionCount: turn.initialCompactionCount } : {}),
+          } satisfies GeminiReplayState,
+        }
+        : undefined
+      yield {
+        type: 'finish',
+        reason: { kind: 'tool-calls' },
+        ...(stepReplayState ? { replayState: stepReplayState } : {}),
+      }
       return
     }
 

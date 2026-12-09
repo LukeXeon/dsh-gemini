@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,16 +14,16 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::gemini::setup::{self, DEFAULT_SERVER_NAME};
-use crate::gemini::worker::{Event as DriverEvent, GeminiHandle};
+use crate::gemini::worker::{Event as DriverEvent, GeminiHandle, SendTurnParams};
 use crate::types::{
     data_dir, ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus, PressCardRequest,
-    RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest, SendTurnRequest, StreamEvent,
-    WindowRequest,
+    RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest, SendTurnOutcome, SendTurnRequest,
+    StreamEvent, WindowRequest,
 };
 
 /// Fallback idle timeout (when Gemini has not emitted an explicit `finished` marker yet).
@@ -32,6 +32,7 @@ const IDLE_FALLBACK_WITH_ROW: Duration = Duration::from_secs(12);
 const IDLE_FALLBACK_WITHOUT_ROW: Duration = Duration::from_secs(20);
 const MIN_TURN_AGE_WITH_ROW: Duration = Duration::from_secs(5);
 const MIN_TURN_AGE_WITHOUT_ROW: Duration = Duration::from_secs(8);
+const MAX_RETAINED_TURN_CONTROLS: usize = 256;
 
 struct ActiveTurn {
     tx: mpsc::UnboundedSender<StreamEvent>,
@@ -40,6 +41,47 @@ struct ActiveTurn {
     idle_since: Option<Instant>,
     user_seen: bool,
     started_at: Instant,
+}
+
+struct TurnControl {
+    cancel: Arc<AtomicBool>,
+    submitted: AtomicBool,
+    finished_normally: AtomicBool,
+    stopped_once: AtomicBool,
+    chat_id: Mutex<Option<String>>,
+    settled_tx: watch::Sender<Option<Result<SendTurnOutcome, String>>>,
+    settled_rx: watch::Receiver<Option<Result<SendTurnOutcome, String>>>,
+}
+
+impl TurnControl {
+    fn new(initial_chat_id: Option<String>) -> Arc<Self> {
+        let (settled_tx, settled_rx) = watch::channel(None);
+        Arc::new(Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            submitted: AtomicBool::new(false),
+            finished_normally: AtomicBool::new(false),
+            stopped_once: AtomicBool::new(false),
+            chat_id: Mutex::new(initial_chat_id),
+            settled_tx,
+            settled_rx,
+        })
+    }
+
+    async fn wait_send_settled(&self) -> Result<SendTurnOutcome, String> {
+        let mut rx = self.settled_rx.clone();
+        loop {
+            if let Some(res) = rx.borrow().clone() {
+                return res;
+            }
+            if rx.changed().await.is_err() {
+                return Ok(SendTurnOutcome {
+                    submitted: self.submitted.load(Ordering::Acquire),
+                    chat_id: self.chat_id.lock().clone(),
+                    stopped: true,
+                });
+            }
+        }
+    }
 }
 
 struct IdleCheck {
@@ -108,6 +150,8 @@ pub struct AppState {
     token_reset_epoch: AtomicU64,
     last_mcp_reg: Mutex<Option<RegisterMcpRequest>>,
     active_turns: Mutex<HashMap<i64, ActiveTurn>>,
+    turn_controls: Mutex<HashMap<i64, Arc<TurnControl>>>,
+    turn_control_order: Mutex<VecDeque<i64>>,
     next_turn_id: AtomicI64,
 }
 
@@ -121,8 +165,35 @@ impl AppState {
             token_reset_epoch: AtomicU64::new(0),
             last_mcp_reg: Mutex::new(None),
             active_turns: Mutex::new(HashMap::new()),
+            turn_controls: Mutex::new(HashMap::new()),
+            turn_control_order: Mutex::new(VecDeque::new()),
             next_turn_id: AtomicI64::new(1),
         })
+    }
+
+    fn register_turn_control(&self, turn_id: i64, initial_chat_id: Option<String>) -> Arc<TurnControl> {
+        let ctrl = TurnControl::new(initial_chat_id);
+        let mut controls = self.turn_controls.lock();
+        let mut order = self.turn_control_order.lock();
+        if controls.contains_key(&turn_id) {
+            order.retain(|id| *id != turn_id);
+        } else if controls.len() >= MAX_RETAINED_TURN_CONTROLS {
+            if let Some(evicted) = order.pop_front() {
+                controls.remove(&evicted);
+            }
+        }
+        controls.insert(turn_id, ctrl.clone());
+        order.push_back(turn_id);
+        ctrl
+    }
+
+    fn mark_turn_finished(&self, turn_id: i64, was_stopped: bool) {
+        if let Some(ctrl) = self.turn_controls.lock().get(&turn_id) {
+            ctrl.finished_normally.store(true, Ordering::Release);
+            if was_stopped {
+                ctrl.stopped_once.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub fn current_reset_epoch(&self) -> u64 {
@@ -183,9 +254,65 @@ impl AppState {
             }
             ids
         };
+        for id in &removed_turns {
+            self.mark_turn_finished(*id, true);
+        }
         self.gemini.unwatch(chat_id, None);
         self.gemini.stop(chat_id).await?;
         Ok(removed_turns)
+    }
+
+    /// Cancels an in-flight or streaming turn by `turn_id`, waiting until any ongoing UI send /
+    /// first-message sidebar `chat_id` harvest and `Stop` click have settled on the worker thread.
+    pub async fn stop_turn_by_id(&self, turn_id: i64) -> Result<SendTurnOutcome, String> {
+        let ctrl = self.turn_controls.lock().get(&turn_id).cloned();
+        let Some(ctrl) = ctrl else {
+            let fallback_cid = self
+                .active_turns
+                .lock()
+                .get(&turn_id)
+                .map(|a| a.chat_id.clone())
+                .filter(|c| !c.is_empty());
+            if let Some(ref cid) = fallback_cid {
+                let _ = self.stop_chat_by_id(cid).await;
+                return Ok(SendTurnOutcome {
+                    submitted: true,
+                    chat_id: Some(cid.clone()),
+                    stopped: true,
+                });
+            }
+            return Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: None,
+                stopped: true,
+            });
+        };
+
+        ctrl.cancel.store(true, Ordering::Release);
+        let send_outcome = ctrl.wait_send_settled().await?;
+        let resolved_cid = send_outcome
+            .chat_id
+            .clone()
+            .or_else(|| ctrl.chat_id.lock().clone())
+            .filter(|c| !c.is_empty());
+        let submitted = send_outcome.submitted || ctrl.submitted.load(Ordering::Acquire);
+
+        if submitted {
+            if let Some(ref cid) = resolved_cid {
+                let need_stop = !send_outcome.stopped
+                    && !ctrl.stopped_once.swap(true, Ordering::AcqRel);
+                let still_active = self.active_turns.lock().contains_key(&turn_id);
+                if need_stop || still_active {
+                    let _ = self.stop_chat_by_id(cid).await;
+                }
+            }
+        }
+        self.active_turns.lock().remove(&turn_id);
+        Ok(SendTurnOutcome {
+            submitted,
+            chat_id: resolved_cid,
+            stopped: true,
+        })
     }
 
     pub fn apply_mcp_registration(
@@ -252,6 +379,7 @@ impl AppState {
                 *self.status.lock() = *s;
             }
             DriverEvent::TurnSuperseded { chat_id, turn_id } => {
+                self.mark_turn_finished(turn_id, true);
                 if let Some(active) = self.active_turns.lock().remove(&turn_id) {
                     let _ = active.tx.send(StreamEvent::Done {
                         chat_id,
@@ -280,6 +408,7 @@ impl AppState {
                 row,
             } => {
                 let mut done_chat: Option<String> = None;
+                let mut done_was_stopped = false;
                 let mut disconnected_chat: Option<String> = None;
                 {
                     let mut map = self.active_turns.lock();
@@ -339,6 +468,7 @@ impl AppState {
                                     markdown: active.last_markdown.clone(),
                                 });
                                 done_chat = Some(chat_id.clone());
+                                done_was_stopped = true;
                             } else if r.finished && !running {
                                 let _ = active.tx.send(StreamEvent::Done {
                                     chat_id: chat_id.clone(),
@@ -406,6 +536,7 @@ impl AppState {
                     }
                 }
                 if let Some(cid) = done_chat.or(disconnected_chat) {
+                    self.mark_turn_finished(turn_id, done_was_stopped);
                     self.active_turns.lock().remove(&turn_id);
                     self.gemini.unwatch(&cid, Some(turn_id));
                 }
@@ -461,6 +592,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/models/refresh", post(refresh_models))
         .route("/models/select", post(select_model))
         .route("/turns", post(send_turn_stream))
+        .route("/turns/{turn_id}/cancel", post(stop_turn))
         .route("/chats", get(list_chats))
         .route("/chats/cleanup", post(cleanup_chats))
         .route("/chats/{chat_id}/stop", post(stop_chat))
@@ -561,6 +693,7 @@ async fn send_turn_stream(
     let turn_id = req
         .turn_id
         .unwrap_or_else(|| st.next_turn_id.fetch_add(1, Ordering::Relaxed));
+    let ctrl = st.register_turn_control(turn_id, req.chat_id.clone());
     let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
     let st_clone = st.clone();
 
@@ -578,8 +711,10 @@ async fn send_turn_stream(
 
     let st_disconnect = st.clone();
     let tx_disconnect = tx.clone();
+    let ctrl_disconnect = ctrl.clone();
     tokio::spawn(async move {
         tx_disconnect.closed().await;
+        ctrl_disconnect.cancel.store(true, Ordering::Release);
         let orphaned_chat = st_disconnect
             .active_turns
             .lock()
@@ -588,24 +723,91 @@ async fn send_turn_stream(
             .filter(|c| !c.is_empty());
         if let Some(cid) = orphaned_chat {
             st_disconnect.gemini.unwatch(&cid, Some(turn_id));
+            if !ctrl_disconnect.finished_normally.load(Ordering::Acquire)
+                && !ctrl_disconnect.stopped_once.swap(true, Ordering::AcqRel)
+            {
+                let _ = st_disconnect.gemini.stop(&cid).await;
+            }
+        }
+    });
+
+    let (submitted_tx, submitted_rx) = oneshot::channel::<Option<String>>();
+    let tx_submitted = tx.clone();
+    let ctrl_submitted = ctrl.clone();
+    tokio::spawn(async move {
+        if let Ok(maybe_cid) = submitted_rx.await {
+            ctrl_submitted.submitted.store(true, Ordering::Release);
+            if let Some(ref cid) = maybe_cid {
+                *ctrl_submitted.chat_id.lock() = Some(cid.clone());
+            }
+            let _ = tx_submitted.send(StreamEvent::Submitted {
+                turn_id,
+                chat_id: maybe_cid,
+            });
         }
     });
 
     tokio::spawn(async move {
         if tx.is_closed() {
+            ctrl.cancel.store(true, Ordering::Release);
             st_clone.active_turns.lock().remove(&turn_id);
+            let _ = ctrl.settled_tx.send(Some(Ok(SendTurnOutcome {
+                submitted: false,
+                chat_id: req.chat_id,
+                stopped: true,
+            })));
             return;
         }
         let images: Vec<PathBuf> = req.images.into_iter().map(PathBuf::from).collect();
         match st_clone
             .gemini
-            .send_turn(turn_id, req.chat_id, req.text, images, req.model)
+            .send_turn(SendTurnParams {
+                turn_id,
+                chat_id: req.chat_id,
+                text: req.text,
+                images,
+                model: req.model,
+                auxiliary: req.auxiliary,
+                cancel: ctrl.cancel.clone(),
+                submitted_tx: Some(submitted_tx),
+            })
             .await
         {
-            Ok(chat_id) => {
+            Ok(mut outcome) => {
+                if outcome.submitted {
+                    ctrl.submitted.store(true, Ordering::Release);
+                }
+                if let Some(ref cid) = outcome.chat_id {
+                    *ctrl.chat_id.lock() = Some(cid.clone());
+                }
+
+                if outcome.submitted
+                    && !outcome.stopped
+                    && (ctrl.cancel.load(Ordering::Acquire) || tx.is_closed())
+                {
+                    st_clone.active_turns.lock().remove(&turn_id);
+                    if let Some(ref cid) = outcome.chat_id {
+                        st_clone.gemini.unwatch(cid, Some(turn_id));
+                        if !ctrl.stopped_once.swap(true, Ordering::AcqRel) {
+                            let _ = st_clone.gemini.stop(cid).await;
+                        }
+                    }
+                    outcome.stopped = true;
+                    let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
+                    return;
+                }
+
+                if !outcome.submitted || outcome.stopped {
+                    st_clone.active_turns.lock().remove(&turn_id);
+                    let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
+                    return;
+                }
+
+                let chat_id = outcome.chat_id.clone().unwrap_or_default();
                 if let Some(active) = st_clone.active_turns.lock().get_mut(&turn_id) {
                     active.chat_id = chat_id.clone();
                 }
+                let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
                 if tx
                     .send(StreamEvent::Started {
                         chat_id: chat_id.clone(),
@@ -614,11 +816,17 @@ async fn send_turn_stream(
                     .is_err()
                 {
                     st_clone.active_turns.lock().remove(&turn_id);
-                    st_clone.gemini.unwatch(&chat_id, Some(turn_id));
+                    if !chat_id.is_empty() {
+                        st_clone.gemini.unwatch(&chat_id, Some(turn_id));
+                        if !ctrl.stopped_once.swap(true, Ordering::AcqRel) {
+                            let _ = st_clone.gemini.stop(&chat_id).await;
+                        }
+                    }
                 }
             }
             Err(message) => {
                 st_clone.active_turns.lock().remove(&turn_id);
+                let _ = ctrl.settled_tx.send(Some(Err(message.clone())));
                 let _ = tx.send(StreamEvent::Error { message });
             }
         }
@@ -630,6 +838,25 @@ async fn send_turn_stream(
     });
 
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+}
+
+async fn stop_turn(
+    State(st): State<Arc<AppState>>,
+    Path(turn_id): Path<i64>,
+) -> impl IntoResponse {
+    match st.stop_turn_by_id(turn_id).await {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "submitted": outcome.submitted,
+                "chatId": outcome.chat_id,
+                "stopped": outcome.stopped,
+            })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn stop_chat(
@@ -873,5 +1100,160 @@ mod tests {
         assert_eq!(s6, 403);
 
         srv.abort();
+    }
+
+    async fn send_raw_http_body(addr: std::net::SocketAddr, raw_req: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let status = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn stop_turn_settles_first_message_blind_spot_and_pre_send_cancellation() {
+        use crate::gemini::worker::Cmd;
+
+        let (gemini, rx) = GeminiHandle::with_receiver_for_test();
+        let state = AppState::new(gemini, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state)).await;
+        });
+
+        // Fake driver thread simulating:
+        // - turn 101: cancelled BEFORE send.press() (`submitted: false`)
+        // - turn 102: first message (`chatId: None`), send.press() clicked (`submitted_tx` fired),
+        //   then cancelled while waiting for sidebar -> harvests `chat_first_102` and stops!
+        let worker_thread = std::thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    Cmd::SendTurn {
+                        turn_id: 101,
+                        cancel,
+                        reply,
+                        ..
+                    } => {
+                        while !cancel.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        let _ = reply.send(Ok(SendTurnOutcome {
+                            submitted: false,
+                            chat_id: None,
+                            stopped: true,
+                        }));
+                    }
+                    Cmd::SendTurn {
+                        turn_id: 102,
+                        cancel,
+                        mut submitted_tx,
+                        reply,
+                        ..
+                    } => {
+                        if let Some(stx) = submitted_tx.take() {
+                            let _ = stx.send(None);
+                        }
+                        while !cancel.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        // Simulate bounded sidebar harvest after active-pane stop.
+                        std::thread::sleep(Duration::from_millis(30));
+                        let _ = reply.send(Ok(SendTurnOutcome {
+                            submitted: true,
+                            chat_id: Some("chat_first_102".into()),
+                            stopped: true,
+                        }));
+                        break;
+                    }
+                    Cmd::Stop { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Cmd::Unwatch { .. } => {}
+                    _ => {}
+                }
+            }
+        });
+
+        // 1. Pre-send cancel (turn 101):
+        let body_101 = r#"{"turnId":101,"text":"unsent msg"}"#;
+        let mut sse_101 = TcpStream::connect(addr).await.unwrap();
+        sse_101
+            .write_all(
+                format!(
+                    "POST /turns HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body_101.len(),
+                    body_101
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (st_101, resp_101) = send_raw_http_body(
+            addr,
+            "POST /turns/101/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(st_101, 200);
+        let json_101: serde_json::Value = serde_json::from_str(&resp_101).unwrap();
+        assert_eq!(json_101["submitted"], false);
+        assert!(json_101["chatId"].is_null());
+        drop(sse_101);
+
+        // 2. First-message post-click blind-spot cancel (turn 102):
+        let body_102 = r#"{"turnId":102,"text":"first msg in new session"}"#;
+        let mut sse_102 = TcpStream::connect(addr).await.unwrap();
+        sse_102
+            .write_all(
+                format!(
+                    "POST /turns HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body_102.len(),
+                    body_102
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // Read initial SSE frame and confirm `submitted` event arrives BEFORE `started`!
+        let mut chunk = vec![0u8; 1024];
+        let mut collected = String::new();
+        for _ in 0..10 {
+            let n = sse_102.read(&mut chunk).await.unwrap();
+            collected.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            if collected.contains(r#""type":"submitted""#) {
+                break;
+            }
+        }
+        assert!(collected.contains(r#""type":"submitted""#));
+        assert!(!collected.contains(r#""type":"started""#));
+
+        // Now user interrupts BEFORE `started` is emitted: `/turns/102/cancel` must wait for harvest & return `chat_first_102`!
+        let (st_102, resp_102) = send_raw_http_body(
+            addr,
+            "POST /turns/102/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(st_102, 200);
+        let json_102: serde_json::Value = serde_json::from_str(&resp_102).unwrap();
+        assert_eq!(json_102["submitted"], true);
+        assert_eq!(json_102["chatId"], "chat_first_102");
+
+        drop(sse_102);
+        srv.abort();
+        let _ = worker_thread.join();
     }
 }

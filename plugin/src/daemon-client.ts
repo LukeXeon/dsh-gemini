@@ -59,6 +59,14 @@ export interface SendTurnPayload {
   text: string
   images?: string[]
   model?: string
+  auxiliary?: boolean
+}
+
+export interface StopTurnResponse {
+  ok: boolean
+  submitted?: boolean
+  chatId?: string | null
+  stopped?: boolean
 }
 
 export interface ConfirmCardEvent {
@@ -70,6 +78,7 @@ export interface ConfirmCardEvent {
 }
 
 export type DaemonStreamEvent =
+  | { type: 'submitted'; turnId: number; chatId?: string }
   | { type: 'started'; chatId: string; turnId: number }
   | {
     type: 'observation'
@@ -145,6 +154,24 @@ export class DaemonClient {
       method: 'POST',
       headers: this.headers(),
     }).catch(() => undefined)
+  }
+
+  async stopTurn(turnId: number): Promise<StopTurnResponse | undefined> {
+    try {
+      const res = await fetch(`${this.baseUrl}/turns/${encodeURIComponent(String(turnId))}/cancel`, {
+        method: 'POST',
+        headers: this.headers({ connection: 'close' }),
+        signal: AbortSignal.timeout(8_000),
+      })
+      if (!res.ok) return undefined
+      const data = await res.json() as StopTurnResponse
+      if (data && typeof data.submitted === 'boolean') {
+        return data
+      }
+      return undefined
+    } catch {
+      return undefined
+    }
   }
 
   async deleteChat(chatId: string): Promise<void> {

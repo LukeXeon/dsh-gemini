@@ -20,7 +20,7 @@ use super::virtual_display::VirtualDisplayHandle;
 use crate::types::{
     load_runtime_cache, now_ms, save_runtime_cache, ActiveCardSnapshot, AxSchedulerStatus,
     ChatSummary, ConfirmButtonEvent, DriverPhase, GeminiStatus, QuotaPoolKind, QuotaState,
-    RuntimeCache, SelfTestItem, RUNTIME_CACHE_SCHEMA_VERSION,
+    RuntimeCache, SelfTestItem, SendTurnOutcome, RUNTIME_CACHE_SCHEMA_VERSION,
 };
 
 /// Fair viewport time slice per active session when 2+ sessions run concurrently.
@@ -35,6 +35,17 @@ const MODELS_IDLE_GRACE: Duration = Duration::from_secs(10);
 const MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MODELS_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
+pub struct SendTurnParams {
+    pub turn_id: i64,
+    pub chat_id: Option<String>,
+    pub text: String,
+    pub images: Vec<PathBuf>,
+    pub model: Option<String>,
+    pub auxiliary: bool,
+    pub cancel: Arc<AtomicBool>,
+    pub submitted_tx: Option<oneshot::Sender<Option<String>>>,
+}
+
 pub enum Cmd {
     SendTurn {
         turn_id: i64,
@@ -42,7 +53,10 @@ pub enum Cmd {
         text: String,
         images: Vec<PathBuf>,
         model: Option<String>,
-        reply: oneshot::Sender<Result<String, String>>,
+        auxiliary: bool,
+        cancel: Arc<AtomicBool>,
+        submitted_tx: Option<oneshot::Sender<Option<String>>>,
+        reply: oneshot::Sender<Result<SendTurnOutcome, String>>,
     },
     Unwatch {
         chat_id: String,
@@ -183,6 +197,50 @@ fn pick_round_robin_chat(
     Some((watch_order[0].clone(), false))
 }
 
+/// Routes background auxiliary turns (such as automatic `session-title` generation on Turn 1)
+/// behind interactive user turns and control commands (`Stop`, `PressCard`, etc.) so an auxiliary
+/// request can never hijack Gemini's window while a primary turn is creating or stopping a chat.
+fn partition_incoming_cmd(cmd: Cmd, urgent: &mut VecDeque<Cmd>, deferred_aux: &mut VecDeque<Cmd>) {
+    if matches!(&cmd, Cmd::SendTurn { auxiliary: true, .. }) {
+        deferred_aux.push_back(cmd);
+    } else {
+        urgent.push_back(cmd);
+    }
+}
+
+/// Settles and removes any queued auxiliary turns whose client already cancelled before UI work began.
+fn prune_cancelled_aux(deferred_aux: &mut VecDeque<Cmd>) {
+    let len = deferred_aux.len();
+    for _ in 0..len {
+        let Some(cmd) = deferred_aux.pop_front() else {
+            break;
+        };
+        let cancelled = matches!(
+            &cmd,
+            Cmd::SendTurn { cancel, .. } if cancel.load(Ordering::Acquire)
+        );
+        if cancelled {
+            if let Cmd::SendTurn { chat_id, reply, .. } = cmd {
+                let _ = reply.send(Ok(SendTurnOutcome {
+                    submitted: false,
+                    chat_id,
+                    stopped: true,
+                }));
+            }
+        } else {
+            deferred_aux.push_back(cmd);
+        }
+    }
+}
+
+fn fail_deferred_aux(deferred_aux: &mut VecDeque<Cmd>, reason: &str) {
+    while let Some(cmd) = deferred_aux.pop_front() {
+        if let Cmd::SendTurn { reply, .. } = cmd {
+            let _ = reply.send(Err(reason.to_string()));
+        }
+    }
+}
+
 pub struct Worker {
     d: Driver,
     rx: mpsc::Receiver<Cmd>,
@@ -200,6 +258,7 @@ pub struct Worker {
     models_loaded: bool,
     watches: HashMap<String, Watch>,
     watch_order: VecDeque<String>,
+    deferred_aux: VecDeque<Cmd>,
     slice_started_at: Instant,
     completed_slices: u64,
     current_slice_label: String,
@@ -279,6 +338,12 @@ impl GeminiHandle {
         GeminiHandle { tx }
     }
 
+    #[cfg(test)]
+    pub fn with_receiver_for_test() -> (GeminiHandle, mpsc::Receiver<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        (GeminiHandle { tx }, rx)
+    }
+
     pub fn spawn(
         restart_needed: bool,
         keep_hidden: bool,
@@ -320,6 +385,7 @@ impl GeminiHandle {
                     models_loaded: false,
                     watches: HashMap::new(),
                     watch_order: VecDeque::new(),
+                    deferred_aux: VecDeque::new(),
                     slice_started_at: now,
                     completed_slices: 0,
                     current_slice_label: "idle".into(),
@@ -347,21 +413,17 @@ impl GeminiHandle {
         self.tx.send(c).is_ok()
     }
 
-    pub async fn send_turn(
-        &self,
-        turn_id: i64,
-        chat_id: Option<String>,
-        text: String,
-        images: Vec<PathBuf>,
-        model: Option<String>,
-    ) -> Result<String, String> {
+    pub async fn send_turn(&self, params: SendTurnParams) -> Result<SendTurnOutcome, String> {
         let (reply, rx) = oneshot::channel();
         if !self.send(Cmd::SendTurn {
-            turn_id,
-            chat_id,
-            text,
-            images,
-            model,
+            turn_id: params.turn_id,
+            chat_id: params.chat_id,
+            text: params.text,
+            images: params.images,
+            model: params.model,
+            auxiliary: params.auxiliary,
+            cancel: params.cancel,
+            submitted_tx: params.submitted_tx,
             reply,
         }) {
             return closed();
@@ -704,9 +766,12 @@ impl Worker {
             if !self.ready {
                 self.bootstrap();
             }
+            prune_cancelled_aux(&mut self.deferred_aux);
             let has_cleanup = self.cleanup_job.is_some();
             let timeout = if !self.ready {
                 Duration::from_millis(1000)
+            } else if !self.deferred_aux.is_empty() {
+                Duration::from_millis(15)
             } else if has_cleanup {
                 Duration::from_millis(40)
             } else if self.watches.len() >= 2 {
@@ -717,30 +782,57 @@ impl Worker {
                 Duration::from_millis(1200)
             };
 
+            let mut urgent = VecDeque::new();
             match self.rx.recv_timeout(timeout) {
                 Ok(cmd) => {
-                    if self.handle(cmd) {
-                        return;
-                    }
-                    // Interleave command slices with round-robin observation slices so a burst of
-                    // commands from multiple sessions never starves streaming observations.
-                    while let Ok(cmd) = self.rx.try_recv() {
-                        if self.handle(cmd) {
-                            return;
-                        }
-                        if self.ready
-                            && !self.watches.is_empty()
-                            && self.last_obs_tick.elapsed() >= Duration::from_millis(450)
-                        {
-                            self.tick();
-                        }
+                    partition_incoming_cmd(cmd, &mut urgent, &mut self.deferred_aux);
+                    while let Ok(c) = self.rx.try_recv() {
+                        partition_incoming_cmd(c, &mut urgent, &mut self.deferred_aux);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
+
+            prune_cancelled_aux(&mut self.deferred_aux);
+            while let Some(cmd) = urgent.pop_front() {
+                if self.handle(cmd) {
+                    return;
+                }
+                while let Ok(c) = self.rx.try_recv() {
+                    partition_incoming_cmd(c, &mut urgent, &mut self.deferred_aux);
+                }
+                prune_cancelled_aux(&mut self.deferred_aux);
+                if self.ready
+                    && !self.watches.is_empty()
+                    && self.last_obs_tick.elapsed() >= Duration::from_millis(450)
+                {
+                    self.tick();
+                }
+            }
+
             if self.ready {
                 self.tick();
+            }
+
+            // Execute at most one deferred auxiliary turn (`session-title`, etc.) AFTER main turns
+            // and an initial observation tick have completed, yielding immediately if a main turn arrived.
+            if self.ready && !self.deferred_aux.is_empty() {
+                while let Ok(c) = self.rx.try_recv() {
+                    partition_incoming_cmd(c, &mut urgent, &mut self.deferred_aux);
+                }
+                prune_cancelled_aux(&mut self.deferred_aux);
+                if !urgent.is_empty() {
+                    while let Some(cmd) = urgent.pop_front() {
+                        if self.handle(cmd) {
+                            return;
+                        }
+                    }
+                } else if let Some(aux_cmd) = self.deferred_aux.pop_front() {
+                    if self.handle(aux_cmd) {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1331,8 +1423,19 @@ impl Worker {
                 text,
                 images,
                 model,
+                auxiliary: _,
+                cancel,
+                mut submitted_tx,
                 reply,
             } => {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = reply.send(Ok(SendTurnOutcome {
+                        submitted: false,
+                        chat_id,
+                        stopped: true,
+                    }));
+                    return false;
+                }
                 if !self.ready {
                     let _ = reply.send(Err(self.not_ready_err()));
                     return false;
@@ -1352,12 +1455,30 @@ impl Worker {
                 let effective_new_task_model = requested_model
                     .as_deref()
                     .or(fallback_current.as_deref());
+                let known_chat_for_submit = chat_id.clone();
+                let mut notify_submitted = || {
+                    if let Some(stx) = submitted_tx.take() {
+                        let _ = stx.send(known_chat_for_submit.clone());
+                    }
+                };
                 let res = match &chat_id {
-                    None => self.d.new_task(&text, &images, effective_new_task_model),
+                    None => self.d.new_task_cancellable(
+                        &text,
+                        &images,
+                        effective_new_task_model,
+                        &cancel,
+                        &mut notify_submitted,
+                    ),
                     Some(c) => self
                         .d
-                        .send_in_chat(c, &text, &images, requested_model.as_deref())
-                        .map(|_| c.clone()),
+                        .send_in_chat_cancellable(
+                            c,
+                            &text,
+                            &images,
+                            requested_model.as_deref(),
+                            &cancel,
+                            &mut notify_submitted,
+                        ),
                 };
                 if let Some(m) = requested_model.or_else(|| {
                     self.d
@@ -1372,25 +1493,31 @@ impl Worker {
                 self.park_and_hide_if_needed();
                 self.set_phase(DriverPhase::Ready, None);
                 match res {
-                    Ok(cid) => {
-                        if let Some(prev) =
-                            self.watches.insert(cid.clone(), Watch::new(turn_id, text))
-                        {
-                            if prev.turn_id != turn_id {
-                                let _ = self.tx.send(Event::TurnSuperseded {
-                                    chat_id: cid.clone(),
-                                    turn_id: prev.turn_id,
-                                });
+                    Ok(outcome) => {
+                        if outcome.submitted && !outcome.stopped {
+                            if let Some(ref cid) = outcome.chat_id {
+                                if let Some(prev) =
+                                    self.watches.insert(cid.clone(), Watch::new(turn_id, text))
+                                {
+                                    if prev.turn_id != turn_id {
+                                        let _ = self.tx.send(Event::TurnSuperseded {
+                                            chat_id: cid.clone(),
+                                            turn_id: prev.turn_id,
+                                        });
+                                    }
+                                }
+                                // Give the newly submitted session the immediate front observation slice.
+                                self.watch_order.retain(|x| x != cid);
+                                self.watch_order.push_front(cid.clone());
+                                self.slice_started_at = Instant::now();
+                                self.finish_slice(format!("sendTurn:{cid}"));
                             }
+                        } else if self.watches.is_empty() {
+                            self.idle_since = Some(Instant::now());
                         }
-                        // Give the newly submitted session the immediate front observation slice.
-                        self.watch_order.retain(|x| x != &cid);
-                        self.watch_order.push_front(cid.clone());
-                        self.slice_started_at = Instant::now();
-                        self.finish_slice(format!("sendTurn:{cid}"));
                         self.refresh_passive_snapshot();
                         self.emit_status();
-                        let _ = reply.send(Ok(cid));
+                        let _ = reply.send(Ok(outcome));
                     }
                     Err(e) => {
                         if self.watches.is_empty() {
@@ -1496,6 +1623,7 @@ impl Worker {
                 self.d.sel = None;
                 self.watches.clear();
                 self.watch_order.clear();
+                fail_deferred_aux(&mut self.deferred_aux, "Gemini 正在重启");
                 if let Some(job) = self.cleanup_job.take() {
                     let _ = job.reply.send(Ok(job.deleted));
                 }
@@ -1640,6 +1768,7 @@ impl Worker {
             Cmd::Shutdown { quit_gemini, done } => {
                 self.hide_guard.store(false, Ordering::Relaxed);
                 self.observer = None;
+                fail_deferred_aux(&mut self.deferred_aux, "Gemini 驱动线程已关闭");
                 if let Some(job) = self.cleanup_job.take() {
                     let _ = job.reply.send(Ok(job.deleted));
                 }
@@ -1668,6 +1797,7 @@ impl Worker {
             self.d.sel = None;
             self.watches.clear();
             self.watch_order.clear();
+            fail_deferred_aux(&mut self.deferred_aux, "Gemini 已意外退出，正在重新启动");
             if let Some(job) = self.cleanup_job.take() {
                 let _ = job.reply.send(Ok(job.deleted));
             }
@@ -1951,6 +2081,70 @@ mod tests {
         assert_eq!(
             sanitized.quota_details.and_then(|q| q.credits_remaining),
             Some(100)
+        );
+    }
+
+    #[test]
+    fn auxiliary_turns_yield_priority_to_main_turns_and_prune_on_cancel() {
+        let mut urgent = VecDeque::new();
+        let mut deferred_aux = VecDeque::new();
+
+        let aux_cancel = Arc::new(AtomicBool::new(false));
+        let (aux_tx, mut aux_rx) = oneshot::channel();
+        partition_incoming_cmd(
+            Cmd::SendTurn {
+                turn_id: 10,
+                chat_id: None,
+                text: "generate title".into(),
+                images: vec![],
+                model: None,
+                auxiliary: true,
+                cancel: aux_cancel.clone(),
+                submitted_tx: None,
+                reply: aux_tx,
+            },
+            &mut urgent,
+            &mut deferred_aux,
+        );
+
+        let main_cancel = Arc::new(AtomicBool::new(false));
+        let (main_tx, _main_rx) = oneshot::channel();
+        partition_incoming_cmd(
+            Cmd::SendTurn {
+                turn_id: 11,
+                chat_id: None,
+                text: "user first prompt".into(),
+                images: vec![],
+                model: None,
+                auxiliary: false,
+                cancel: main_cancel,
+                submitted_tx: None,
+                reply: main_tx,
+            },
+            &mut urgent,
+            &mut deferred_aux,
+        );
+
+        assert_eq!(urgent.len(), 1);
+        assert_eq!(deferred_aux.len(), 1);
+        assert!(matches!(
+            urgent.front(),
+            Some(Cmd::SendTurn { turn_id: 11, auxiliary: false, .. })
+        ));
+
+        // Cancelling the deferred auxiliary turn resolves it cleanly with `submitted: false`
+        // without ever touching the UI driver.
+        aux_cancel.store(true, Ordering::Release);
+        prune_cancelled_aux(&mut deferred_aux);
+        assert!(deferred_aux.is_empty());
+        let outcome = aux_rx.try_recv().unwrap().unwrap();
+        assert_eq!(
+            outcome,
+            SendTurnOutcome {
+                submitted: false,
+                chat_id: None,
+                stopped: true,
+            }
         );
     }
 }

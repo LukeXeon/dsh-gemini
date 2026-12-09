@@ -2,7 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
-import { readFile, readdir } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply, Config } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { ensureDaemonRunning } from '../dist/daemon-launcher.js'
@@ -585,7 +587,17 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     assert.ok(tcEnd, 'Step 1 should yield a native tool-call block')
     assert.equal(tcEnd.block.name, 'read')
     assert.deepEqual(JSON.parse(tcEnd.block.arguments), { path: 'README.md' })
-    assert.deepEqual(step1Chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+    assert.deepEqual(step1Chunks.at(-1), {
+      type: 'finish',
+      reason: { kind: 'tool-calls' },
+      replayState: {
+        response: {
+          geminiChatId: 'chat_bridge',
+          syncedCount: 1,
+          sessionId: 'sess_bridge',
+        },
+      },
+    })
 
     // Step 2: DSH executes the tool natively and calls adapter.stream() with role:'tool' result
     const step2Chunks = []
@@ -630,6 +642,7 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     assert.equal(finish2.reason.kind, 'stop')
     assert.deepEqual(finish2.replayState.response, { geminiChatId: 'chat_bridge', syncedCount: 4, sessionId: 'sess_bridge' })
   } finally {
+    try { endSse?.() } catch {}
     await new Promise(resolve => mockDaemon.close(resolve))
   }
 })
@@ -2066,3 +2079,282 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
   }
 })
 
+test('First-message blind-spot abort, concurrent session-title deferral, no-chatId environment preservation, and disk sync persistence across restarts', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-gemini-sync-test-'))
+  const syncStatePath = join(tempDir, 'session_sync.json')
+  const requests = []
+  const cancelledTurnIds = []
+  const openSseResponses = new Set()
+  let cancelOutcome = { ok: true, submitted: true, chatId: 'chat_harvested_first', stopped: true }
+  let mode = 'first-blind-spot'
+  let emitFirstSubmitted = null
+
+  const mockDaemon = createServer(async (req, res) => {
+    let body = ''
+    for await (const c of req) body += c.toString('utf8')
+
+    if (req.url?.startsWith('/turns/') && req.url.endsWith('/cancel') && req.method === 'POST') {
+      const tid = Number(req.url.slice('/turns/'.length, -'/cancel'.length))
+      cancelledTurnIds.push(tid)
+      // Simulate brief worker harvest delay on first-message cancellation
+      await new Promise(r => setTimeout(r, 35))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(cancelOutcome))
+      return
+    }
+
+    if (req.url?.startsWith('/chats/') && req.method === 'DELETE') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+
+    if (req.url === '/turns' && req.method === 'POST') {
+      const payload = JSON.parse(body)
+      requests.push(payload)
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      openSseResponses.add(res)
+      req.on('close', () => {
+        openSseResponses.delete(res)
+        try { res.end() } catch {}
+      })
+
+      if (payload.auxiliary) {
+        const auxCid = `chat_aux_${requests.length}`
+        res.write(`data: ${JSON.stringify({ type: 'started', chatId: auxCid, turnId: payload.turnId ?? requests.length })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'done', chatId: auxCid, turnId: payload.turnId ?? requests.length, reason: 'completed', markdown: '简短标题' })}\n\n`)
+        openSseResponses.delete(res)
+        res.end()
+        return
+      }
+
+      if (mode === 'first-blind-spot') {
+        // Simulate `send.press()` clicking in Gemini (`submitted` emitted, NO `started` yet while waiting for sidebar)
+        res.write(`data: ${JSON.stringify({ type: 'submitted', turnId: payload.turnId })}\n\n`)
+        emitFirstSubmitted?.()
+        return
+      }
+
+      if (mode === 'existing-blind-spot') {
+        // Existing chat: `send.press()` clicked (`submitted` with chatId), aborted BEFORE `started`!
+        res.write(`data: ${JSON.stringify({ type: 'submitted', turnId: payload.turnId, chatId: payload.chatId })}\n\n`)
+        emitFirstSubmitted?.()
+        return
+      }
+
+      const cid = payload.chatId ?? `chat_fresh_${requests.length}`
+      res.write(`data: ${JSON.stringify({ type: 'submitted', turnId: payload.turnId, chatId: cid })}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: cid, turnId: payload.turnId })}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'done', chatId: cid, turnId: payload.turnId, reason: 'completed', markdown: `ok_${requests.length}` })}\n\n`)
+      openSseResponses.delete(res)
+      res.end()
+      return
+    }
+
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const adapter1 = new GeminiDesktopAdapter(
+      client,
+      new TurnBridgeRegistry(),
+      () => undefined,
+      'dsh',
+      undefined,
+      undefined,
+      undefined,
+      { syncStatePath },
+    )
+
+    const turn1Messages = [
+      { role: 'system', content: 'system prompt' },
+      { role: 'user', content: [{ type: 'text', text: '第一条已点发送但未出started的消息A' }], source: { kind: 'user', rpcId: 'rpc-1' } },
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nInstructions from: AGENTS.md\n严禁直接 kill 进程\n</system-reminder>' }], source: { kind: 'agent-instructions' } },
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nThe following information describes your current session:\nCurrent working directory: "/repo"\n</system-reminder>' }], source: { kind: 'runtime-context' } },
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nTime sampled while preparing turn 1, step 1: 2026-12-09T10:00:00+08:00[Asia/Shanghai]\n</system-reminder>' }], source: { kind: 'time-context' } },
+    ]
+
+    // --- Scenario A: First message + concurrent session-title + blind-spot abort BEFORE `started` ---
+    let submittedPromiseResolve
+    const submittedSeen = new Promise((r) => { submittedPromiseResolve = r })
+    emitFirstSubmitted = submittedPromiseResolve
+
+    const ac1 = new AbortController()
+    // Fire `session-title` concurrently at the exact same tick as Turn 1 (mimicking DSH's onRequestHeader)
+    const auxTitleTask = (async () => {
+      for await (const _ of adapter1.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_first_blind',
+        purpose: 'session-title',
+        messages: [{ role: 'user', content: '请为第一条消息生成简短标题' }],
+      })) {
+        // drain
+      }
+    })()
+
+    const turn1Task = (async () => {
+      for await (const _ of adapter1.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_first_blind',
+        signal: ac1.signal,
+        messages: turn1Messages,
+      })) {
+        // drain
+      }
+    })()
+
+    await submittedSeen
+    // Main Turn 1 MUST have reached daemon `/turns` BEFORE the auxiliary `session-title` turn!
+    assert.equal(requests[0].auxiliary, false, 'Primary first message must dispatch ahead of session-title')
+
+    // Interrupt Turn 1 in the blind spot (before `started`) and IMMEDIATELY send Turn 2!
+    ac1.abort()
+    mode = 'complete'
+    const turn2Messages = [
+      ...turn1Messages,
+      { role: 'user', content: [{ type: 'text', text: '中断后紧接着发的第二条消息B' }], source: { kind: 'user', rpcId: 'rpc-2' } },
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nTime sampled while preparing turn 2, step 1: 2026-12-09T10:00:05+08:00[Asia/Shanghai]\n</system-reminder>' }], source: { kind: 'time-context' } },
+    ]
+    const turn2Chunks = []
+    const turn2Task = (async () => {
+      for await (const ch of adapter1.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_first_blind',
+        messages: turn2Messages,
+      })) {
+        turn2Chunks.push(ch)
+      }
+    })()
+
+    await Promise.all([turn1Task, auxTitleTask, turn2Task])
+    assert.equal(cancelledTurnIds.length, 1, 'Aborting Turn 1 must settle via /turns/:id/cancel')
+    const mainTurn2Req = requests.find(r => !r.auxiliary && r.text.includes('中断后紧接着发的第二条消息B'))
+    assert.ok(mainTurn2Req, 'Turn 2 must have been dispatched')
+    assert.equal(mainTurn2Req.chatId, 'chat_harvested_first', 'Turn 2 must wait for and reuse the harvested first-message chatId')
+    assert.ok(!mainTurn2Req.text.includes('第一条已点发送但未出started的消息A'), 'Turn 2 must NEVER re-concatenate aborted first message A')
+
+    // --- Scenario B: First message `submitted: true`, aborted so early that NO sidebar `chatId` materialized ---
+    mode = 'first-blind-spot'
+    cancelOutcome = { ok: true, submitted: true, chatId: null, stopped: true }
+    const subSeenB = new Promise((r) => { emitFirstSubmitted = r })
+    const acB = new AbortController()
+    const tB1 = (async () => {
+      for await (const _ of adapter1.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_no_chatid_yet',
+        signal: acB.signal,
+        messages: turn1Messages,
+      })) {
+        // drain
+      }
+    })()
+    await subSeenB
+    acB.abort()
+    await tB1
+
+    mode = 'complete'
+    for await (const _ of adapter1.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_no_chatid_yet',
+      messages: turn2Messages,
+    })) {
+      // drain
+    }
+    const freshFollowupReq = requests.at(-1)
+    assert.equal(freshFollowupReq.chatId, undefined, 'Must open fresh chat when aborted before sidebar chat materialized')
+    // Must preserve Turn 1 workspace instructions (`AGENTS.md` and `cwd`)!
+    assert.match(freshFollowupReq.text, /Instructions from: AGENTS\.md/)
+    assert.match(freshFollowupReq.text, /Current working directory: "\/repo"/)
+    // Aborted message A must ONLY appear inside <conversation-history> marked as interrupted, NEVER in active prompt body!
+    const [histPart, activeBodyPart] = freshFollowupReq.text.split('</conversation-history>')
+    assert.ok(activeBodyPart, 'Fresh chat must frame prior context in <conversation-history>')
+    assert.match(histPart, /该条消息已被用户中断/)
+    assert.match(histPart, /第一条已点发送但未出started的消息A/)
+    assert.ok(!activeBodyPart.includes('第一条已点发送但未出started的消息A'), 'Active prompt body must NOT contain aborted message A')
+    assert.ok(activeBodyPart.includes('中断后紧接着发的第二条消息B'), 'Active prompt body must contain new message B')
+
+    // --- Scenario C: Existing session blind-spot abort + simulated `dsh web` restart (disk syncStatePath reload) ---
+    // Turn 2 of `sess_first_blind` completed above with `chat_harvested_first` (`syncedCount: 8`).
+    const turn2Replay = turn2Chunks.at(-1).replayState
+    assert.equal(turn2Replay.response.geminiChatId, 'chat_harvested_first')
+
+    mode = 'existing-blind-spot'
+    cancelOutcome = { ok: true, submitted: true, chatId: 'chat_harvested_first', stopped: true }
+    const subSeenC = new Promise((r) => { emitFirstSubmitted = r })
+    const acC = new AbortController()
+    const turn3AbortedMessages = [
+      ...turn2Messages,
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: '第二轮正常回复' }],
+        source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', replayState: turn2Replay },
+      },
+      { role: 'user', content: [{ type: 'text', text: '第三轮盲区中断且随后重启DSH的消息C' }], source: { kind: 'user', rpcId: 'rpc-3' } },
+    ]
+    const tC = (async () => {
+      for await (const _ of adapter1.stream({
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        sessionId: 'sess_first_blind',
+        signal: acC.signal,
+        messages: turn3AbortedMessages,
+      })) {
+        // drain
+      }
+    })()
+    await subSeenC
+    acC.abort()
+    await tC
+
+    // Simulate `dsh web` process restart: brand-new adapter instance reading `syncStatePath` from disk,
+    // while DSH's `messages` ONLY holds Turn 2's older `replayState` (because DSH discards `abortReplayState`)!
+    const adapterAfterRestart = new GeminiDesktopAdapter(
+      client,
+      new TurnBridgeRegistry(),
+      () => undefined,
+      'dsh',
+      undefined,
+      undefined,
+      undefined,
+      { syncStatePath },
+    )
+    mode = 'complete'
+    for await (const _ of adapterAfterRestart.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_first_blind',
+      messages: [
+        ...turn3AbortedMessages,
+        // Even if DSH saved an interrupted reasoning-only assistant message without replayState:
+        {
+          role: 'assistant',
+          content: [{ type: 'reasoning', text: 'Thinking before abort...' }],
+          source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' },
+        },
+        { role: 'user', content: [{ type: 'text', text: '重启DSH后的第四轮新消息D' }], source: { kind: 'user', rpcId: 'rpc-4' } },
+      ],
+    })) {
+      // drain
+    }
+    const postRestartReq = requests.at(-1)
+    assert.equal(postRestartReq.chatId, 'chat_harvested_first', 'Restarted adapter must restore chatId from session_sync.json')
+    assert.ok(postRestartReq.text.includes('重启DSH后的第四轮新消息D'))
+    assert.ok(!postRestartReq.text.includes('第三轮盲区中断且随后重启DSH的消息C'), 'Restarted adapter must NOT re-concatenate aborted message C')
+  } finally {
+    for (const r of openSseResponses) {
+      try { r.end() } catch {}
+    }
+    await new Promise(resolve => mockDaemon.close(resolve))
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
