@@ -12,6 +12,7 @@ import type {
   SessionActivityEventPayload,
   SessionLike,
   SessionsRegistryLike,
+  SessionTitleServiceLike,
   WebServerLike,
 } from './dsh-types.js'
 import { Config, resolvePluginConfig, type PluginConfig } from './config.js'
@@ -97,22 +98,20 @@ function extractChatIdFromSessionEvents(session: SessionLike | undefined, sid: s
   return undefined
 }
 
-function syncNativeTitleToSession(
-  session: SessionLike | undefined,
-  cleanTitle: string,
-  provider: string,
-  model: string | undefined,
-): void {
-  if (!session || typeof session.snapshotEvents !== 'function' || typeof session.append !== 'function') {
-    return
-  }
+function inspectSessionTitleEvents(session: SessionLike): {
+  firstUserSeq: number | undefined
+  latestTitle: string | undefined
+  latestSourceKind: string | undefined
+} {
   let events: readonly { type: string; seq?: number; data?: unknown }[]
   try {
-    events = session.snapshotEvents()
+    events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
   } catch {
-    return
+    return { firstUserSeq: undefined, latestTitle: undefined, latestSourceKind: undefined }
   }
-  if (!Array.isArray(events)) return
+  if (!Array.isArray(events)) {
+    return { firstUserSeq: undefined, latestTitle: undefined, latestSourceKind: undefined }
+  }
 
   let firstUserSeq: number | undefined
   let latestTitle: string | undefined
@@ -142,10 +141,64 @@ function syncNativeTitleToSession(
     }
   }
 
-  // Respect explicit user renames (`source.kind === 'user'`) and skip duplicate writes.
-  if (firstUserSeq === undefined || latestSourceKind === 'user' || latestTitle === cleanTitle) {
-    return
+  return { firstUserSeq, latestTitle, latestSourceKind }
+}
+
+async function syncNativeTitleToSession(
+  session: SessionLike | undefined,
+  sessionTitle: SessionTitleServiceLike | undefined,
+  cleanTitle: string,
+  provider: string,
+  model: string | undefined,
+  isDisposed: () => boolean,
+): Promise<void> {
+  if (!session || isDisposed()) return
+
+  // Skip if the session has moved to a different LLM provider.
+  let routeProvider: string | undefined
+  try {
+    routeProvider = session.requestHeader?.()?.config?.provider
+  } catch {
+    routeProvider = undefined
   }
+  if (routeProvider && routeProvider !== provider) return
+
+  const isPinnedOrCurrent = (): boolean => {
+    try {
+      const snap = sessionTitle?.get?.(session)
+      if (snap?.source?.kind === 'user' || snap?.title === cleanTitle) return true
+    } catch {
+      // Fall through to event log inspection.
+    }
+    const evState = inspectSessionTitleEvents(session)
+    return evState.latestSourceKind === 'user' || evState.latestTitle === cleanTitle
+  }
+
+  // Respect explicit user renames (`source.kind === 'user'`) and skip duplicate writes.
+  if (isPinnedOrCurrent()) return
+
+  // Preferred path: delegate through DSH's `ctx.sessionTitle.refresh(session)` so the
+  // service owns normalization, validation, concurrency control, and provider attribution.
+  // Because `GeminiDesktopAdapter` already cached `cleanTitle` before invoking `onSessionTitle`,
+  // the registered title provider resolves immediately via `purpose: 'session-title'`.
+  if (typeof sessionTitle?.refresh === 'function') {
+    try {
+      const refreshed = await sessionTitle.refresh(session)
+      if (isDisposed()) return
+      if (refreshed?.title === cleanTitle || refreshed?.source?.kind === 'provider') {
+        return
+      }
+    } catch {
+      if (isDisposed()) return
+      // Fall back below when no title provider is registered or refresh fails.
+    }
+  }
+
+  // Fallback path (when `ctx.sessionTitle` is unavailable or has no registered provider):
+  // re-check user pins after any await and attribute the write to our own plugin ID (`dsh-gemini`).
+  if (isDisposed() || isPinnedOrCurrent() || typeof session.append !== 'function') return
+  const { firstUserSeq } = inspectSessionTitleEvents(session)
+  if (firstUserSeq === undefined) return
 
   try {
     session.append('session/title', {
@@ -153,7 +206,7 @@ function syncNativeTitleToSession(
       messageSeqs: [firstUserSeq],
       source: {
         kind: 'provider',
-        provider: 'session-title-first-prompt-llm',
+        provider: name,
         ...(model ? { model: { provider, model } } : {}),
       },
     })
@@ -336,6 +389,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let attachmentsRef: AttachmentStoreLike | undefined
   let agentPresetsRef: AgentPresetRegistryLike | undefined
   let sessionsRef: SessionsRegistryLike | undefined
+  let sessionTitleRef: SessionTitleServiceLike | undefined
   let agentDefaultModelRef: AgentDefaultModelLike | undefined
   let webServerRef: WebServerLike | undefined
   let disposeWebRoute: (() => void) | undefined
@@ -409,6 +463,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     ctx.inject(['sessions'], (sessCtx) => {
       sessionsRef = sessCtx.sessions
     })
+    ctx.inject(['sessionTitle'], (titleCtx) => {
+      sessionTitleRef = titleCtx.sessionTitle
+    })
     ctx.inject(['agentDefaultModel'], (modelCtx) => {
       agentDefaultModelRef = modelCtx.agentDefaultModel
     })
@@ -420,6 +477,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
     agentPresetsRef = (ctx.get?.('agentPresets') as AgentPresetRegistryLike | undefined) ?? ctx.agentPresets
     sessionsRef = (ctx.get?.('sessions') as SessionsRegistryLike | undefined) ?? ctx.sessions
+    sessionTitleRef = (ctx.get?.('sessionTitle') as SessionTitleServiceLike | undefined) ?? ctx.sessionTitle
     agentDefaultModelRef = (ctx.get?.('agentDefaultModel') as AgentDefaultModelLike | undefined) ?? ctx.agentDefaultModel
     webServerRef = (ctx.get?.('webServer') as WebServerLike | undefined) ?? ctx.webServer
   }
@@ -520,7 +578,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       syncStatePath: join(dataDir(), 'session_sync.json'),
       onSessionTitle: (sid, cleanTitle, model) => {
         const session = ctx.agents.get(sid)?.session ?? sessionsRef?.get?.(sid)
-        syncNativeTitleToSession(session, cleanTitle, config.provider, model)
+        void syncNativeTitleToSession(
+          session,
+          sessionTitleRef,
+          cleanTitle,
+          config.provider,
+          model,
+          () => pluginDisposed,
+        )
       },
     },
   )

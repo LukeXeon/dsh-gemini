@@ -21,7 +21,8 @@
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg"
+    "icon.svg",
+    "README.md"
   ],
   "engines": {
     "dsh": "^0.2.3-alpha.4",
@@ -29,7 +30,8 @@
   },
   "dsh": {
     "bundle": {
-      "patch": "./cordis.patch.yml"
+      "patch": "./cordis.patch.yml",
+      "platforms": ["darwin"]
     },
     "client": {
       "platform": "web",

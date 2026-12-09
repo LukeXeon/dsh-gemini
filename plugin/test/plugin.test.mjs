@@ -2918,6 +2918,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       const lateTitles = sessionLogs.sess_late.filter(e => e.type === 'session/title')
       assert.equal(lateTitles.at(-1).data.title, '大型项目架构重构审计')
       assert.equal(lateTitles.at(-1).data.source.kind, 'provider')
+      assert.equal(lateTitles.at(-1).data.source.provider, 'dsh-gemini')
 
       // User-pinned title (`source.kind === 'user'`) must NEVER be overwritten!
       for await (const _ of capturedAdapter.stream({
@@ -3010,4 +3011,152 @@ test('pickSafeAllowCardButton skips Always allow / deny buttons and never falls 
     ]),
     { id: 'card-run', title: 'Run' },
   )
+})
+
+test('Plugin manifest declares darwin-only bundle platform and ships package README.md for Plugin Manager detail page', async () => {
+  const pkgPath = new URL('../package.json', import.meta.url)
+  const readmePath = new URL('../README.md', import.meta.url)
+  const pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
+  assert.deepEqual(pkg.dsh?.bundle?.platforms, ['darwin'])
+  assert.ok(Array.isArray(pkg.files) && pkg.files.includes('README.md'))
+  const readme = (await readFile(readmePath, 'utf8')).trim()
+  assert.ok(readme.length > 100, 'plugin/README.md must contain non-empty documentation')
+})
+
+test('Late native title sync delegates to ctx.sessionTitle.refresh() when available, respects user pins, and skips sessions on other providers', async () => {
+  const mockDaemon = createServer((req, res) => {
+    const url = req.url ?? ''
+    if (req.method === 'GET' && url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ phase: 'ready', running: true }))
+      return
+    }
+    if (req.method === 'GET' && url === '/models') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ models: ['Carbon'], currentModel: 'Carbon' }))
+      return
+    }
+    if (req.method === 'POST' && url === '/turns') {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_st', chatTitle: '原生标题经服务同步' })}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'text', text: 'Done.' })}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_st', chatTitle: '原生标题经服务同步' })}\n\n`)
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const dPort = mockDaemon.address().port
+
+  try {
+    const directAppends = []
+    const refreshCalls = []
+    const titlesBySession = new Map([
+      ['sess_svc', { title: '原始回退标题', source: { kind: 'fallback' } }],
+      ['sess_user_pin', { title: '用户手动标题', source: { kind: 'user' } }],
+      ['sess_other_provider', { title: '其他模型会话', source: { kind: 'fallback' } }],
+    ])
+    const routeBySession = new Map([
+      ['sess_svc', { provider: 'gemini-desktop', model: 'Carbon' }],
+      ['sess_user_pin', { provider: 'gemini-desktop', model: 'Carbon' }],
+      ['sess_other_provider', { provider: 'deepseek', model: 'deepseek-chat' }],
+    ])
+    const makeSession = id => ({
+      id,
+      requestHeader: () => ({ config: routeBySession.get(id) }),
+      snapshotEvents: () => [
+        { type: 'user/message', seq: 1, data: { role: 'user', content: '测试', source: { kind: 'user' } } },
+      ],
+      append(type, data) {
+        directAppends.push({ id, type, data })
+      },
+    })
+
+    let capturedAdapter = null
+    let effectCleanup = null
+    const sessionTitleService = {
+      get(session) {
+        return titlesBySession.get(session.id)
+      },
+      async refresh(session) {
+        refreshCalls.push(session.id)
+        // Simulate DSH's registered session-title provider calling `adapter.stream({ purpose: 'session-title' })`
+        const chunks = []
+        for await (const ch of capturedAdapter.stream({
+          provider: 'gemini-desktop',
+          model: 'Carbon',
+          sessionId: session.id,
+          purpose: 'session-title',
+          messages: [{ role: 'user', content: '测试' }],
+        })) {
+          chunks.push(ch)
+        }
+        const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+        const next = { title: text, source: { kind: 'provider', provider: 'session-title-first-prompt-llm' } }
+        titlesBySession.set(session.id, next)
+        return next
+      },
+    }
+
+    apply(
+      {
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+        llm: {
+          registerAdapter(_providers, adp) {
+            capturedAdapter = adp
+            return () => {}
+          },
+        },
+        agents: {
+          get(id) {
+            return titlesBySession.has(id) ? { session: makeSession(id) } : undefined
+          },
+        },
+        tools: { getAll: () => [], execute: async () => ({ results: [] }) },
+        inject(deps, cb) {
+          if (deps.includes('sessionTitle')) {
+            cb({ sessionTitle: sessionTitleService })
+          }
+        },
+        effect(fn) {
+          effectCleanup = fn()
+          return () => effectCleanup?.()
+        },
+        emit() {},
+      },
+      {
+        daemonUrl: `http://127.0.0.1:${dPort}`,
+        autoStartDaemon: false,
+        autoRegisterMcp: false,
+        mcpPort: 0,
+      },
+    )
+
+    try {
+      for (const sid of ['sess_svc', 'sess_user_pin', 'sess_other_provider']) {
+        for await (const _ of capturedAdapter.stream({
+          provider: 'gemini-desktop',
+          model: 'Carbon',
+          sessionId: sid,
+          messages: [{ role: 'user', content: '测试' }],
+        })) {
+          // drain
+        }
+      }
+      // Allow async `sessionTitle.refresh()` microtasks to settle
+      await new Promise(resolve => setTimeout(resolve, 30))
+
+      assert.deepEqual(refreshCalls, ['sess_svc'])
+      assert.equal(titlesBySession.get('sess_svc')?.title, '原生标题经服务同步')
+      assert.equal(titlesBySession.get('sess_user_pin')?.title, '用户手动标题')
+      assert.equal(titlesBySession.get('sess_other_provider')?.title, '其他模型会话')
+      assert.deepEqual(directAppends, [], 'Must not bypass ctx.sessionTitle with direct session.append')
+    } finally {
+      effectCleanup?.()
+    }
+  } finally {
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
 })

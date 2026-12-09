@@ -145,6 +145,20 @@ export interface SessionLike {
   readonly id?: string
   snapshotEvents?(): readonly SessionEventLike[]
   append?(type: string, data: unknown): unknown
+  requestHeader?(): { config?: { provider?: string; model?: string } } | undefined
+}
+
+export interface SessionTitleSnapshotLike {
+  readonly title: string
+  readonly source?: {
+    readonly kind?: string
+    readonly provider?: string
+  }
+}
+
+export interface SessionTitleServiceLike {
+  get?(session: SessionLike): SessionTitleSnapshotLike | undefined
+  refresh?(session: SessionLike, signal?: AbortSignal): Promise<SessionTitleSnapshotLike | undefined>
 }
 
 export interface SessionsRegistryLike {
@@ -191,6 +205,7 @@ export interface DshContext {
     }
   }
   sessions?: SessionsRegistryLike
+  sessionTitle?: SessionTitleServiceLike
   agentPresets?: AgentPresetRegistryLike
   agentDefaultModel?: AgentDefaultModelLike
   webServer?: WebServerLike
