@@ -849,6 +849,22 @@ pub fn launch_hidden() -> Result<(), String> {
     Ok(())
 }
 
+/// Ask a running Gemini to reopen its main window (`open -g` sends the reopen Apple event).
+/// Gemini keeps running after its last window closes, and it brings the new window forward,
+/// so focus is restored the same way as for `open_url_background`.
+pub fn reopen_main_window() -> Result<(), String> {
+    let focus = FocusPreserver::capture_guarded();
+    let st = Command::new("/usr/bin/open")
+        .args(["-g", "-b", BUNDLE_ID])
+        .status()
+        .map_err(|e| format!("无法重新打开 Gemini 窗口：{e}"))?;
+    focus.restore_settled(Duration::from_millis(180));
+    if !st.success() {
+        return Err(format!("open 重新打开 Gemini 窗口失败（{st}）"));
+    }
+    Ok(())
+}
+
 pub fn open_url_background(url: &str) -> Result<(), String> {
     let focus = FocusPreserver::capture_guarded();
     let st = Command::new("/usr/bin/open")

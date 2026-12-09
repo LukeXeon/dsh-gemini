@@ -28,6 +28,10 @@ use crate::types::{
 /// Fair viewport time slice per active session when 2+ sessions run concurrently.
 const OBSERVE_SLICE_QUANTUM: Duration = Duration::from_millis(950);
 const PASSIVE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
+/// How long Gemini may run without a main window before the daemon reopens one.
+const MISSING_WINDOW_GRACE: Duration = Duration::from_secs(2);
+/// Minimum spacing between reopen attempts.
+const WINDOW_REOPEN_BACKOFF: Duration = Duration::from_secs(10);
 const QUOTA_IDLE_GRACE: Duration = Duration::from_secs(4);
 const QUOTA_IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const QUOTA_BUSY_REFRESH_INTERVAL: Duration = Duration::from_secs(240);
@@ -330,6 +334,8 @@ pub struct Worker {
     last_launch_attempt: Option<Instant>,
     last_error_at: Option<Instant>,
     missing_input_since: Option<Instant>,
+    missing_window_since: Option<Instant>,
+    last_window_reopen: Option<Instant>,
 }
 
 fn norm(s: &str) -> String {
@@ -468,6 +474,8 @@ impl GeminiHandle {
                     last_launch_attempt: None,
                     last_error_at: None,
                     missing_input_since: None,
+                    missing_window_since: None,
+                    last_window_reopen: None,
                 };
                 w.run();
             })
@@ -864,6 +872,14 @@ impl Worker {
         loop {
             if !self.ready {
                 self.bootstrap();
+                // Keep the health checks current while Gemini is not ready, so the panel shows
+                // which check is failing instead of waiting for the first ready snapshot.
+                if !self.ready
+                    && self.last_status_refresh.elapsed() >= PASSIVE_SYNC_INTERVAL
+                    && self.refresh_passive_snapshot()
+                {
+                    self.emit_status();
+                }
             }
             let has_cleanup = self.cleanup_job.is_some();
             let timeout = if !self.ready {
@@ -1020,7 +1036,13 @@ impl Worker {
         let mut pane = match self.d.pane() {
             Ok(p) => p,
             Err(_) => {
-                self.set_phase(DriverPhase::Launching, Some("等待 Gemini 主窗口…".into()));
+                let message = if self.d.main_window().is_none() {
+                    "Gemini 没有打开的主窗口，正在后台重新打开…"
+                } else {
+                    "等待 Gemini 主窗口…"
+                };
+                self.set_phase(DriverPhase::Launching, Some(message.into()));
+                self.reopen_missing_main_window();
                 return;
             }
         };
@@ -1275,7 +1297,13 @@ impl Worker {
             })
             .collect();
 
-        let pane_res = self.d.pane();
+        let mut pane_res = self.d.pane();
+        if running && pane_res.is_err() && self.reopen_missing_main_window() {
+            pane_res = self.d.pane();
+        }
+        if pane_res.is_ok() {
+            self.missing_window_since = None;
+        }
         let mut login_lost = false;
         let selected_entry = entries.iter().find(|e| e.selected);
         let selected_is_watched = selected_entry
@@ -1339,6 +1367,40 @@ impl Worker {
             return false;
         }
         changed
+    }
+
+    /// Gemini keeps running after its last window closes (the user closed it, or it went away
+    /// with a display change), and without a main window nothing can be sent or read. After a
+    /// short grace, ask Gemini to reopen one and park it like any other new window.
+    /// Returns true once a main window is back.
+    fn reopen_missing_main_window(&mut self) -> bool {
+        if self.d.main_window().is_some() {
+            self.missing_window_since = None;
+            return false;
+        }
+        let since = *self.missing_window_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < MISSING_WINDOW_GRACE
+            || self
+                .last_window_reopen
+                .is_some_and(|t| t.elapsed() < WINDOW_REOPEN_BACKOFF)
+        {
+            return false;
+        }
+        self.last_window_reopen = Some(Instant::now());
+        log::warn!("Gemini is running without a main window; asking it to reopen one");
+        if let Err(e) = app::reopen_main_window() {
+            log::warn!("{e}");
+            return false;
+        }
+        let reopened = wait_for(Duration::from_secs(3), Duration::from_millis(120), || {
+            self.d.main_window().map(|_| ())
+        })
+        .is_some();
+        if reopened {
+            self.missing_window_since = None;
+            self.park_and_hide_if_needed();
+        }
+        reopened
     }
 
     fn build_health_items(
@@ -1446,7 +1508,17 @@ impl Worker {
                     },
                 );
             }
-            None => push("Gemini 主窗口", false, "未读取到主窗口面板".into()),
+            None => push(
+                "Gemini 主窗口",
+                false,
+                if !running {
+                    "Gemini 未运行".into()
+                } else if self.d.main_window().is_none() {
+                    "没有打开的主窗口，正在后台重新打开".into()
+                } else {
+                    "未读取到主窗口面板".into()
+                },
+            ),
         }
         push(
             "侧栏对话列表",
