@@ -32,6 +32,10 @@ const IDLE_FALLBACK_WITH_ROW: Duration = Duration::from_secs(12);
 const IDLE_FALLBACK_WITHOUT_ROW: Duration = Duration::from_secs(20);
 const MIN_TURN_AGE_WITH_ROW: Duration = Duration::from_secs(5);
 const MIN_TURN_AGE_WITHOUT_ROW: Duration = Duration::from_secs(8);
+/// Require `finished && !running` with unchanged markdown for this window before emitting `Done`,
+/// preventing tail truncation if SwiftUI mounts the action bar slightly before final text flushes.
+const FINISHED_STABILIZATION_WINDOW: Duration = Duration::from_millis(650);
+const MAX_CONCURRENT_ACTIVE_TURNS: usize = 12;
 const MAX_RETAINED_TURN_CONTROLS: usize = 256;
 
 struct ActiveTurn {
@@ -40,6 +44,7 @@ struct ActiveTurn {
     last_chat_title: Option<String>,
     last_markdown: String,
     idle_since: Option<Instant>,
+    finished_since: Option<Instant>,
     user_seen: bool,
     started_at: Instant,
 }
@@ -447,6 +452,7 @@ impl AppState {
                         } else if let Some(r) = row {
                             let r = *r;
                             let md = r.markdown.unwrap_or_default();
+                            let md_changed = !md.is_empty() && md != active.last_markdown;
                             if !md.is_empty() {
                                 active.last_markdown = md.clone();
                             }
@@ -497,25 +503,35 @@ impl AppState {
                                 done_chat = Some(chat_id.clone());
                                 done_was_stopped = true;
                             } else if r.finished && !running {
-                                if active.last_markdown.is_empty() && pools_exhausted {
-                                    let message = quota_exhausted_message(quota_details.as_ref());
-                                    let _ = active.tx.send(StreamEvent::Error { message });
+                                active.idle_since = None;
+                                if md_changed {
+                                    active.finished_since = Some(Instant::now());
                                 } else {
-                                    let _ = active.tx.send(StreamEvent::Done {
-                                        chat_id: chat_id.clone(),
-                                        turn_id,
-                                        chat_title: active.last_chat_title.clone(),
-                                        reason: "completed".into(),
-                                        markdown: active.last_markdown.clone(),
-                                    });
+                                    let since = active.finished_since.get_or_insert_with(Instant::now);
+                                    if since.elapsed() >= FINISHED_STABILIZATION_WINDOW {
+                                        if active.last_markdown.is_empty() && pools_exhausted {
+                                            let message =
+                                                quota_exhausted_message(quota_details.as_ref());
+                                            let _ = active.tx.send(StreamEvent::Error { message });
+                                        } else {
+                                            let _ = active.tx.send(StreamEvent::Done {
+                                                chat_id: chat_id.clone(),
+                                                turn_id,
+                                                chat_title: active.last_chat_title.clone(),
+                                                reason: "completed".into(),
+                                                markdown: active.last_markdown.clone(),
+                                            });
+                                        }
+                                        done_chat = Some(chat_id.clone());
+                                    }
                                 }
-                                done_chat = Some(chat_id.clone());
                             } else if !running
                                 && active.user_seen
                                 && !waiting_input
                                 && !has_card
                                 && active.started_at.elapsed() > MIN_TURN_AGE_WITH_ROW
                             {
+                                active.finished_since = None;
                                 let idle = active.idle_since.get_or_insert_with(Instant::now);
                                 if should_complete_on_idle(IdleCheck {
                                     running,
@@ -544,11 +560,13 @@ impl AppState {
                                 }
                             } else {
                                 active.idle_since = None;
+                                active.finished_since = None;
                             }
                         } else if !running
                             && active.user_seen
                             && active.started_at.elapsed() > MIN_TURN_AGE_WITHOUT_ROW
                         {
+                            active.finished_since = None;
                             let idle = active.idle_since.get_or_insert_with(Instant::now);
                             if should_complete_on_idle(IdleCheck {
                                 running,
@@ -732,6 +750,11 @@ async fn select_model(
     }
 }
 
+fn stream_event_to_sse(ev: StreamEvent) -> Result<SseEvent, Infallible> {
+    let data = serde_json::to_string(&ev).unwrap_or_default();
+    Ok(SseEvent::default().data(data))
+}
+
 async fn send_turn_stream(
     State(st): State<Arc<AppState>>,
     Json(req): Json<SendTurnRequest>,
@@ -739,22 +762,47 @@ async fn send_turn_stream(
     let turn_id = req
         .turn_id
         .unwrap_or_else(|| st.next_turn_id.fetch_add(1, Ordering::Relaxed));
-    let ctrl = st.register_turn_control(turn_id, req.chat_id.clone());
     let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let reject_msg: Option<String> = {
+        let mut map = st.active_turns.lock();
+        if map.contains_key(&turn_id) {
+            Some(format!("重复的 turn_id（{turn_id}），该轮对话已在执行中"))
+        } else {
+            let at_cap = map.len() >= MAX_CONCURRENT_ACTIVE_TURNS
+                && req
+                    .chat_id
+                    .as_deref()
+                    .is_none_or(|cid| !map.values().any(|a| a.chat_id == cid));
+            if at_cap {
+                Some(format!(
+                    "当前活跃对话已达并发上限（{MAX_CONCURRENT_ACTIVE_TURNS}），请等待部分对话结束后再试"
+                ))
+            } else {
+                map.insert(
+                    turn_id,
+                    ActiveTurn {
+                        tx: tx.clone(),
+                        chat_id: req.chat_id.clone().unwrap_or_default(),
+                        last_chat_title: None,
+                        last_markdown: String::new(),
+                        idle_since: None,
+                        finished_since: None,
+                        user_seen: false,
+                        started_at: Instant::now(),
+                    },
+                );
+                None
+            }
+        }
+    };
+    if let Some(message) = reject_msg {
+        let _ = tx.send(StreamEvent::Error { message });
+        drop(tx);
+        let stream = UnboundedReceiverStream::new(rx).map(stream_event_to_sse);
+        return Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)));
+    }
+    let ctrl = st.register_turn_control(turn_id, req.chat_id.clone());
     let st_clone = st.clone();
-
-    st.active_turns.lock().insert(
-        turn_id,
-        ActiveTurn {
-            tx: tx.clone(),
-            chat_id: req.chat_id.clone().unwrap_or_default(),
-            last_chat_title: None,
-            last_markdown: String::new(),
-            idle_since: None,
-            user_seen: false,
-            started_at: Instant::now(),
-        },
-    );
 
     let st_disconnect = st.clone();
     let tx_disconnect = tx.clone();
@@ -878,10 +926,7 @@ async fn send_turn_stream(
         }
     });
 
-    let stream = UnboundedReceiverStream::new(rx).map(|ev| {
-        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-        Ok::<SseEvent, Infallible>(SseEvent::default().data(data))
-    });
+    let stream = UnboundedReceiverStream::new(rx).map(stream_event_to_sse);
 
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
 }
@@ -1317,6 +1362,7 @@ mod tests {
                     last_chat_title: None,
                     last_markdown: String::new(),
                     idle_since: None,
+                    finished_since: None,
                     user_seen: true,
                     started_at: Instant::now(),
                 },
@@ -1335,8 +1381,26 @@ mod tests {
                 running: false,
                 user_seen: true,
                 quota_exhausted,
-                row,
+                row: row.clone(),
             });
+            // When finished with markdown, allow the stabilization window to settle on the next tick.
+            if let Some(active) = state.active_turns.lock().get_mut(&turn_id) {
+                if active.finished_since.is_some() {
+                    active.finished_since =
+                        Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
+                }
+            }
+            if state.active_turns.lock().contains_key(&turn_id) && markdown.is_some() {
+                state.on_driver_event(DriverEvent::Observation {
+                    chat_id: "c_1".into(),
+                    turn_id,
+                    chat_title: Some("任务标题".into()),
+                    running: false,
+                    user_seen: true,
+                    quota_exhausted,
+                    row,
+                });
+            }
             let mut events = Vec::new();
             while let Ok(ev) = rx.try_recv() {
                 events.push(serde_json::to_value(ev).unwrap());
@@ -1369,6 +1433,7 @@ mod tests {
                 last_chat_title: None,
                 last_markdown: String::new(),
                 idle_since: None,
+                finished_since: None,
                 user_seen: false,
                 started_at: Instant::now() - Duration::from_secs(12),
             },
@@ -1403,5 +1468,137 @@ mod tests {
         let settled_ev = serde_json::to_value(rx3.try_recv().unwrap()).unwrap();
         assert_eq!(settled_ev["type"], "error");
         assert!(settled_ev["message"].as_str().unwrap().contains("额度已用完"));
+    }
+
+    #[test]
+    fn finished_stabilization_window_captures_late_markdown_tail() {
+        let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
+        let state = AppState::new(gemini, None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.active_turns.lock().insert(
+            77,
+            ActiveTurn {
+                tx,
+                chat_id: "c_stab".into(),
+                last_chat_title: None,
+                last_markdown: String::new(),
+                idle_since: None,
+                finished_since: None,
+                user_seen: true,
+                started_at: Instant::now(),
+            },
+        );
+        let send_obs = |md: &str, running: bool, finished: bool| {
+            state.on_driver_event(DriverEvent::Observation {
+                chat_id: "c_stab".into(),
+                turn_id: 77,
+                chat_title: None,
+                running,
+                user_seen: true,
+                quota_exhausted: false,
+                row: Some(Box::new(crate::gemini::ui::AssistantRow {
+                    markdown: Some(md.into()),
+                    finished,
+                    ..Default::default()
+                })),
+            });
+        };
+
+        // 1. First `finished && !running` arrives with partial text -> must NOT complete immediately.
+        send_obs("Hello", false, true);
+        assert!(state.active_turns.lock().contains_key(&77));
+        let ev1 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev1["type"], "observation");
+        assert!(rx.try_recv().is_err());
+
+        // 2. Late markdown tail arrives -> resets stabilization window, still active.
+        state.active_turns.lock().get_mut(&77).unwrap().finished_since =
+            Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
+        send_obs("Hello, full tail!", false, true);
+        assert!(state.active_turns.lock().contains_key(&77));
+        let ev2 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev2["type"], "observation");
+        assert!(rx.try_recv().is_err());
+
+        // 3. Once unchanged for >= FINISHED_STABILIZATION_WINDOW -> emits Done with full tail.
+        state.active_turns.lock().get_mut(&77).unwrap().finished_since =
+            Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
+        send_obs("Hello, full tail!", false, true);
+        assert!(!state.active_turns.lock().contains_key(&77));
+        let ev3 = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev3["type"], "observation");
+        let done = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["markdown"], "Hello, full tail!");
+    }
+
+    #[tokio::test]
+    async fn duplicate_turn_id_and_concurrency_cap_are_rejected() {
+        let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
+        let state = AppState::new(gemini, None);
+        let app = router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Pre-populate active turn 500 to test duplicate turn_id rejection.
+        let (tx_existing, _rx_existing) = mpsc::unbounded_channel();
+        state.active_turns.lock().insert(
+            500,
+            ActiveTurn {
+                tx: tx_existing,
+                chat_id: "c_existing".into(),
+                last_chat_title: None,
+                last_markdown: String::new(),
+                idle_since: None,
+                finished_since: None,
+                user_seen: false,
+                started_at: Instant::now(),
+            },
+        );
+
+        let post_turn = |payload: &str| {
+            format!(
+                "POST /turns HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+        };
+        let (dup_status, dup_body) = send_raw_http_body(
+            addr,
+            &post_turn(r#"{"turnId":500,"text":"duplicate"}"#),
+        )
+        .await;
+        assert_eq!(dup_status, 200);
+        assert!(dup_body.contains("重复的 turn_id"), "got: {dup_body}");
+
+        // Fill up to MAX_CONCURRENT_ACTIVE_TURNS to test concurrency cap rejection.
+        for i in 1..MAX_CONCURRENT_ACTIVE_TURNS {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            state.active_turns.lock().insert(
+                600 + i as i64,
+                ActiveTurn {
+                    tx,
+                    chat_id: format!("c_{i}"),
+                    last_chat_title: None,
+                    last_markdown: String::new(),
+                    idle_since: None,
+                    finished_since: None,
+                    user_seen: false,
+                    started_at: Instant::now(),
+                },
+            );
+        }
+        let (cap_status, cap_body) = send_raw_http_body(
+            addr,
+            &post_turn(r#"{"turnId":999,"text":"over cap"}"#),
+        )
+        .await;
+        assert_eq!(cap_status, 200);
+        assert!(cap_body.contains("并发上限"), "got: {cap_body}");
+
+        srv.abort();
     }
 }

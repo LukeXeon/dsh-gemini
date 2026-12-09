@@ -34,6 +34,46 @@ extern "C" {
     fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32) -> i32;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenSessionState {
+    Active,
+    Locked,
+    DetachedFromConsole,
+}
+
+/// Inspects the macOS WindowServer GUI session via `CGSessionCopyCurrentDictionary()`.
+/// When the screen is locked or detached from the console, macOS degrades Accessibility IPC
+/// so AX queries silently return empty or stale UI trees.
+pub fn screen_session_state() -> ScreenSessionState {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+
+    let dict_ref = unsafe { CGSessionCopyCurrentDictionary() };
+    if dict_ref.is_null() {
+        return ScreenSessionState::DetachedFromConsole;
+    }
+    let dict: CFDictionary<CFString, CFType> =
+        unsafe { CFDictionary::wrap_under_create_rule(dict_ref) };
+    let locked = dict
+        .find(CFString::new("CGSSessionScreenIsLocked"))
+        .and_then(|v| v.downcast::<CFBoolean>().map(bool::from))
+        .unwrap_or(false);
+    if locked {
+        return ScreenSessionState::Locked;
+    }
+    let on_console = dict
+        .find(CFString::new("kCGSessionOnConsoleKey"))
+        .and_then(|v| v.downcast::<CFBoolean>().map(bool::from))
+        .unwrap_or(true);
+    if !on_console {
+        return ScreenSessionState::DetachedFromConsole;
+    }
+    ScreenSessionState::Active
 }
 
 /// Bottom-right 1px corner across all active displays (in global AX screen coordinates).

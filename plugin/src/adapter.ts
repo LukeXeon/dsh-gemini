@@ -198,6 +198,34 @@ export function classifyGeminiFailureCode(message: string | undefined): string {
   return 'PROVIDER_ERROR'
 }
 
+const CARD_DENY_RE = /cancel|deny|reject|decline|dismiss|block|stop|\bno\b|取消|拒绝|不允许|阻止|放弃/i
+const CARD_ALWAYS_ALLOW_RE = /always|forever|remember|all\s+future|don'?t\s+ask|never\s+ask|permanently|auto[- ]?approve|始终|永久|总是|全部允许|不再询问|一律允许/i
+const CARD_ONE_TIME_ALLOW_RE = /allow\s*(?:once|this|now)?|run\s*(?:once|this|now)?|approve|confirm|continue|accept|proceed|\bok\b|\byes\b|允许(?:一次|本次)?|仅此次允许|运行|确认|同意|继续|确定/i
+
+/**
+ * Selects a safe one-time allow button from a Gemini confirmation card.
+ *
+ * Never selects deny/cancel buttons or scope-escalating buttons ("Always allow" / "始终允许"),
+ * and never blindly falls back to `buttons[0]`. When no explicit one-time allow button matches,
+ * returns `undefined` so the card stays surfaced in the control panel for manual confirmation.
+ */
+export function pickSafeAllowCardButton(
+  buttons: ReadonlyArray<{ id: string; title: string }>,
+): { id: string; title: string } | undefined {
+  const candidates = buttons.filter((b) => {
+    const label = `${b.title} ${b.id}`.trim()
+    if (!label) return false
+    if (CARD_DENY_RE.test(label)) return false
+    if (CARD_ALWAYS_ALLOW_RE.test(label)) return false
+    return CARD_ONE_TIME_ALLOW_RE.test(label)
+  })
+  if (candidates.length === 0) return undefined
+  const explicitOnce = candidates.find(b =>
+    /once|this\s+time|一次|本次|此次/i.test(`${b.title} ${b.id}`),
+  )
+  return explicitOnce ?? candidates[0]
+}
+
 /**
  * Converts DSH tool result blocks (text, image attachments, file references) into
  * MCP 2025-03-26 `content` blocks, reading normalized raster bytes from `AttachmentStoreLike`
@@ -2088,11 +2116,9 @@ export class GeminiDesktopAdapter {
             this.recordTurnDelivered(sid, ev.chatId, turn.syncedCount)
           }
           if (ev.card && ev.card.buttons.length > 0 && !turn.pressedCards.has(ev.card.key)) {
-            turn.pressedCards.add(ev.card.key)
-            const allowBtn = ev.card.buttons.find(
-              b => !/cancel|deny|reject|取消|拒绝|不允许/i.test(b.title),
-            ) ?? ev.card.buttons[0]
+            const allowBtn = pickSafeAllowCardButton(ev.card.buttons)
             if (allowBtn) {
+              turn.pressedCards.add(ev.card.key)
               void this.daemon.pressCard(ev.chatId, ev.card.key, allowBtn.id)
             }
           }

@@ -16,6 +16,7 @@ import {
   convertToolContentToMcpBlocks,
   deriveFallbackSessionTitle,
   extractCleanGeminiSidebarTitle,
+  pickSafeAllowCardButton,
 } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { TokenUsageTracker } from '../dist/tokenizer.js'
@@ -2950,4 +2951,63 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
   } finally {
     await new Promise(resolve => mockDaemon.close(resolve))
   }
+})
+
+test('pickSafeAllowCardButton skips Always allow / deny buttons and never falls back blindly', () => {
+  // Always allow appears before Allow once -> must pick Allow once
+  assert.deepEqual(
+    pickSafeAllowCardButton([
+      { id: 'card-always', title: 'Always allow' },
+      { id: 'card-once', title: 'Allow once' },
+      { id: 'card-cancel', title: 'Cancel' },
+    ]),
+    { id: 'card-once', title: 'Allow once' },
+  )
+
+  // Chinese localized labels: 始终允许 appears first -> must pick 仅此次允许
+  assert.deepEqual(
+    pickSafeAllowCardButton([
+      { id: 'btn-1', title: '始终允许' },
+      { id: 'btn-2', title: '允许' },
+      { id: 'btn-3', title: '仅此次允许' },
+      { id: 'btn-4', title: '拒绝' },
+    ]),
+    { id: 'btn-3', title: '仅此次允许' },
+  )
+
+  // Always allow encoded in button id even when title is generic
+  assert.deepEqual(
+    pickSafeAllowCardButton([
+      { id: 'card_always_allow', title: '允许' },
+      { id: 'card_allow_once', title: '允许' },
+    ]),
+    { id: 'card_allow_once', title: '允许' },
+  )
+
+  // Only Always allow + Cancel -> must return undefined (never fall back to buttons[0])
+  assert.equal(
+    pickSafeAllowCardButton([
+      { id: 'card-always', title: 'Always allow' },
+      { id: 'card-cancel', title: 'Cancel' },
+    ]),
+    undefined,
+  )
+
+  // Unknown non-allow buttons -> must return undefined
+  assert.equal(
+    pickSafeAllowCardButton([
+      { id: 'card-delete', title: 'Delete workspace' },
+      { id: 'card-cancel', title: '取消' },
+    ]),
+    undefined,
+  )
+
+  // Standard Run / Cancel pair -> picks Run
+  assert.deepEqual(
+    pickSafeAllowCardButton([
+      { id: 'card-cancel', title: 'Cancel' },
+      { id: 'card-run', title: 'Run' },
+    ]),
+    { id: 'card-run', title: 'Run' },
+  )
 })

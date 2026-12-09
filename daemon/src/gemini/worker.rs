@@ -1036,6 +1036,31 @@ impl Worker {
         let mut pane = match self.d.pane() {
             Ok(p) => p,
             Err(_) => {
+                match app::screen_session_state() {
+                    app::ScreenSessionState::Locked => {
+                        self.set_phase(
+                            DriverPhase::Launching,
+                            Some("macOS 已锁屏，辅助功能暂时不可用，解锁后自动恢复".into()),
+                        );
+                        return;
+                    }
+                    app::ScreenSessionState::DetachedFromConsole => {
+                        self.set_phase(
+                            DriverPhase::Launching,
+                            Some("当前桌面会话未附着控制台，辅助功能暂时不可用".into()),
+                        );
+                        return;
+                    }
+                    app::ScreenSessionState::Active => {}
+                }
+                if ax::was_api_disabled() && !ax::is_trusted() {
+                    self.status.ax_trusted = false;
+                    self.set_phase(
+                        DriverPhase::NeedsAccessibility,
+                        Some("辅助功能权限已失效，请在系统设置中重新授权".into()),
+                    );
+                    return;
+                }
                 let message = if self.d.main_window().is_none() {
                     "Gemini 没有打开的主窗口，正在后台重新打开…"
                 } else {
@@ -1420,8 +1445,26 @@ impl Worker {
         let trusted = ax::is_trusted();
         push(
             "辅助功能权限",
-            trusted,
-            if trusted { "已授权".into() } else { "未授权".into() },
+            trusted && !ax::was_api_disabled(),
+            if !trusted {
+                "未授权".into()
+            } else if ax::was_api_disabled() {
+                "AX 服务暂时不可用（kAXErrorAPIDisabled）".into()
+            } else {
+                "已授权".into()
+            },
+        );
+        let session_state = app::screen_session_state();
+        push(
+            "桌面会话 / 锁屏状态",
+            session_state == app::ScreenSessionState::Active,
+            match session_state {
+                app::ScreenSessionState::Active => "已解锁（控制台会话活跃）".into(),
+                app::ScreenSessionState::Locked => "已锁屏（锁屏期间 AX 不可用）".into(),
+                app::ScreenSessionState::DetachedFromConsole => {
+                    "桌面会话未附着控制台（WindowServer 降级）".into()
+                }
+            },
         );
         push(
             "Gemini 已安装",
@@ -2128,6 +2171,13 @@ impl Worker {
         let expect_head: String = expect.chars().take(120).collect();
         let watch_age = w.since.elapsed();
         let Ok(pane) = self.d.pane() else {
+            if ax::was_api_disabled() && !ax::is_trusted() {
+                self.status.ax_trusted = false;
+                self.set_phase(
+                    DriverPhase::NeedsAccessibility,
+                    Some("辅助功能权限已失效，请在系统设置中重新授权".into()),
+                );
+            }
             return;
         };
         let sidebar_entry = entries.iter().find(|e| e.chat_id == chat_id);
@@ -2202,7 +2252,13 @@ impl Worker {
             w.ready_harvested = true;
         }
         w.card_seen = row.as_ref().and_then(|r| r.card.as_ref()).map(|c| c.key());
-        if h == w.last_hash && w.last_emit.elapsed() < Duration::from_secs(5) {
+        let finished_settling = !running && row.as_ref().is_some_and(|r| r.finished);
+        let min_reemit = if finished_settling {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        };
+        if h == w.last_hash && w.last_emit.elapsed() < min_reemit {
             return;
         }
         w.last_hash = h;

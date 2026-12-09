@@ -1,5 +1,6 @@
 //! Operations on the Gemini UI. Everything here is synchronous and runs on the driver thread.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,12 +19,16 @@ use super::virtual_display::VirtualDisplayHandle;
 use crate::types::{QuotaDetails, SendTurnOutcome};
 
 const MAX_MODEL_CYCLE_STEPS: usize = 32;
+/// Short-lived sidebar snapshot cache to avoid redundant full AX outline walks across tight
+/// worker ticks and nested `selected_chat()` checks, while still keeping badges fresh.
+const SIDEBAR_CACHE_TTL: Duration = Duration::from_millis(400);
 
 pub struct Driver {
     pub app_path: Option<PathBuf>,
     pub sel: Option<Selectors>,
     pid: Option<i32>,
     app_el: Option<El>,
+    sidebar_cache: RefCell<Option<(Instant, Vec<SidebarEntry>)>>,
 }
 
 fn sleep_ms(ms: u64) {
@@ -81,7 +86,17 @@ fn image_uti(path: &Path) -> &'static str {
 
 impl Driver {
     pub fn new() -> Driver {
-        Driver { app_path: app::app_path(), sel: None, pid: None, app_el: None }
+        Driver {
+            app_path: app::app_path(),
+            sel: None,
+            pid: None,
+            app_el: None,
+            sidebar_cache: RefCell::new(None),
+        }
+    }
+
+    pub fn invalidate_sidebar_cache(&self) {
+        *self.sidebar_cache.borrow_mut() = None;
     }
 
     pub fn sel(&self) -> Result<&Selectors> {
@@ -95,12 +110,14 @@ impl Driver {
                 if self.pid != Some(pid) {
                     self.pid = Some(pid);
                     self.app_el = Some(El::app(pid));
+                    self.invalidate_sidebar_cache();
                 }
                 true
             }
             None => {
                 self.pid = None;
                 self.app_el = None;
+                self.invalidate_sidebar_cache();
                 false
             }
         }
@@ -246,18 +263,36 @@ impl Driver {
         Some((w, outline, full))
     }
 
-    pub fn sidebar(&self) -> Vec<SidebarEntry> {
+    /// Always walks the live sidebar AX outline and refreshes the short-TTL cache.
+    pub fn sidebar_fresh(&self) -> Vec<SidebarEntry> {
         let Some(sel) = self.sel.as_ref() else {
             return vec![];
         };
         let Some((_, _, full)) = self.sidebar_outline_tree() else {
             return vec![];
         };
-        ui::parse_sidebar(sel, &full)
+        let entries = ui::parse_sidebar(sel, &full);
+        if !entries.is_empty() {
+            *self.sidebar_cache.borrow_mut() = Some((Instant::now(), entries.clone()));
+        }
+        entries
+    }
+
+    pub fn sidebar(&self) -> Vec<SidebarEntry> {
+        if let Some((at, ref entries)) = *self.sidebar_cache.borrow() {
+            if at.elapsed() < SIDEBAR_CACHE_TTL {
+                return entries.clone();
+            }
+        }
+        self.sidebar_fresh()
     }
 
     pub fn selected_chat(&self) -> Option<String> {
         self.sidebar().into_iter().find(|e| e.selected).map(|e| e.chat_id)
+    }
+
+    fn selected_chat_fresh(&self) -> Option<String> {
+        self.sidebar_fresh().into_iter().find(|e| e.selected).map(|e| e.chat_id)
     }
 
     pub fn transcript_from(&self, pane: &ChatPane, n: usize) -> Result<Vec<Row>> {
@@ -653,8 +688,9 @@ impl Driver {
                 stopped: true,
             });
         }
-        let before: HashSet<String> = self.sidebar().into_iter().map(|e| e.chat_id).collect();
+        let before: HashSet<String> = self.sidebar_fresh().into_iter().map(|e| e.chat_id).collect();
         self.press_new_chat()?;
+        self.invalidate_sidebar_cache();
         if cancel.load(Ordering::Acquire) {
             return Ok(SendTurnOutcome {
                 submitted: false,
@@ -690,7 +726,7 @@ impl Driver {
         }
 
         let find_new_chat_id = || -> Option<String> {
-            let entries = self.sidebar();
+            let entries = self.sidebar_fresh();
             entries
                 .iter()
                 .find(|e| e.selected && !before.contains(&e.chat_id))
@@ -763,7 +799,7 @@ impl Driver {
             if let Some(btn) = full.by_id(&id) {
                 if btn.el.press().is_ok() {
                     switched = wait_for(Duration::from_millis(260), Duration::from_millis(45), || {
-                        (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
+                        (self.selected_chat_fresh().as_deref() == Some(chat_id)).then_some(())
                     })
                     .is_some();
                 }
@@ -786,7 +822,7 @@ impl Driver {
                     }
                     let _ = btn.el.press();
                     switched = wait_for(Duration::from_millis(320), Duration::from_millis(50), || {
-                        (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
+                        (self.selected_chat_fresh().as_deref() == Some(chat_id)).then_some(())
                     })
                     .is_some();
                 }
@@ -800,10 +836,11 @@ impl Driver {
         if !switched {
             wait_for(Duration::from_secs(8), Duration::from_millis(120), || {
                 focus.restore_if_stolen();
-                (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
+                (self.selected_chat_fresh().as_deref() == Some(chat_id)).then_some(())
             })
             .ok_or_else(|| anyhow!("无法在 Gemini 中打开对话 {chat_id}"))?;
         }
+        self.invalidate_sidebar_cache();
         // Let the transcript render.
         sleep_ms(250);
         Ok(())
@@ -1133,9 +1170,10 @@ impl Driver {
         })
         .ok_or_else(|| anyhow!("没有出现删除确认框"))?;
         confirm.press().map_err(|e| anyhow!("确认删除失败（AX 错误 {e}）"))?;
+        self.invalidate_sidebar_cache();
         focus.restore_if_stolen();
         wait_for(Duration::from_secs(4), Duration::from_millis(150), || {
-            (!self.sidebar().iter().any(|e| e.chat_id == chat_id)).then_some(())
+            (!self.sidebar_fresh().iter().any(|e| e.chat_id == chat_id)).then_some(())
         })
         .ok_or_else(|| anyhow!("删除后对话仍在侧栏中"))
     }

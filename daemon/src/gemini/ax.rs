@@ -9,6 +9,34 @@ use std::time::{Duration, Instant};
 const DEFAULT_AX_TIMEOUT_SECS: f32 = 1.5;
 const DEFAULT_TREE_DEADLINE: Duration = Duration::from_millis(3500);
 
+static LAST_API_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns true if a recent AX IPC call returned `kAXErrorAPIDisabled` (-25211),
+/// indicating Accessibility permission was revoked or the Accessibility server is unavailable.
+pub fn was_api_disabled() -> bool {
+    LAST_API_DISABLED.load(Ordering::Acquire)
+}
+
+/// Only `kAXErrorCannotComplete` (-25204) is a transient IPC / layout-in-progress error worth
+/// retrying. Missing attributes (`kAXErrorAttributeUnsupported` / `kAXErrorNoValue`) must NOT
+/// be retried.
+pub fn is_transient_ax_error(err: AXError) -> bool {
+    err == kAXErrorCannotComplete
+}
+
+pub fn is_api_disabled_error(err: AXError) -> bool {
+    err == kAXErrorAPIDisabled
+}
+
+#[inline]
+fn record_ax_error(err: AXError) {
+    if err == kAXErrorSuccess {
+        LAST_API_DISABLED.store(false, Ordering::Release);
+    } else if is_api_disabled_error(err) {
+        LAST_API_DISABLED.store(true, Ordering::Release);
+    }
+}
+
 use accessibility_sys::*;
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFGetTypeID, CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
@@ -234,14 +262,27 @@ impl El {
         El(e)
     }
 
-    fn copy_attr(&self, name: &str) -> Option<CFType> {
+    fn copy_attr_with_retry(&self, name: &str, max_retries: usize) -> Option<CFType> {
         let n = cfstr(name);
-        let mut v: CFTypeRef = ptr::null();
-        let err = unsafe { AXUIElementCopyAttributeValue(self.0, n.as_concrete_TypeRef(), &mut v) };
-        if err != kAXErrorSuccess || v.is_null() {
+        for attempt in 0..=max_retries {
+            let mut v: CFTypeRef = ptr::null();
+            let err =
+                unsafe { AXUIElementCopyAttributeValue(self.0, n.as_concrete_TypeRef(), &mut v) };
+            record_ax_error(err);
+            if err == kAXErrorSuccess && !v.is_null() {
+                return Some(unsafe { CFType::wrap_under_create_rule(v) });
+            }
+            if is_transient_ax_error(err) && attempt < max_retries {
+                std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
+                continue;
+            }
             return None;
         }
-        Some(unsafe { CFType::wrap_under_create_rule(v) })
+        None
+    }
+
+    fn copy_attr(&self, name: &str) -> Option<CFType> {
+        self.copy_attr_with_retry(name, 0)
     }
 
     pub fn str_attr(&self, name: &str) -> Option<String> {
@@ -310,7 +351,10 @@ impl El {
     }
 
     pub fn windows(&self) -> Vec<El> {
-        self.els_attr("AXWindows")
+        let Some(v) = self.copy_attr_with_retry("AXWindows", 2) else {
+            return vec![];
+        };
+        els_from_array(&v)
     }
 
     pub fn parent(&self) -> Option<El> {
@@ -322,7 +366,22 @@ impl El {
         let names: Vec<CFString> = BATCH.iter().map(|s| cfstr(s)).collect();
         let arr = CFArray::from_CFTypes(&names);
         let mut out: CFArrayRef = ptr::null();
-        let err = unsafe { AXUIElementCopyMultipleAttributeValues(self.0, arr.as_concrete_TypeRef(), 0, &mut out) };
+        let mut err = unsafe {
+            AXUIElementCopyMultipleAttributeValues(self.0, arr.as_concrete_TypeRef(), 0, &mut out)
+        };
+        if is_transient_ax_error(err) {
+            std::thread::sleep(Duration::from_millis(40));
+            out = ptr::null();
+            err = unsafe {
+                AXUIElementCopyMultipleAttributeValues(
+                    self.0,
+                    arr.as_concrete_TypeRef(),
+                    0,
+                    &mut out,
+                )
+            };
+        }
+        record_ax_error(err);
         let mut node = Node { enabled: true, ..Default::default() };
         let mut kids = Vec::new();
         if err != kAXErrorSuccess || out.is_null() {
@@ -593,4 +652,25 @@ fn els_from_array(v: &CFType) -> Vec<El> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_transient_and_api_disabled_ax_errors() {
+        assert!(is_transient_ax_error(kAXErrorCannotComplete));
+        assert!(!is_transient_ax_error(kAXErrorAttributeUnsupported));
+        assert!(!is_transient_ax_error(kAXErrorNoValue));
+        assert!(!is_transient_ax_error(kAXErrorSuccess));
+
+        assert!(is_api_disabled_error(kAXErrorAPIDisabled));
+        assert!(!is_api_disabled_error(kAXErrorCannotComplete));
+
+        record_ax_error(kAXErrorAPIDisabled);
+        assert!(was_api_disabled());
+        record_ax_error(kAXErrorSuccess);
+        assert!(!was_api_disabled());
+    }
 }
