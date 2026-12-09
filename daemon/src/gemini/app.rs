@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -62,39 +63,117 @@ fn is_near_corner(pos: (f64, f64), corner: (f64, f64)) -> bool {
     (pos.0 - corner.0).abs() <= 48.0 && (pos.1 - corner.1).abs() <= 48.0
 }
 
-fn is_settings_window_node(n: &super::ax::Node) -> bool {
+pub fn is_auxiliary_window_node(n: &super::ax::Node) -> bool {
     let t = n.title.trim();
-    let id = n.id.trim();
-    t.eq_ignore_ascii_case("settings")
-        || t.eq_ignore_ascii_case("usage limits")
-        || matches!(t, "设置" | "設定" | "用量限额" | "用量限制")
-        || id.contains("Settings")
-        || id.contains("settings")
+    let tl = t.to_ascii_lowercase();
+    let idl = n.id.trim().to_ascii_lowercase();
+    tl == "settings"
+        || tl == "usage limits"
+        || tl.contains("mini chat")
+        || tl.contains("minichat")
+        || tl == "gemini onboarding"
+        || tl == "gemini installer"
+        || matches!(
+            t,
+            "设置"
+                | "設定"
+                | "用量限额"
+                | "用量限制"
+                | "Gemini 设置"
+                | "Gemini 設定"
+                | "Gemini 新用户引导"
+                | "Gemini 的声音"
+        )
+        || t.contains("迷你对话")
+        || t.contains("迷你對話")
+        || idl.contains("settings")
+        || idl.contains("minichat")
+}
+
+pub fn is_canonical_omnichat_title(title: &str) -> bool {
+    let t = title.trim();
+    t == "Gemini" || t.starts_with("Gemini - ") || t.starts_with("Gemini — ")
+}
+
+fn looks_like_settings_tree(win: &El) -> bool {
+    let mut budget = 80;
+    let shallow = win.tree(5, &mut budget, &|_| false);
+    shallow
+        .find(&|sn| {
+            sn.id == super::ui::ids::SETTINGS_SIDEBAR_LIST
+                || sn.id == super::ui::ids::SETTINGS_SEARCH_FIELD
+                || sn.id == super::ui::ids::USAGE_LIMITS_NAV
+        })
+        .is_some()
+}
+
+pub fn primary_window_for_app(app: &El) -> Option<El> {
+    let mut prefix_fallback = None;
+    let mut untitled_candidates = Vec::new();
+    for w in app.windows() {
+        let n = w.node();
+        if n.subrole != "AXStandardWindow" || is_auxiliary_window_node(&n) {
+            continue;
+        }
+        if is_canonical_omnichat_title(&n.title) {
+            return Some(w);
+        }
+        if prefix_fallback.is_none() && n.title.trim().starts_with("Gemini") {
+            prefix_fallback = Some(w);
+            continue;
+        }
+        untitled_candidates.push(w);
+    }
+    if prefix_fallback.is_some() {
+        return prefix_fallback;
+    }
+    untitled_candidates
+        .into_iter()
+        .find(|w| !looks_like_settings_tree(w))
 }
 
 fn primary_window(pid: i32) -> Option<El> {
-    let app = El::app(pid);
-    let mut fallback = None;
-    for w in app.windows() {
-        let n = w.node();
-        if n.subrole == "AXStandardWindow" && n.title.starts_with("Gemini") && !is_settings_window_node(&n) {
-            return Some(w);
-        }
-        if fallback.is_none() && n.subrole == "AXStandardWindow" && !is_settings_window_node(&n) {
-            fallback = Some(w);
-        }
-    }
-    fallback
+    primary_window_for_app(&El::app(pid))
 }
 
-/// Move Gemini's main window onto the virtual display (keeping the window visible so SwiftUI
-/// rendering, AXShowMenu context menus, and confirmation dialogs all work natively without
-/// ever touching the user's physical displays).
+fn maybe_save_physical_window_pos(
+    saved_pos: &Mutex<Option<(f64, f64)>>,
+    cur: (f64, f64),
+    vbounds: Option<super::virtual_display::DisplayRect>,
+    corner: (f64, f64),
+) {
+    let on_vdisp = vbounds.map(|b| b.contains_point(cur.0, cur.1)).unwrap_or(false);
+    if on_vdisp || is_near_corner(cur, corner) {
+        return;
+    }
+    let mut slot = saved_pos.lock();
+    // Only record the user's physical window position when none is currently saved (initial hide
+    // or right after `restore_to_primary_display` took `saved_pos`), so transient main-display
+    // jumps triggered by Gemini's internal `makeKeyAndOrderFront` never overwrite `saved_pos`.
+    if slot.is_none() {
+        *slot = Some(cur);
+    }
+}
+
+static PARK_LOCK: Mutex<()> = Mutex::new(());
+type SavedPosSlot = Arc<Mutex<Option<(f64, f64)>>>;
+static BACKGROUND_PARK_CTX: Mutex<Option<(VirtualDisplayHandle, SavedPosSlot)>> =
+    Mutex::new(None);
+
+pub fn set_background_park_context(vdisp: VirtualDisplayHandle, saved_pos: SavedPosSlot) {
+    *BACKGROUND_PARK_CTX.lock() = Some((vdisp, saved_pos));
+}
+
+/// Move Gemini's main window (and any auxiliary windows) onto the virtual display, keeping the
+/// window visible so SwiftUI rendering, AXShowMenu context menus, and confirmation dialogs all
+/// work natively without ever touching the user's physical displays.
 pub fn park_on_virtual_display(
     vdisp: &VirtualDisplayHandle,
     saved_pos: &Mutex<Option<(f64, f64)>>,
 ) -> bool {
-    let focus = FocusPreserver::capture_guarded();
+    let _park_guard = PARK_LOCK.lock();
+    let focus = FocusPreserver::capture_focus_only(is_background_guard_active());
+    vdisp.ensure_cursor_safe();
     let Some(bounds) = vdisp.bounds() else {
         return false;
     };
@@ -105,35 +184,52 @@ pub fn park_on_virtual_display(
     let corner = offscreen_corner();
 
     let place_windows = || -> bool {
-        // Keep any auxiliary standard window (e.g. persistent SettingsWindow) parked on the virtual display too.
+        let main_w = primary_window_for_app(&app_el);
+        // Keep every auxiliary standard/floating window (e.g. SettingsWindow on any tab,
+        // MinichatWindow, Onboarding/Login windows) parked on the virtual display too.
         for aux in app_el.windows() {
-            let n = aux.node();
-            if n.subrole == "AXStandardWindow" && is_settings_window_node(&n) {
+            if main_w.as_ref() == Some(&aux) {
+                continue;
+            }
+            let subrole = aux.str_attr("AXSubrole").unwrap_or_default();
+            if subrole == "AXStandardWindow"
+                || (!is_menu_interaction_in_flight() && subrole == "AXFloatingWindow")
+            {
                 park_auxiliary_window(&aux, Some(vdisp));
             }
         }
 
-        let Some(w) = primary_window(p) else {
+        let Some(w) = main_w else {
             return false;
         };
         let cur_pos = w.point_attr("AXPosition");
         let cur_size = w.size_attr("AXSize");
         if let Some(cur) = cur_pos {
-            if !bounds.contains_point(cur.0, cur.1) && !is_near_corner(cur, corner) {
-                *saved_pos.lock() = Some(cur);
-            }
+            maybe_save_physical_window_pos(saved_pos, cur, Some(bounds), corner);
+        }
+        let already_parked = cur_pos
+            .map(|(cx, cy)| bounds.contains_point(cx, cy))
+            .unwrap_or(false)
+            && cur_size
+                .map(|(cw, ch)| cw >= 800.0 && cw <= bounds.w && ch >= 600.0 && ch <= bounds.h)
+                .unwrap_or(false);
+        if already_parked {
+            return true;
         }
         if let Some((tx, ty, tw, th)) = vdisp.target_window_frame(cur_size) {
+            let needs_move = cur_pos
+                .map(|(cx, cy)| (cx - tx).abs() > 2.0 || (cy - ty).abs() > 2.0)
+                .unwrap_or(true);
+            // Move onto the virtual display BEFORE resizing so no intermediate resized frame is
+            // ever composited on the user's primary display.
+            if needs_move {
+                let _ = w.set_point("AXPosition", tx, ty);
+            }
             let needs_resize = cur_size
                 .map(|(cw, ch)| (cw - tw).abs() > 2.0 || (ch - th).abs() > 2.0)
                 .unwrap_or(true);
             if needs_resize {
                 let _ = w.set_size("AXSize", tw, th);
-            }
-            let needs_move = cur_pos
-                .map(|(cx, cy)| (cx - tx).abs() > 2.0 || (cy - ty).abs() > 2.0)
-                .unwrap_or(true);
-            if needs_move {
                 let _ = w.set_point("AXPosition", tx, ty);
             }
             return true;
@@ -182,7 +278,8 @@ pub fn park_auxiliary_window(win: &El, vdisp: Option<&VirtualDisplayHandle>) {
     let _ = win.set_point("AXPosition", corner.0, corner.1);
 }
 
-/// Returns true if Gemini's main window is currently positioned inside the virtual display.
+/// Returns true if Gemini's main window (and every auxiliary standard window) is currently
+/// positioned inside the virtual display.
 pub fn is_on_virtual_display(vdisp: &VirtualDisplayHandle) -> bool {
     let Some(bounds) = vdisp.bounds() else {
         return false;
@@ -190,22 +287,50 @@ pub fn is_on_virtual_display(vdisp: &VirtualDisplayHandle) -> bool {
     let Some(p) = pid() else {
         return false;
     };
-    let Some(w) = primary_window(p) else {
+    let app_el = El::app(p);
+    let Some(main_w) = primary_window_for_app(&app_el) else {
         return false;
     };
-    w.point_attr("AXPosition")
+    let main_ok = main_w
+        .point_attr("AXPosition")
         .map(|(x, y)| bounds.contains_point(x, y))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !main_ok {
+        return false;
+    }
+    for aux in app_el.windows() {
+        if aux == main_w {
+            continue;
+        }
+        if aux.str_attr("AXSubrole").as_deref() == Some("AXStandardWindow") {
+            let aux_ok = aux
+                .point_attr("AXPosition")
+                .map(|(x, y)| bounds.contains_point(x, y))
+                .unwrap_or(true);
+            if !aux_ok {
+                return false;
+            }
+        }
+    }
+    true
 }
 
-/// Restore Gemini's main window from the virtual display or 1px corner back to the user's
-/// primary physical display.
+/// Restore Gemini's main window (or sign-in window) from the virtual display or 1px corner back to
+/// the user's primary physical display.
 pub fn restore_to_primary_display(
     vdisp: Option<&VirtualDisplayHandle>,
     saved_pos: &Mutex<Option<(f64, f64)>>,
 ) {
     let Some(p) = pid() else { return };
-    let Some(w) = primary_window(p) else { return };
+    let app_el = El::app(p);
+    let Some(w) = primary_window_for_app(&app_el).or_else(|| {
+        app_el
+            .windows()
+            .into_iter()
+            .find(|win| win.str_attr("AXSubrole").as_deref() == Some("AXStandardWindow"))
+    }) else {
+        return;
+    };
     let corner = offscreen_corner();
     let vbounds = vdisp.and_then(|v| v.bounds());
     let cur = w.point_attr("AXPosition");
@@ -231,9 +356,7 @@ pub fn park_and_hide(saved_pos: &Mutex<Option<(f64, f64)>>) -> bool {
         if let Some(w) = primary_window(p) {
             let corner = offscreen_corner();
             if let Some(cur) = w.point_attr("AXPosition") {
-                if !is_near_corner(cur, corner) {
-                    *saved_pos.lock() = Some(cur);
-                }
+                maybe_save_physical_window_pos(saved_pos, cur, None, corner);
             }
             let _ = w.set_point("AXPosition", corner.0, corner.1);
         }
@@ -490,10 +613,38 @@ pub fn restore_focus_if_gemini_active(preferred_pid: Option<i32>) -> bool {
     force_restore_focus(preferred_pid)
 }
 
+/// Enforce both foreground focus restoration AND virtual-display window parking while background
+/// isolation is active. Catches `OmnichatWindow.makeKeyAndOrderFront` self-relocations onto the
+/// user's mouse screen even when `-g` suppressed app-level foreground activation.
+pub fn enforce_background_isolation(preferred_pid: Option<i32>) -> bool {
+    if !is_background_guard_active() || is_menu_interaction_in_flight() {
+        return false;
+    }
+    let mut acted = restore_focus_if_gemini_active(preferred_pid);
+    let ctx = BACKGROUND_PARK_CTX.lock().clone();
+    if let Some((vd, saved_pos)) = ctx {
+        if vd.is_active() {
+            if !is_on_virtual_display(&vd) {
+                park_on_virtual_display(&vd, &saved_pos);
+                acted = true;
+            }
+        } else if !is_hidden() {
+            park_and_hide(&saved_pos);
+            acted = true;
+        }
+    }
+    if acted {
+        let _ = restore_focus_if_gemini_active(preferred_pid);
+    }
+    acted
+}
+
 /// RAII guard that snapshots the user's active application before a sensitive background
-/// operation and immediately restores focus if Gemini.app self-activates during the call.
+/// operation and immediately restores focus (and virtual-display window parking) if Gemini.app
+/// self-activates or relocates `OmnichatWindow` onto the mouse screen during the call.
 pub struct FocusPreserver {
     enabled: bool,
+    guard_windows: bool,
     prev_pid: Option<i32>,
 }
 
@@ -504,34 +655,71 @@ impl FocusPreserver {
         } else {
             None
         };
-        Self { enabled, prev_pid }
+        Self {
+            enabled,
+            guard_windows: true,
+            prev_pid,
+        }
     }
 
-    /// Capture focus protection only while background virtual-display/hiding isolation is active.
+    fn capture_focus_only(enabled: bool) -> Self {
+        let prev_pid = if enabled {
+            record_frontmost_non_gemini()
+        } else {
+            None
+        };
+        Self {
+            enabled,
+            guard_windows: false,
+            prev_pid,
+        }
+    }
+
+    /// Capture focus & window-parking protection only while background isolation is active.
     pub fn capture_guarded() -> Self {
         Self::capture(is_background_guard_active())
     }
 
-    pub fn restore_if_stolen(&self) {
-        if self.enabled {
-            let _ = restore_focus_if_gemini_active(self.prev_pid);
+    fn step_enforce(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.guard_windows {
+            enforce_background_isolation(self.prev_pid)
+        } else {
+            restore_focus_if_gemini_active(self.prev_pid)
         }
     }
 
+    pub fn restore_if_stolen(&self) {
+        let _ = self.step_enforce();
+    }
+
     /// Poll briefly after an asynchronous cross-process operation (e.g. URL scheme open,
-    /// new window open, or virtual-display click) to catch delayed AppKit self-activation.
+    /// `AXFocused` fallback, new window open, or virtual-display click) to catch delayed AppKit
+    /// self-activation AND `OmnichatWindow.makeKeyAndOrderFront` mouse-screen jumps.
     pub fn restore_settled(&self, window: Duration) {
         if !self.enabled {
             return;
         }
         let start = Instant::now();
+        let mut saw_intervention = false;
+        let mut clean_streak = 0u8;
         loop {
-            if restore_focus_if_gemini_active(self.prev_pid) {
-                std::thread::sleep(Duration::from_millis(16));
-                let _ = restore_focus_if_gemini_active(self.prev_pid);
-                return;
+            if self.step_enforce() {
+                saw_intervention = true;
+                clean_streak = 0;
+            } else if saw_intervention {
+                clean_streak = clean_streak.saturating_add(1);
+                if clean_streak >= 2 {
+                    return;
+                }
             }
             if start.elapsed() >= window {
+                if saw_intervention && clean_streak == 0 {
+                    std::thread::sleep(Duration::from_millis(16));
+                    let _ = self.step_enforce();
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(12));
@@ -668,8 +856,9 @@ pub fn open_url_background(url: &str) -> Result<(), String> {
         .status()
         .map_err(|e| format!("open 失败：{e}"))?;
     // `open -g googlegemini://...` dispatches an AppleEvent asynchronously to the running
-    // Gemini.app process, whose URL handler may activate its window tens of milliseconds later.
-    focus.restore_settled(Duration::from_millis(120));
+    // Gemini.app process, whose URL handler calls `OmnichatWindow.makeKeyAndOrderFront` and can
+    // relocate the window onto the mouse screen tens of milliseconds later.
+    focus.restore_settled(Duration::from_millis(180));
     if st.success() {
         Ok(())
     } else {
@@ -782,5 +971,56 @@ mod tests {
         assert!(!is_eligible_front_pid(999, Some(999), 500, true));
         // Normal user app is always eligible.
         assert!(is_eligible_front_pid(321, Some(999), 500, false));
+    }
+
+    #[test]
+    fn canonical_omnichat_and_auxiliary_window_classification_rejects_false_positives() {
+        let mk = |title: &str, id: &str| super::super::ax::Node {
+            role: "AXWindow".into(),
+            subrole: "AXStandardWindow".into(),
+            title: title.into(),
+            id: id.into(),
+            ..Default::default()
+        };
+
+        assert!(is_canonical_omnichat_title("Gemini"));
+        assert!(is_canonical_omnichat_title("Gemini - 新对话"));
+        assert!(!is_canonical_omnichat_title("Gemini 迷你对话"));
+        assert!(!is_canonical_omnichat_title("Gemini 设置"));
+        assert!(!is_canonical_omnichat_title("Gemini 的声音"));
+
+        assert!(!is_auxiliary_window_node(&mk("Gemini", "")));
+        assert!(!is_auxiliary_window_node(&mk("Gemini - 代码重构", "")));
+        assert!(is_auxiliary_window_node(&mk("设置", "")));
+        assert!(is_auxiliary_window_node(&mk("用量限额", "")));
+        assert!(is_auxiliary_window_node(&mk("Gemini 迷你对话", "")));
+        assert!(is_auxiliary_window_node(&mk("Gemini Mini Chat", "")));
+        assert!(is_auxiliary_window_node(&mk("Gemini 设置", "")));
+        assert!(is_auxiliary_window_node(&mk("Gemini 的声音", "")));
+    }
+
+    #[test]
+    fn saved_window_pos_locks_first_physical_coords_until_explicit_restore() {
+        let saved = Mutex::new(None);
+        let vbounds = Some(super::super::virtual_display::DisplayRect {
+            x: 1512.0,
+            y: 981.0,
+            w: 1440.0,
+            h: 900.0,
+        });
+        let corner = (2951.0, 1880.0);
+
+        // Initial user main-screen position is captured.
+        maybe_save_physical_window_pos(&saved, (240.0, 120.0), vbounds, corner);
+        assert_eq!(*saved.lock(), Some((240.0, 120.0)));
+
+        // Transient background `makeKeyAndOrderFront` jump to `(107, 191)` must NOT overwrite it.
+        maybe_save_physical_window_pos(&saved, (107.0, 191.0), vbounds, corner);
+        assert_eq!(*saved.lock(), Some((240.0, 120.0)));
+
+        // Once explicitly shown (`take()`), the user's new position on next hide IS captured.
+        let _ = saved.lock().take();
+        maybe_save_physical_window_pos(&saved, (360.0, 180.0), vbounds, corner);
+        assert_eq!(*saved.lock(), Some((360.0, 180.0)));
     }
 }

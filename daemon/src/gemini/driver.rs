@@ -48,6 +48,28 @@ fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn composer_text_matches(cur: &str, want_norm: &str) -> bool {
+    let cur_norm = norm(cur);
+    if cur_norm == want_norm {
+        return true;
+    }
+    if want_norm.is_empty() || cur_norm.is_empty() {
+        return false;
+    }
+    let want_chars = want_norm.chars().count();
+    let cur_chars = cur_norm.chars().count();
+    let tol = (want_chars / 50).max(4);
+    if cur_chars < want_chars.saturating_sub(tol) {
+        return false;
+    }
+    if want_chars > 32 {
+        let prefix: String = want_norm.chars().take(24).collect();
+        cur_norm.starts_with(&prefix)
+    } else {
+        true
+    }
+}
+
 fn image_uti(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
         "jpg" | "jpeg" => "public.jpeg",
@@ -112,20 +134,39 @@ impl Driver {
 
     pub fn main_window(&self) -> Option<El> {
         let app = self.app_el.as_ref()?;
-        let wins = app.windows();
-        let mut fallback = None;
-        for w in wins {
+        let mut prefix_fallback = None;
+        let mut untitled = Vec::new();
+        for w in app.windows() {
             let n = w.node();
-            let t = n.title.trim();
-            let is_settings = self.is_settings_win_node(&n);
-            if n.subrole == "AXStandardWindow" && t.starts_with("Gemini") && !is_settings {
+            if n.subrole != "AXStandardWindow"
+                || self.is_settings_win_node(&n)
+                || app::is_auxiliary_window_node(&n)
+            {
+                continue;
+            }
+            if app::is_canonical_omnichat_title(&n.title) {
                 return Some(w);
             }
-            if fallback.is_none() && n.subrole == "AXStandardWindow" && !is_settings {
-                fallback = Some(w);
+            if prefix_fallback.is_none() && n.title.trim().starts_with("Gemini") {
+                prefix_fallback = Some(w);
+                continue;
             }
+            untitled.push(w);
         }
-        fallback
+        if prefix_fallback.is_some() {
+            return prefix_fallback;
+        }
+        untitled.into_iter().find(|w| {
+            let mut budget = 80;
+            let shallow = w.tree(5, &mut budget, &|_| false);
+            shallow
+                .find(&|sn| {
+                    sn.id == ids::SETTINGS_SIDEBAR_LIST
+                        || sn.id == ids::SETTINGS_SEARCH_FIELD
+                        || sn.id == ids::USAGE_LIMITS_NAV
+                })
+                .is_none()
+        })
     }
 
     /// Identify the UI language. Prefers the system preference, verified against the live menu bar.
@@ -428,13 +469,12 @@ impl Driver {
             pb.setData_forType(Some(&ns_data), &ns_type);
             expected_change_count = pb.changeCount();
             let _ = input.set_bool("AXFocused", true);
-            focus.restore_if_stolen();
-            sleep_ms(60);
+            focus.restore_settled(Duration::from_millis(60));
             if let Err(e) = paste_item.press() {
                 log::warn!("粘贴图片到 Gemini 失败（AX 错误 {e}）：{}", path.display());
             } else {
-                focus.restore_settled(Duration::from_millis(60));
-                sleep_ms(290);
+                focus.restore_settled(Duration::from_millis(75));
+                sleep_ms(275);
             }
         }
 
@@ -516,10 +556,11 @@ impl Driver {
             }
         }
         // Avoid setting `AXFocused = true` for plain-text background sends so AppKit/IME never
-        // nudges foreground focus; fall back to `AXFocused` only if direct `AXValue` assignment needs it.
+        // nudges foreground focus or triggers `OmnichatWindow.makeKeyAndOrderFront`; fall back to
+        // `AXFocused` only if direct `AXValue` assignment genuinely failed.
         if input.set_str("AXValue", text).is_err() {
             let _ = input.set_bool("AXFocused", true);
-            focus.restore_if_stolen();
+            focus.restore_settled(Duration::from_millis(75));
             input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
         }
         if cancel.load(Ordering::Acquire) {
@@ -527,12 +568,9 @@ impl Driver {
             return Ok(false);
         }
         let want = norm(text);
-        let min_chars = want.chars().count().saturating_sub(4);
         let matches_want = || -> Option<()> {
             let cur = input.str_attr("AXValue")?;
-            let cur_norm = norm(&cur);
-            (cur_norm == want || (!want.is_empty() && !cur_norm.is_empty() && cur_norm.chars().count() >= min_chars))
-                .then_some(())
+            composer_text_matches(&cur, &want).then_some(())
         };
         // Give SwiftUI's text binding up to 650ms to digest large DSH prompts before falling back to `AXFocused`.
         if wait_for(Duration::from_millis(650), Duration::from_millis(50), matches_want).is_none() {
@@ -541,12 +579,13 @@ impl Driver {
                 return Ok(false);
             }
             let _ = input.set_bool("AXFocused", true);
-            focus.restore_if_stolen();
+            focus.restore_settled(Duration::from_millis(75));
             let _ = input.set_str("AXValue", text);
             wait_for(Duration::from_secs(3), Duration::from_millis(60), || {
                 if cancel.load(Ordering::Acquire) {
                     return Some(());
                 }
+                focus.restore_if_stolen();
                 matches_want()
             })
             .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
@@ -716,26 +755,55 @@ impl Driver {
         if self.selected_chat().as_deref() == Some(chat_id) {
             return Ok(());
         }
-        // Clicking the sidebar row via pure AX is fastest and never triggers URL-handler activation.
-        let mut opened = false;
+        // Clicking the sidebar row via pure AX is fastest and never triggers URL-handler
+        // `OmnichatWindow.makeKeyAndOrderFront` mouse-screen relocation.
+        let mut switched = false;
         if let Some((_, _, full)) = self.sidebar_outline_tree() {
             let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
             if let Some(btn) = full.by_id(&id) {
-                opened = btn.el.press().is_ok();
-                if !opened {
+                if btn.el.press().is_ok() {
+                    switched = wait_for(Duration::from_millis(260), Duration::from_millis(45), || {
+                        (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
+                    })
+                    .is_some();
+                }
+                if !switched {
                     let _ = btn.el.perform("AXScrollToVisible");
-                    opened = btn.el.press().is_ok();
+                    let mut cur = btn.el.parent();
+                    for _ in 0..6 {
+                        let Some(p) = cur else { break };
+                        let role = p.str_attr("AXRole").unwrap_or_default();
+                        if role == "AXRow" || role == "AXCell" {
+                            let _ = p.perform("AXScrollToVisible");
+                            let _ = p.set_bool("AXSelected", true);
+                            let _ = p.press();
+                            break;
+                        }
+                        if role == "AXOutline" || role == "AXWindow" {
+                            break;
+                        }
+                        cur = p.parent();
+                    }
+                    let _ = btn.el.press();
+                    switched = wait_for(Duration::from_millis(320), Duration::from_millis(50), || {
+                        (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
+                    })
+                    .is_some();
                 }
             }
         }
-        if !opened {
-            app::open_url_background(&format!("googlegemini://conversation/{chat_id}")).map_err(|e| anyhow!(e))?;
+        if !switched {
+            app::open_url_background(&format!("googlegemini://conversation/{chat_id}"))
+                .map_err(|e| anyhow!(e))?;
         }
         focus.restore_if_stolen();
-        wait_for(Duration::from_secs(8), Duration::from_millis(150), || {
-            (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
-        })
-        .ok_or_else(|| anyhow!("无法在 Gemini 中打开对话 {chat_id}"))?;
+        if !switched {
+            wait_for(Duration::from_secs(8), Duration::from_millis(120), || {
+                focus.restore_if_stolen();
+                (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
+            })
+            .ok_or_else(|| anyhow!("无法在 Gemini 中打开对话 {chat_id}"))?;
+        }
         // Let the transcript render.
         sleep_ms(250);
         Ok(())
@@ -1365,5 +1433,34 @@ impl Driver {
 impl Default for Driver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_text_matches_tolerates_minor_normalization_on_large_dsh_prompts() {
+        let header = "[DSH sid=session-123 turn=abc] ";
+        let body = "x".repeat(5000);
+        let full = format!("{header}{body}");
+        let want = norm(&full);
+
+        // Exact match passes.
+        assert!(composer_text_matches(&full, &want));
+
+        // Large prompt with 12 control/whitespace chars stripped by NSTextView still passes
+        // without triggering unnecessary `AXFocused = true` fallback.
+        let slightly_shorter = format!("{header}{}", "x".repeat(4988));
+        assert!(composer_text_matches(&slightly_shorter, &want));
+
+        // Different prompt with wrong prefix or stale draft is rejected.
+        let wrong_prefix = format!("[DSH sid=other turn=999] {}", "x".repeat(5000));
+        assert!(!composer_text_matches(&wrong_prefix, &want));
+
+        // Empty or truncated draft is rejected.
+        assert!(!composer_text_matches("", &want));
+        assert!(!composer_text_matches(&format!("{header}short"), &want));
     }
 }

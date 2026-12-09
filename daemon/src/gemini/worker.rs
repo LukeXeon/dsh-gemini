@@ -400,6 +400,8 @@ impl GeminiHandle {
                     scheduler: AxSchedulerStatus::default(),
                     ..Default::default()
                 };
+                let saved_window_pos = Arc::new(Mutex::new(None));
+                app::set_background_park_context(vdisp.clone(), saved_window_pos.clone());
                 app::set_background_guard_active(keep_hidden);
                 let now = Instant::now();
                 let w = Worker {
@@ -413,7 +415,7 @@ impl GeminiHandle {
                     keep_hidden,
                     vdisp,
                     hide_guard: Arc::new(AtomicBool::new(keep_hidden)),
-                    saved_window_pos: Arc::new(Mutex::new(None)),
+                    saved_window_pos,
                     observer: None,
                     prompted_trust: false,
                     models_loaded: false,
@@ -684,6 +686,25 @@ impl Worker {
             if !guard.load(Ordering::Acquire) || app::is_menu_interaction_in_flight() {
                 return;
             }
+            let park_if_escaped = || {
+                if vd.is_active() {
+                    if !app::is_on_virtual_display(&vd) {
+                        app::park_on_virtual_display(&vd, &saved);
+                    }
+                } else if !app::is_hidden() {
+                    app::park_and_hide(&saved);
+                }
+            };
+
+            if matches!(notif, "AXWindowMoved" | "AXWindowResized") {
+                // `OmnichatWindow.makeKeyAndOrderFront` relocates the window onto the mouse's
+                // physical display via `setFrame:display:`. Snap it back onto the virtual display
+                // immediately; if already inside `vd`, do nothing (avoiding self-trigger loops).
+                park_if_escaped();
+                let _ = app::restore_focus_if_gemini_active(None);
+                return;
+            }
+
             // `AXApplicationActivated` arrives via Mach IPC faster than AppKit updates
             // `NSWorkspace.frontmostApplication()`, so restore focus unconditionally instead of
             // letting a stale frontmost check drop the event.
@@ -698,10 +719,18 @@ impl Worker {
             } else {
                 app::park_and_hide(&saved);
             }
-            if activated {
-                std::thread::sleep(Duration::from_millis(20));
+            // `OmnichatWindow.makeKeyAndOrderFront` often executes its `NSAnimationContext`
+            // `setFrame:display:` jump onto the user's cursor screen a few milliseconds AFTER
+            // `AXApplicationActivated` / `AXWindowCreated` fires. Poll briefly so both focus and
+            // virtual-display placement are re-enforced right after AppKit settles.
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(18));
+                if !guard.load(Ordering::Acquire) || app::is_menu_interaction_in_flight() {
+                    return;
+                }
+                park_if_escaped();
+                let _ = app::restore_focus_if_gemini_active(None);
             }
-            let _ = app::restore_focus_if_gemini_active(None);
         });
     }
 

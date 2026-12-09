@@ -51,6 +51,20 @@ impl Clone for El {
     }
 }
 
+impl PartialEq for El {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+            || unsafe {
+                core_foundation_sys::base::CFEqual(
+                    self.0 as core_foundation_sys::base::CFTypeRef,
+                    other.0 as core_foundation_sys::base::CFTypeRef,
+                ) != 0
+            }
+    }
+}
+
+impl Eq for El {}
+
 impl std::fmt::Debug for El {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "El({:p})", self.0)
@@ -457,6 +471,9 @@ const OBSERVER_NOTIFICATIONS: &[&str] = &[
     "AXWindowCreated",
     "AXFocusedWindowChanged",
     "AXMainWindowChanged",
+    "AXWindowMoved",
+    "AXWindowResized",
+    "AXWindowDeminiaturized",
 ];
 
 struct ObserverCtx {

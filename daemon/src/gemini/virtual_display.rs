@@ -25,7 +25,7 @@ const VIRTUAL_DISPLAY_NAME: &str = "DSH Gemini Virtual";
 const VIRTUAL_WIDTH: u32 = 1440;
 const VIRTUAL_HEIGHT: u32 = 900;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayRect {
     pub x: f64,
     pub y: f64,
@@ -37,6 +37,26 @@ impl DisplayRect {
     pub fn contains_point(self, x: f64, y: f64) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
     }
+
+    pub fn intersects(self, other: DisplayRect) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && other.w > 0.0
+            && other.h > 0.0
+            && self.x < other.x + other.w
+            && self.x + self.w > other.x
+            && self.y < other.y + other.h
+            && self.y + self.h > other.y
+    }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
 }
 
 /// Thread-safe handle shared with the worker/driver threads.
@@ -75,6 +95,25 @@ impl VirtualDisplayHandle {
             w: r.size.width,
             h: r.size.height,
         })
+    }
+
+    /// Re-apply cursor-safe diagonal arrangement if a display sleep/wake or topology change caused
+    /// WindowServer to overlap the virtual display with any physical display.
+    pub fn ensure_cursor_safe(&self) {
+        let Some(id) = self.display_id() else {
+            return;
+        };
+        let Some(vb) = self.bounds() else {
+            return;
+        };
+        let overlapping = physical_display_rects(id)
+            .into_iter()
+            .any(|pb| vb.intersects(pb));
+        if overlapping {
+            if let Err(e) = arrange_cursor_safe(id) {
+                log::debug!("virtual display re-arrangement skipped: {e}");
+            }
+        }
     }
 
     /// Target top-left position and clamped size for placing a window comfortably inside
@@ -188,14 +227,92 @@ impl Drop for VirtualDisplayOwner {
     }
 }
 
-/// Place the virtual display touching the main display only at its bottom-right 1px diagonal
-/// corner `(main_w, main_h - 1)` so all four edges of the user's primary screen stay solid
-/// cursor stops and the hardware pointer won't accidentally slip into the virtual display.
+fn physical_display_rects(virtual_id: u32) -> Vec<DisplayRect> {
+    let mut ids = [0u32; 16];
+    let mut count: u32 = 0;
+    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0
+        && count > 0;
+    let mut out = Vec::new();
+    let slice: &[u32] = if ok {
+        &ids[..count as usize]
+    } else {
+        &[]
+    };
+    for &d in slice {
+        if d == 0 || d == virtual_id {
+            continue;
+        }
+        let b = CGDisplayBounds(d);
+        if b.size.width > 0.0 && b.size.height > 0.0 {
+            out.push(DisplayRect {
+                x: b.origin.x,
+                y: b.origin.y,
+                w: b.size.width,
+                h: b.size.height,
+            });
+        }
+    }
+    if out.is_empty() {
+        let main_id = CGMainDisplayID();
+        if main_id != 0 && main_id != virtual_id {
+            let b = CGDisplayBounds(main_id);
+            if b.size.width > 0.0 && b.size.height > 0.0 {
+                out.push(DisplayRect {
+                    x: b.origin.x,
+                    y: b.origin.y,
+                    w: b.size.width,
+                    h: b.size.height,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Compute the cursor-safe origin `(target_x, target_y)` touching the rightmost physical display
+/// only at its bottom-right 1px diagonal corner, while staying strictly outside every physical
+/// display's bounding box.
+fn compute_cursor_safe_origin(physical: &[DisplayRect]) -> (i32, i32) {
+    let Some(anchor) = physical.iter().copied().max_by(|a, b| {
+        let ar = a.x + a.w;
+        let br = b.x + b.w;
+        ar.partial_cmp(&br)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                (a.y + a.h)
+                    .partial_cmp(&(b.y + b.h))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }) else {
+        return (1440, 899);
+    };
+    let target_x = (anchor.x + anchor.w).round() as i32;
+    // Touch `anchor` at 1px vertical overlap `(anchor.y + anchor.h - 1)` when safe; if another
+    // physical display extends further down at `x >= target_x`, push `target_y` below all displays.
+    let mut target_y = (anchor.y + anchor.h - 1.0).round() as i32;
+    let candidate = DisplayRect {
+        x: target_x as f64,
+        y: target_y as f64,
+        w: VIRTUAL_WIDTH as f64,
+        h: VIRTUAL_HEIGHT as f64,
+    };
+    if physical.iter().any(|p| candidate.intersects(*p)) {
+        let max_bottom = physical
+            .iter()
+            .map(|p| (p.y + p.h).round() as i32)
+            .max()
+            .unwrap_or(target_y);
+        target_y = max_bottom;
+    }
+    (target_x, target_y)
+}
+
+/// Place the virtual display touching the rightmost physical display only at its bottom-right 1px
+/// diagonal corner so all four edges of the user's physical screens stay solid cursor stops and
+/// the hardware pointer won't accidentally slip into the virtual display.
 fn arrange_cursor_safe(virtual_id: u32) -> Result<(), String> {
-    let main_id = CGMainDisplayID();
-    let main_bounds = CGDisplayBounds(main_id);
-    let target_x = (main_bounds.origin.x + main_bounds.size.width).round() as i32;
-    let target_y = (main_bounds.origin.y + main_bounds.size.height - 1.0).round() as i32;
+    let physical = physical_display_rects(virtual_id);
+    let (target_x, target_y) = compute_cursor_safe_origin(&physical);
 
     let mut config_ref = std::ptr::null_mut();
     let err = unsafe { CGBeginDisplayConfiguration(&mut config_ref) };
@@ -212,4 +329,54 @@ fn arrange_cursor_safe(virtual_id: u32) -> Result<(), String> {
         return Err(format!("CGCompleteDisplayConfiguration failed: {err:?}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_safe_origin_places_virtual_display_at_bottom_right_diagonal_of_single_screen() {
+        let main = DisplayRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1512.0,
+            h: 982.0,
+        };
+        let (tx, ty) = compute_cursor_safe_origin(&[main]);
+        assert_eq!((tx, ty), (1512, 981));
+        let vd = DisplayRect {
+            x: tx as f64,
+            y: ty as f64,
+            w: VIRTUAL_WIDTH as f64,
+            h: VIRTUAL_HEIGHT as f64,
+        };
+        assert!(!vd.intersects(main));
+    }
+
+    #[test]
+    fn cursor_safe_origin_avoids_overlapping_right_hand_external_monitor() {
+        let main = DisplayRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1512.0,
+            h: 982.0,
+        };
+        let external_right = DisplayRect {
+            x: 1512.0,
+            y: 0.0,
+            w: 2560.0,
+            h: 1440.0,
+        };
+        let (tx, ty) = compute_cursor_safe_origin(&[main, external_right]);
+        assert_eq!((tx, ty), (4072, 1439));
+        let vd = DisplayRect {
+            x: tx as f64,
+            y: ty as f64,
+            w: VIRTUAL_WIDTH as f64,
+            h: VIRTUAL_HEIGHT as f64,
+        };
+        assert!(!vd.intersects(main));
+        assert!(!vd.intersects(external_right));
+    }
 }
