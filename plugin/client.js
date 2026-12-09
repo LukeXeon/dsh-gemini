@@ -107,6 +107,9 @@ window.__ModuleLoader__.load({
           const modelSelection = typeof props.useProjection === 'function'
             ? props.useProjection('modelSelection')
             : undefined
+          const Portal = typeof props.useDocumentPortal === 'function'
+            ? props.useDocumentPortal()
+            : null
 
           const [status, setStatus] = React.useState(null)
           const [open, setOpen] = React.useState(false)
@@ -195,7 +198,6 @@ window.__ModuleLoader__.load({
             }
           }
 
-          const Portal = typeof props.useDocumentPortal === 'function' ? props.useDocumentPortal() : null
           const popoverNode = open ? h(
             'div',
             {

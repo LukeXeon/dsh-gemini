@@ -3017,6 +3017,9 @@ test('Plugin manifest declares darwin-only bundle platform and ships package REA
   const pkgPath = new URL('../package.json', import.meta.url)
   const readmePath = new URL('../README.md', import.meta.url)
   const pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
+  assert.equal(pkg.private, true)
+  assert.equal(pkg.engines?.node, '^24.22.3 || >=26.13.1')
+  assert.ok(typeof pkg.scripts?.prepare === 'string' && pkg.scripts.prepare.includes('tsc'))
   assert.deepEqual(pkg.dsh?.bundle?.platforms, ['darwin'])
   assert.ok(Array.isArray(pkg.files) && pkg.files.includes('README.md'))
   const readme = (await readFile(readmePath, 'utf8')).trim()
@@ -3158,5 +3161,165 @@ test('Late native title sync delegates to ctx.sessionTitle.refresh() when availa
     }
   } finally {
     await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})
+
+test('client.js GeminiComposerPill preserves identical React hook order across null and loaded renders (no useDocumentPortal hook crash)', async () => {
+  const clientSrc = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  let loadedModule = null
+  const prevWindow = globalThis.window
+  try {
+    globalThis.window = {
+      __ModuleLoader__: {
+        load(def) {
+          loadedModule = def
+        },
+      },
+    }
+    // Evaluate client.js in-process against the mock __ModuleLoader__
+    new Function(clientSrc)()
+    assert.ok(loadedModule && loadedModule.id === '@dsh-gemini/plugin')
+
+    let currentHooks = []
+    let stateValues = []
+    let stateIndex = 0
+    const mockReact = {
+      createElement(type, props, ...children) {
+        return { type, props, children }
+      },
+      useSyncExternalStore(sub, getSnap) {
+        currentHooks.push('useSyncExternalStore')
+        return getSnap()
+      },
+      useState(initial) {
+        currentHooks.push('useState')
+        const idx = stateIndex++
+        if (!(idx in stateValues)) stateValues[idx] = initial
+        return [stateValues[idx], (val) => { stateValues[idx] = typeof val === 'function' ? val(stateValues[idx]) : val }]
+      },
+      useRef(initial) {
+        currentHooks.push('useRef')
+        return { current: initial }
+      },
+      useEffect() {
+        currentHooks.push('useEffect')
+      },
+    }
+
+    const pluginDef = loadedModule.factory(mod => {
+      if (mod === 'react') return mockReact
+      throw new Error(`unexpected require: ${mod}`)
+    })
+
+    let registeredComp = null
+    pluginDef.apply({
+      get: () => undefined,
+      effect: fn => fn(),
+      slots: {
+        inject(_slot, fn) {
+          return fn()
+        },
+        register(_meta, comp) {
+          registeredComp = comp
+          return () => {}
+        },
+      },
+    })
+    assert.equal(typeof registeredComp, 'function')
+
+    const renderWithProps = () => {
+      currentHooks = []
+      stateIndex = 0
+      const tree = registeredComp({
+        useProjection(key) {
+          currentHooks.push(`useProjection:${key}`)
+          return { next: { provider: 'gemini-desktop' } }
+        },
+        useDocumentPortal() {
+          currentHooks.push('useDocumentPortal')
+          return ({ children }) => children
+        },
+      })
+      return { tree, hooks: [...currentHooks] }
+    }
+
+    // Render 1: initial mount (`status === null` -> returns null early)
+    const first = renderWithProps()
+    assert.equal(first.tree, null)
+
+    // Render 2: after `/dsh-gemini/status` resolves (`status !== null` -> renders pill)
+    stateValues[0] = {
+      provider: 'gemini-desktop',
+      defaultProvider: 'gemini-desktop',
+      online: true,
+      phase: 'ready',
+      mcpConnected: true,
+      quotaPools: [{ kind: 'fiveHour', percentRemaining: 85 }],
+    }
+    const second = renderWithProps()
+    assert.ok(second.tree !== null, 'Pill should render once status is loaded')
+
+    assert.deepEqual(
+      second.hooks,
+      first.hooks,
+      'Hook call sequence must be identical across null and loaded renders to satisfy React Rules of Hooks',
+    )
+    assert.ok(first.hooks.includes('useDocumentPortal'))
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+  }
+})
+
+test('apply() registers /dsh-gemini/status inside webServer inject scope effect and disposes when that scope unloads', () => {
+  let registered = 0
+  let disposed = 0
+  let webScopeEffectCleanup = null
+  let rootEffectCleanup = null
+
+  apply(
+    {
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+      llm: { registerAdapter: () => () => {} },
+      agents: { get: () => undefined },
+      tools: { getAll: () => [], execute: async () => ({ results: [] }) },
+      inject(deps, cb) {
+        if (deps.includes('webServer')) {
+          cb({
+            webServer: {
+              register() {
+                registered += 1
+                return () => {
+                  disposed += 1
+                }
+              },
+            },
+            effect(fn) {
+              webScopeEffectCleanup = fn()
+              return () => webScopeEffectCleanup?.()
+            },
+          })
+        }
+      },
+      effect(fn) {
+        rootEffectCleanup = fn()
+        return () => rootEffectCleanup?.()
+      },
+      emit() {},
+    },
+    {
+      autoStartDaemon: false,
+      autoRegisterMcp: false,
+      mcpPort: 0,
+    },
+  )
+
+  try {
+    assert.equal(registered, 1, 'Route should be registered exactly once via webCtx.effect')
+    assert.equal(disposed, 0)
+    webScopeEffectCleanup?.()
+    assert.equal(disposed, 1, 'Disposing webServer inject scope must dispose the route')
+  } finally {
+    rootEffectCleanup?.()
   }
 })

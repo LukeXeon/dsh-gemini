@@ -392,14 +392,12 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let sessionTitleRef: SessionTitleServiceLike | undefined
   let agentDefaultModelRef: AgentDefaultModelLike | undefined
   let webServerRef: WebServerLike | undefined
-  let disposeWebRoute: (() => void) | undefined
+  let webRouteOwnedByInject = false
 
-  const installWebStatusRoute = (srv: WebServerLike | undefined) => {
-    disposeWebRoute?.()
-    disposeWebRoute = undefined
-    if (!srv || pluginDisposed) return
+  const registerWebStatusRoute = (srv: WebServerLike | undefined): (() => void) | undefined => {
+    if (!srv || pluginDisposed) return undefined
     try {
-      disposeWebRoute = srv.register({
+      return srv.register({
         kind: 'exact',
         path: '/dsh-gemini/status',
         auth: 'required',
@@ -449,6 +447,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       })
     } catch (err: unknown) {
       ctx.logger.debug(`dsh-gemini skipped /dsh-gemini/status route registration: ${String(err)}`)
+      return undefined
     }
   }
 
@@ -471,7 +470,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     })
     ctx.inject(['webServer'], (webCtx) => {
       webServerRef = webCtx.webServer
-      installWebStatusRoute(webServerRef)
+      if (typeof webCtx.effect === 'function') {
+        webRouteOwnedByInject = true
+        webCtx.effect(() => registerWebStatusRoute(webCtx.webServer), 'dsh-gemini.webStatusRoute()')
+      }
     })
   } else {
     attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
@@ -606,8 +608,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let telemetryTimer: ReturnType<typeof setInterval> | null = null
 
-    if (webServerRef && !disposeWebRoute) {
-      installWebStatusRoute(webServerRef)
+    if (!webRouteOwnedByInject && webServerRef) {
+      const disposeWebRoute = registerWebStatusRoute(webServerRef)
+      if (disposeWebRoute) eventDisposers.push(disposeWebRoute)
     }
 
     if (typeof ctx.on === 'function') {
@@ -762,8 +765,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       for (const off of eventDisposers) {
         try { off() } catch {}
       }
-      disposeWebRoute?.()
-      disposeWebRoute = undefined
       for (const attempt of archiveCleanups.values()) {
         attempt.cancelled = true
       }
