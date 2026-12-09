@@ -2130,12 +2130,12 @@ export class GeminiDesktopAdapter {
               turn.emittedStepsCount = ev.steps.length
               if (newSteps.length > 0) parts.push(...newSteps)
             } else if (!stepReasoning && !turn.totalReasoning && parts.length === 0) {
-              const initial = [ev.heading, ev.summary].filter(Boolean).join('\n')
+              const initial = [ev.heading, ev.summary].filter(Boolean).join('\n\n')
               if (initial) parts.push(initial)
             }
             if (parts.length > 0) {
               const prefix = stepReasoning ? '\n' : ''
-              const reasoningDelta = prefix + parts.join('\n')
+              const reasoningDelta = prefix + parts.join('\n\n') + '\n'
               stepReasoning += reasoningDelta
               turn.totalReasoning += reasoningDelta
               if (reasoningBlockIndex === null) {
