@@ -16,34 +16,26 @@
 ### 组件
 
 ```mermaid
-flowchart LR
-  subgraph dsh["DeepSeek Harness（dsh web）"]
-    direction TB
-    ui@{ shape: win-pane, label: "Web / Desktop UI" }
-    loop@{ shape: subproc, label: "agent-loop<br/>审批 · 沙箱 · Diff · Session Log v4" }
+flowchart TB
+  subgraph dsh["dsh web"]
+    loop@{ shape: subproc, label: "agent-loop<br/>审批 · 沙箱 · Diff · Session Log" }
     subgraph plugin["@dsh-gemini/plugin"]
-      direction TB
-      adapter["GeminiDesktopAdapter<br/>provider: gemini-desktop"]
-      bridge["McpBridgeServer<br/>127.0.0.1:41937/mcp"]
+      adapter["GeminiDesktopAdapter"]
+      bridge["McpBridgeServer<br/>:41937/mcp"]
     end
-    ui <--> loop
-    loop <-->|ctx.llm| adapter
-    bridge -->|TurnBridge：yield tool-call| loop
   end
+  daemon@{ shape: procs, label: "DSH Gemini.app<br/>daemon :41936" }
+  gemini@{ shape: rounded, label: "Gemini.app<br/>任务模式" }
+  vd@{ shape: display, label: "虚拟显示器" }
+  cfg@{ shape: doc, label: "mcp_config.json" }
 
-  subgraph mac["macOS"]
-    direction TB
-    daemon@{ shape: procs, label: "DSH Gemini.app<br/>dsh-gemini-daemon<br/>127.0.0.1:41936" }
-    gemini@{ shape: rounded, label: "Gemini.app<br/>任务模式" }
-    vd@{ shape: display, label: "虚拟显示器<br/>waterkit-automation" }
-    cfg@{ shape: doc, label: "~/.gemini/config/<br/>mcp_config.json" }
-  end
-
+  loop <-->|ctx.llm| adapter
+  bridge -->|tool-call| loop
   adapter e1@-->|HTTP + SSE| daemon
-  daemon e2@-->|Accessibility API| gemini
   daemon -.->|停放窗口| vd
-  daemon -.->|写入 dsh 条目| cfg
-  gemini e3@-->|MCP Streamable HTTP| bridge
+  daemon -.->|dsh 条目| cfg
+  daemon e2@-->|Accessibility API| gemini
+  gemini e3@-->|MCP| bridge
 
   e1@{ animate: true }
   e2@{ animate: true }
@@ -63,30 +55,27 @@ flowchart LR
 ```mermaid
 sequenceDiagram
   autonumber
-  actor U as 用户
-  participant D as DSH agent-loop
-  participant P as dsh-gemini 插件
+  participant D as DSH
+  participant P as 插件
   participant M as daemon
   participant G as Gemini.app
 
-  U->>D: 发送消息
   D->>P: ctx.llm 请求
-  P->>M: 增量消息，带 [DSH sid=… turn=…] 消息头
-  M->>G: 新建或复用对话 → 切到「任务」→ 选模型 → 粘贴文本和图片 → 发送
-  loop 直到 Gemini 完成本轮
-    G-->>M: 思考步骤、Markdown 增量
-    M-->>P: SSE 事件
-    P-->>D: reasoning-delta / text-delta
+  P->>M: 增量消息<br/>[DSH sid=… turn=…]
+  M->>G: 选模型<br/>粘贴并发送
+  loop 直到本轮完成
+    G-->>M: 思考与回答增量
+    M-->>P: SSE
+    P-->>D: 增量输出
     opt Gemini 调用 DSH 工具
-      G->>P: MCP 工具调用（携带 _dsh_sid）
+      G->>P: MCP 调用（_dsh_sid）
       P->>D: yield tool-call
-      D->>D: 审批、沙箱执行、写入 Session Log
-      D->>P: tool-result，附带执行期间收到的新输入
+      D->>D: 审批、执行
+      D->>P: tool-result
       P->>G: MCP 响应
     end
   end
-  M-->>P: 完成
-  P-->>D: usage（本地估算）
+  P-->>D: 完成 + usage
 ```
 
 - 同一个 DSH 会话的后续轮次复用同一个 Gemini 对话（`replayState`），`subagent_fork` 使用独立对话。
@@ -101,20 +90,17 @@ sequenceDiagram
 ```mermaid
 flowchart TD
   start@{ shape: stadium, label: "DSH 发来新消息" }
-  exhausted{"上次读到的额度池<br/>已用完？"}
-  fresh{"60 秒内读过<br/>用量限额？"}
-  reread["离屏重新读取用量限额"]
+  exhausted{"额度已用完？"}
+  reread["超过 60 秒未读时<br/>重新读取用量限额"]
   still{"仍然用完？"}
   send["发送给 Gemini"]
-  watch{"Gemini 拒收<br/>或提示用量上限？"}
-  quota@{ shape: lean-r, label: "返回 QUOTA 错误<br/>附重置时间" }
-  done@{ shape: stadium, label: "正常输出回答" }
+  watch{"Gemini 拒收或<br/>提示用量上限？"}
+  quota@{ shape: lean-r, label: "返回 QUOTA<br/>附重置时间" }
+  done@{ shape: stadium, label: "正常回答" }
 
   start --> exhausted
   exhausted -->|否| send
-  exhausted -->|是| fresh
-  fresh -->|否| reread --> still
-  fresh -->|是| still
+  exhausted -->|是| reread --> still
   still -->|否| send
   still -->|是| quota
   send --> watch
