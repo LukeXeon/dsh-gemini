@@ -14,20 +14,11 @@ import {
   classifyGeminiFailureCode,
   computeMarkdownDelta,
   convertToolContentToMcpBlocks,
+  deriveFallbackSessionTitle,
+  extractCleanGeminiSidebarTitle,
 } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { TokenUsageTracker } from '../dist/tokenizer.js'
-import {
-  DEFAULT_FREE_AUX_ENDPOINTS,
-  FreeAuxClient,
-  deriveFallbackSessionTitle,
-  sanitizeAuxiliaryOutput,
-} from '../dist/aux-llm.js'
-import {
-  buildOpenCodeGatewayHeaders,
-  buildOpenCodeShapedBody,
-  mintOpenCodeSessionId,
-} from '../dist/opencode-free.js'
 
 test('dist output only imports node builtins, relative modules, or declared dependencies', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
@@ -149,27 +140,22 @@ test('McpBridgeServer keeps wait_agent, blocking job_output, and job-promoting f
   }
 })
 
-test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists replayState, and routes auxiliary calls to keyless free endpoints with local fallback', async () => {
+test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists replayState, and mirrors Gemini.app native sidebar titles', async () => {
   const requests = []
   const capturedImages = []
   const deleted = []
   const stopped = []
-  const auxHits = []
+  const sidebarTitles = new Map([['chat_1', '查看图片与问候']])
 
   const mockDaemon = createServer(async (req, res) => {
     let body = ''
     for await (const c of req) body += c.toString('utf8')
 
-    if (req.url === '/free-aux-fail' && req.method === 'POST') {
-      auxHits.push('fail')
-      res.writeHead(429, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: { message: 'rate limit' } }))
-      return
-    }
-    if (req.url === '/free-aux-ok' && req.method === 'POST') {
-      auxHits.push('ok')
+    if (req.url === '/chats' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ choices: [{ message: { content: '免Key会话短标题' } }] }))
+      res.end(JSON.stringify({
+        chats: [...sidebarTitles.entries()].map(([chatId, title]) => ({ chatId, title })),
+      }))
       return
     }
     if (req.url === '/models') {
@@ -238,17 +224,6 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
       },
       () => attachments,
       'dsh',
-      undefined,
-      undefined,
-      undefined,
-      {
-        auxClientOptions: {
-          endpoints: [
-            { name: 'mock-fail', url: `http://127.0.0.1:${port}/free-aux-fail`, model: 'm1' },
-            { name: 'mock-ok', url: `http://127.0.0.1:${port}/free-aux-ok`, model: 'm2' },
-          ],
-        },
-      },
     )
 
     // 1. Model discovery
@@ -331,8 +306,8 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     assert.ok(!requests[1].text.includes('旧消息'))
     assert.ok(requests[1].text.includes('第二轮新指令'))
 
-    // 4. Auxiliary call (e.g. session-title) fails over across keyless free endpoints, promotes the
-    // healthy endpoint, and NEVER touches Gemini daemon `/turns` or `DELETE /chats/*`.
+    // 4. `session-title` mirrors Gemini.app's native sidebar title for `chat_1` and NEVER creates
+    // or deletes temporary Gemini Desktop chats.
     const auxTitleChunks = []
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
@@ -345,10 +320,8 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     }
     assert.equal(
       auxTitleChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
-      '免Key会话短标题',
+      '查看图片与问候',
     )
-    assert.deepEqual(auxHits, ['fail', 'ok'])
-    // Second auxiliary call hits promoted 'ok' directly without re-hitting 'fail'
     for await (const _ of adapter.stream({
       provider: 'gemini-desktop',
       model: 'Gemini 3.1 Pro',
@@ -358,12 +331,11 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     })) {
       // drain
     }
-    assert.deepEqual(auxHits, ['fail', 'ok', 'ok'])
     assert.equal(requests.length, 2, 'Auxiliary requests must never create Gemini Desktop chats')
     assert.deepEqual(deleted, [], 'Auxiliary requests must never delete Gemini Desktop chats')
     assert.deepEqual(activeEntered, ['sess_1', 'sess_1'])
 
-    // 5. Offline / all-endpoints-failed local fallback for `session-title`
+    // 5. Unbound / offline session falls back cleanly to local word-boundary title extractor
     const offlineAdapter = new GeminiDesktopAdapter(
       client,
       {},
@@ -372,17 +344,13 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
       undefined,
       undefined,
       undefined,
-      {
-        auxClientOptions: {
-          endpoints: [{ name: 'mock-fail', url: `http://127.0.0.1:${port}/free-aux-fail`, model: 'm1' }],
-        },
-      },
+      { titleTurnStartGraceMs: 10 },
     )
     const fallbackChunks = []
     for await (const ch of offlineAdapter.stream({
       provider: 'gemini-desktop',
       model: 'Gemini 3.1 Pro',
-      sessionId: 'sess_1',
+      sessionId: 'sess_unbound',
       purpose: 'session-title',
       messages: [{
         role: 'user',
@@ -1459,7 +1427,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
       undefined,
       undefined,
       undefined,
-      { auxClientOptions: { endpoints: [] } },
+      { titleMaxWaitMs: 40, titleTurnStartGraceMs: 10 },
     )
 
     // 1. Start Session A Step 1 (long-running task)
@@ -2432,7 +2400,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
       undefined,
       undefined,
       undefined,
-      { syncStatePath, auxClientOptions: { endpoints: [] } },
+      { syncStatePath, titleTurnStartGraceMs: 10 },
     )
 
     const turn1Messages = [
@@ -2623,12 +2591,11 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
   }
 })
 
-test('FreeAuxClient zero-config multi-tier cascade: L1 ctx.llm our-free-model bridge, L2 OpenCode v2, L3 Kilo SSE early-cut, L4 Pollinations cooldown, hedging, and L5 smart fallback', async () => {
-  // 0. Zero dead g4f.space endpoints and zero extra user Config knobs
-  assert.ok(
-    DEFAULT_FREE_AUX_ENDPOINTS.every(ep => !ep.url.includes('g4f.space')),
-    'Dead g4f.space 402 endpoints must never appear in DEFAULT_FREE_AUX_ENDPOINTS',
-  )
+test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Done sidebar rename polling, late session backfill respecting user pins, and smart local fallback', async () => {
+  // 0. Zero extra user Config knobs and zero external aux-llm / opencode-free bundles in dist/
+  const distFiles = await readdir(new URL('../dist/', import.meta.url))
+  assert.ok(!distFiles.includes('aux-llm.js'), 'aux-llm.js must be completely removed from dist/')
+  assert.ok(!distFiles.includes('opencode-free.js'), 'opencode-free.js must be completely removed from dist/')
   assert.deepEqual(
     Object.keys(Config.dict ?? {}).sort(),
     [
@@ -2643,38 +2610,16 @@ test('FreeAuxClient zero-config multi-tier cascade: L1 ctx.llm our-free-model br
       'mcpToken',
       'provider',
     ],
-    'Plugin Config must remain strictly free of auxiliary model user-config knobs',
+    'Plugin Config must remain strictly free of extra user-config knobs',
   )
 
-  // 1. OpenCode v2 session ID, headers, and shaped payload invariants
-  const minted = mintOpenCodeSessionId('sess-alpha')
-  assert.match(minted, /^ses_[0-9a-f]{9}f[c-f][0-9a-f][0-9A-Za-z]{14}$/)
-  const hdrs = buildOpenCodeGatewayHeaders(minted)
-  assert.equal(hdrs.authorization, 'Bearer public')
-  assert.equal(hdrs['x-opencode-client'], 'cli')
-  assert.equal(hdrs['x-opencode-session'], minted)
-  assert.match(hdrs['x-opencode-project'], /^[0-9a-f]{40}$/)
-  const shapedBody = JSON.parse(buildOpenCodeShapedBody(
-    'deepseek-v4.1-flash-free',
-    [{ role: 'user', content: 'Generate title' }],
-    128,
-  ))
-  assert.equal(shapedBody.stream, true)
-  assert.equal(shapedBody.reasoning_effort, 'low')
-  assert.equal(shapedBody.tools.length, 13)
-  assert.ok(shapedBody.messages[0].content.includes('You are an AI agent running in OpenCode'))
+  // 1. Sidebar title cleaner rejects raw `[DSH sid=...]` prompt headers & placeholders, keeps real Gemini titles
+  assert.equal(extractCleanGeminiSidebarTitle('[DSH sid=session-123 turn=abc] 你好'), undefined)
+  assert.equal(extractCleanGeminiSidebarTitle('新对话'), undefined)
+  assert.equal(extractCleanGeminiSidebarTitle('New chat'), undefined)
+  assert.equal(extractCleanGeminiSidebarTitle('  提交代码改造进度核查 \n '), '提交代码改造进度核查')
 
-  // 2. Output sanitization strips <think> blocks, title labels, quotes, and rejects unclosed <think>
-  assert.equal(
-    sanitizeAuxiliaryOutput('<think>\nLet me summarize...\n</think>\n标题：「检查 Commit 改造状态。」\n第二行解释', 'session-title'),
-    '检查 Commit 改造状态',
-  )
-  assert.equal(
-    sanitizeAuxiliaryOutput('<think>truncated reasoning without close tag', 'session-title'),
-    undefined,
-  )
-
-  // 3. Smart local fallback shortens 40-char git SHAs & deep paths and never chops ASCII words mid-token
+  // 2. Smart local fallback shortens 40-char git SHAs & deep paths and never chops ASCII words mid-token
   assert.equal(
     deriveFallbackSessionTitle([{
       role: 'user',
@@ -2689,110 +2634,131 @@ test('FreeAuxClient zero-config multi-tier cascade: L1 ctx.llm our-free-model br
   assert.equal(mgFallback, '将我们MobileGlues fork改造成原生')
   assert.ok(!mgFallback.endsWith(' f'), 'Must never slice English word "fork" mid-word')
 
-  // 4. L1: Automatic borrowing of mounted `our-free-model` on `ctx.llm` (ignoring paid/custom providers)
-  const hostCalls = []
-  let hostShouldFail = false
-  const mockHostLlm = {
-    registerAdapter: () => () => {},
-    listProviders: () => [
-      { id: 'gemini-desktop', name: 'Gemini Desktop' },
-      { id: 'dian-xing', name: 'Custom Paid Provider' },
-      { id: 'our-free-model', name: 'Our Free Model' },
-    ],
-    async listModels(provider) {
-      hostCalls.push(`listModels:${provider}`)
-      return [
-        { provider, id: 'slow-model', name: 'Slow' },
-        { provider, id: 'deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free' },
-      ]
-    },
-    async *stream(opts) {
-      hostCalls.push(`stream:${opts.provider}/${opts.model}`)
-      if (hostShouldFail) {
-        yield { type: 'finish', reason: { kind: 'error', failure: { message: 'rate limit', code: 'RATE_LIMIT' } } }
-        return
-      }
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: '<think>thinking</think>\n借道OFM生成的标题\n多余解释行' }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-    },
-  }
+  // 3. End-to-end Scenarios:
+  //   (a) Mid-turn SSE `chatTitle` flips from `[DSH sid=...]` -> `"提交代码改造进度核查"` and resolves concurrent `session-title`
+  //   (b) Post-Done sidebar rename: Turn 1 finishes while sidebar still has `[DSH sid=...]`, then Gemini.app renames it 50ms later on `/chats`
+  //   (c) Late (>timeout) native title backfill via `apply()` into `session.append('session/title', ...)` while respecting `source.kind === 'user'`
+  const chatsState = new Map()
+  let turnMode = 'sse-rename'
 
-  const l1Client = new FreeAuxClient({
-    hostLlm: mockHostLlm,
-    selfProvider: 'gemini-desktop',
-    endpoints: [],
-  })
-  const l1Res = await l1Client.complete({
-    provider: 'gemini-desktop',
-    model: 'Carbon',
-    purpose: 'session-title',
-    messages: [{ role: 'user', content: '[{"seq":1,"text":"测试借道"}]' }],
-  })
-  assert.deepEqual(l1Res, { ok: true, text: '借道OFM生成的标题' })
-  assert.deepEqual(hostCalls, [
-    'listModels:our-free-model',
-    'stream:our-free-model/deepseek-v4.1-flash-free',
-  ])
-
-  // 5. L2 + L3 + L4 + Hedging + Cooldowns + SSE early first-line cut -> L5 fallback
-  const upstreamHits = []
-  let kiloMode = 'slow-then-ok'
-  let pollinationsMode = '402'
-
-  const mockUpstream = createServer(async (req, res) => {
+  const mockDaemon = createServer(async (req, res) => {
     let bodyText = ''
     for await (const c of req) bodyText += c.toString('utf8')
 
-    if (req.url === '/kilo/models' && req.method === 'GET') {
-      res.writeHead(200, { 'content-type': 'application/json', etag: '"kilo-v1"' })
+    if (req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({
-        data: [
-          { id: 'kilo-auto/free', isFree: true },
-          { id: 'scaledown/toolcall:free', isFree: true },
-          { id: 'paid/model', isFree: false },
-        ],
+        phase: 'ready',
+        installed: true,
+        running: true,
+        models: ['Carbon'],
+        currentModel: 'Carbon',
+        quota: 'ok',
+        chats: [...chatsState.entries()].map(([chatId, title]) => ({ chatId, title })),
       }))
       return
     }
 
-    if (req.url === '/kilo/chat/completions' && req.method === 'POST') {
-      const parsed = JSON.parse(bodyText)
-      upstreamHits.push(`kilo:${parsed.model}`)
-      if (kiloMode === 'fail') {
-        res.writeHead(503, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: { message: 'overloaded' } }))
-        return
-      }
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.write(': KILO PROCESSING\n\n')
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning: 'internal reasoning tokens...' } }] })}\n\n`)
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Kilo流式首行标题\n' } }] })}\n\n`)
-      // Delay second line: early single-line abort must cut immediately without waiting for this timer!
-      const timer = setTimeout(() => {
-        try {
-          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '不该等待的第二行' } }] })}\n\n`)
-          res.write('data: [DONE]\n\n')
-          res.end()
-        } catch {}
-      }, 2_000)
-      timer.unref?.()
-      req.on('close', () => clearTimeout(timer))
+    if (req.url === '/chats' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        chats: [...chatsState.entries()].map(([chatId, title]) => ({ chatId, title })),
+      }))
       return
     }
 
-    if (req.url === '/pollinations' && req.method === 'POST') {
-      upstreamHits.push('pollinations')
-      if (pollinationsMode === '402') {
-        res.writeHead(402, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({
-          status: 402,
-          error: { code: 'FREE_LIMIT', message: 'Free limit reached: 1 reply every 45 seconds per IP. Retry after 30s' },
-        }))
+    if (req.url === '/turns' && req.method === 'POST') {
+      const payload = JSON.parse(bodyText)
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = ev => res.write(`data: ${JSON.stringify(ev)}\n\n`)
+
+      if (turnMode === 'sse-rename') {
+        send({ type: 'started', chatId: 'chat_sse_1', turnId: payload.turnId ?? 1 })
+        send({
+          type: 'observation',
+          chatId: 'chat_sse_1',
+          turnId: payload.turnId ?? 1,
+          chatTitle: '[DSH sid=sess_sse turn=1] 原始未改名标题',
+          running: true,
+          userSeen: true,
+          summary: null,
+          heading: null,
+          steps: [],
+          markdown: '正在核查…',
+          finished: false,
+          waitingInput: false,
+          stopped: false,
+          card: null,
+        })
+        await new Promise(r => setTimeout(r, 40))
+        send({
+          type: 'observation',
+          chatId: 'chat_sse_1',
+          turnId: payload.turnId ?? 1,
+          chatTitle: '提交代码改造进度核查',
+          running: false,
+          userSeen: true,
+          summary: null,
+          heading: null,
+          steps: [],
+          markdown: '正在核查…已完成。',
+          finished: true,
+          waitingInput: false,
+          stopped: false,
+          card: null,
+        })
+        send({
+          type: 'done',
+          chatId: 'chat_sse_1',
+          turnId: payload.turnId ?? 1,
+          chatTitle: '提交代码改造进度核查',
+          reason: 'completed',
+          markdown: '正在核查…已完成。',
+        })
+        res.end()
         return
       }
+
+      if (turnMode === 'post-done-rename') {
+        chatsState.set('chat_post_1', '[DSH sid=sess_post turn=1] 你好')
+        send({ type: 'started', chatId: 'chat_post_1', turnId: payload.turnId ?? 2 })
+        send({
+          type: 'done',
+          chatId: 'chat_post_1',
+          turnId: payload.turnId ?? 2,
+          chatTitle: '[DSH sid=sess_post turn=1] 你好',
+          reason: 'completed',
+          markdown: '你好！',
+        })
+        res.end()
+        // Simulate Gemini.app updating the sidebar chat title right AFTER replying to the first message!
+        setTimeout(() => {
+          chatsState.set('chat_post_1', '友好问候')
+        }, 60)
+        return
+      }
+
+      if (turnMode === 'late-backfill') {
+        chatsState.set('chat_late_1', '[DSH sid=sess_late turn=1] 长耗时任务')
+        send({ type: 'started', chatId: 'chat_late_1', turnId: payload.turnId ?? 3 })
+        await new Promise(r => setTimeout(r, 120))
+        chatsState.set('chat_late_1', '大型项目架构重构审计')
+        send({
+          type: 'done',
+          chatId: 'chat_late_1',
+          turnId: payload.turnId ?? 3,
+          chatTitle: '大型项目架构重构审计',
+          reason: 'completed',
+          markdown: '长任务完成',
+        })
+        res.end()
+        return
+      }
+    }
+
+    if (req.url === '/mcp/register' || req.url === '/telemetry') {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ choices: [{ message: { content: 'Pollinations垫底标题' } }] }))
+      res.end(JSON.stringify({ ok: true, changed: false, restarted: false, resetEpoch: 0 }))
       return
     }
 
@@ -2800,72 +2766,188 @@ test('FreeAuxClient zero-config multi-tier cascade: L1 ctx.llm our-free-model br
     res.end()
   })
 
-  await new Promise(resolve => mockUpstream.listen(0, '127.0.0.1', resolve))
-  const uPort = mockUpstream.address().port
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const dPort = mockDaemon.address().port
 
   try {
-    let openCodeMode = 'slow'
-    const mockOpenCodeRunner = {
-      isAvailable: () => true,
-      getModels: () => ['deepseek-v4.1-flash-free'],
-      async complete({ model, signal }) {
-        upstreamHits.push(`opencode:${model}`)
-        if (openCodeMode === 'fail') {
-          return { status: 429, text: '' }
-        }
-        if (openCodeMode === 'slow') {
-          await new Promise((resolve, reject) => {
-            const t = setTimeout(resolve, 1_500)
-            signal.addEventListener('abort', () => {
-              clearTimeout(t)
-              reject(new Error('aborted by hedge winner'))
-            }, { once: true })
-          })
-          return { status: 200, text: '慢速OpenCode标题' }
-        }
-        return { status: 200, text: 'OpenCode极速标题' }
+    const backfilled = []
+    const client = new DaemonClient(`http://127.0.0.1:${dPort}`)
+    const adapter = new GeminiDesktopAdapter(
+      client,
+      new TurnBridgeRegistry(),
+      () => undefined,
+      'dsh',
+      undefined,
+      undefined,
+      undefined,
+      {
+        titleTurnStartGraceMs: 80,
+        titleMaxWaitMs: 60,
+        titlePostTurnPollIntervalMs: 30,
+        titlePostTurnMaxPolls: 6,
+        onSessionTitle: (sid, title, model) => {
+          backfilled.push({ sid, title, model })
+        },
       },
+    )
+
+    // 3a. Concurrent `session-title` launched slightly BEFORE Turn 1 waits for SSE `chatTitle` to flip
+    turnMode = 'sse-rename'
+    const titleChunksA = []
+    const titleTaskA = (async () => {
+      for await (const ch of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Carbon',
+        sessionId: 'sess_sse',
+        purpose: 'session-title',
+        messages: [{ role: 'user', content: '[{"seq":1,"text":"原始未改名标题"}]' }],
+      })) {
+        titleChunksA.push(ch)
+      }
+    })()
+    await new Promise(r => setTimeout(r, 10))
+    const mainTaskA = (async () => {
+      for await (const _ of adapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Carbon',
+        sessionId: 'sess_sse',
+        messages: [{ role: 'user', content: '原始未改名标题' }],
+      })) {
+        // drain
+      }
+    })()
+    await Promise.all([titleTaskA, mainTaskA])
+    assert.equal(
+      titleChunksA.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
+      '提交代码改造进度核查',
+    )
+
+    // 3b. Post-Done sidebar rename: Gemini.app renames chat 60ms AFTER replying to Turn 1
+    turnMode = 'post-done-rename'
+    const titleChunksB = []
+    await Promise.all([
+      (async () => {
+        for await (const ch of adapter.stream({
+          provider: 'gemini-desktop',
+          model: 'Carbon',
+          sessionId: 'sess_post',
+          purpose: 'session-title',
+          messages: [{ role: 'user', content: '[{"seq":1,"text":"你好"}]' }],
+        })) {
+          titleChunksB.push(ch)
+        }
+      })(),
+      (async () => {
+        for await (const _ of adapter.stream({
+          provider: 'gemini-desktop',
+          model: 'Carbon',
+          sessionId: 'sess_post',
+          messages: [{ role: 'user', content: '你好' }],
+        })) {
+          // drain
+        }
+      })(),
+    ])
+    assert.equal(
+      titleChunksB.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
+      '友好问候',
+    )
+
+    // 3c. Late (> titleMaxWaitMs) native title triggers `onSessionTitle` backfill, and `apply()` writes
+    // `session/title` onto the live DSH Session while respecting `source.kind === 'user'` pins!
+    const sessionLogs = {
+      sess_late: [
+        { type: 'user/message', seq: 8, data: { role: 'user', content: '长耗时任务', source: { kind: 'user' } } },
+        { type: 'session/title', seq: 15, data: { title: '长耗时任务', messageSeqs: [8], source: { kind: 'fallback' } } },
+      ],
+      sess_pinned: [
+        { type: 'user/message', seq: 4, data: { role: 'user', content: '手动命名会话', source: { kind: 'user' } } },
+        { type: 'session/title', seq: 9, data: { title: '用户自定义固定标题', messageSeqs: [4], source: { kind: 'user' } } },
+      ],
+    }
+    const makeMockSession = id => ({
+      id,
+      snapshotEvents: () => sessionLogs[id],
+      append(type, data) {
+        sessionLogs[id].push({ type, seq: sessionLogs[id].length + 20, data })
+      },
+    })
+
+    let capturedAdapter = null
+    let effectCleanup = null
+    apply(
+      {
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+        llm: {
+          registerAdapter(_providers, adp) {
+            capturedAdapter = adp
+            return () => {}
+          },
+        },
+        agents: {
+          get(id) {
+            return sessionLogs[id] ? { session: makeMockSession(id) } : undefined
+          },
+        },
+        tools: { getAll: () => [], execute: async () => ({ results: [] }) },
+        effect(fn) {
+          effectCleanup = fn()
+          return () => effectCleanup?.()
+        },
+        emit() {},
+      },
+      {
+        daemonUrl: `http://127.0.0.1:${dPort}`,
+        autoStartDaemon: false,
+        autoRegisterMcp: false,
+        mcpPort: 0,
+      },
+    )
+
+    try {
+      turnMode = 'late-backfill'
+      for await (const _ of capturedAdapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Carbon',
+        sessionId: 'sess_late',
+        messages: [{ role: 'user', content: '长耗时任务' }],
+      })) {
+        // drain (no concurrent `session-title` pending -> directly triggers late `session/title` backfill!)
+      }
+      const lateTitles = sessionLogs.sess_late.filter(e => e.type === 'session/title')
+      assert.equal(lateTitles.at(-1).data.title, '大型项目架构重构审计')
+      assert.equal(lateTitles.at(-1).data.source.kind, 'provider')
+
+      // User-pinned title (`source.kind === 'user'`) must NEVER be overwritten!
+      for await (const _ of capturedAdapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Carbon',
+        sessionId: 'sess_pinned',
+        messages: [{ role: 'user', content: '手动命名会话' }],
+      })) {
+        // drain
+      }
+      const pinnedTitles = sessionLogs.sess_pinned.filter(e => e.type === 'session/title')
+      assert.equal(pinnedTitles.length, 1)
+      assert.equal(pinnedTitles[0].data.title, '用户自定义固定标题')
+    } finally {
+      effectCleanup?.()
     }
 
-    hostShouldFail = true
-    const multiClient = new FreeAuxClient({
-      kiloBaseUrl: `http://127.0.0.1:${uPort}/kilo`,
-      pollinationsUrl: `http://127.0.0.1:${uPort}/pollinations`,
-      openCodeRunner: mockOpenCodeRunner,
-      hedgeDelayMs: 60,
-      endpointTimeoutMs: 2_500,
-    })
-
-    // 5a. OpenCode is slow (1500ms) -> after 60ms hedgeDelay, Kilo fires concurrently, streams first line,
-    // cuts SSE stream early (well under 2000ms!), aborts slow OpenCode, and promotes Kilo!
-    const t0 = Date.now()
-    const hedgedWin = await multiClient.complete({
+    // 3d. Unknown auxiliary purpose fails cleanly without touching Gemini Desktop
+    const unknownAux = []
+    for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
       model: 'Carbon',
-      purpose: 'session-title',
-      messages: [{ role: 'user', content: '[{"seq":1,"text":"测试多路竞速降级"}]' }],
-    })
-    const elapsed = Date.now() - t0
-    assert.deepEqual(hedgedWin, { ok: true, text: 'Kilo流式首行标题' })
-    assert.ok(elapsed < 1_000, `Early SSE line cut + hedging must finish fast (took ${elapsed}ms)`)
-    assert.ok(upstreamHits.includes('opencode:deepseek-v4.1-flash-free'))
-    assert.ok(upstreamHits.includes('kilo:kilo-auto/free'))
-
-    // 5b. When ALL online lanes fail (OpenCode 429 + Kilo 503 + Pollinations 402), L5 smart local fallback guarantees success
-    openCodeMode = 'fail'
-    kiloMode = 'fail'
-    pollinationsMode = '402'
-    const offlineWin = await multiClient.complete({
-      provider: 'gemini-desktop',
-      model: 'Carbon',
-      purpose: 'session-title',
-      messages: [{
-        role: 'user',
-        content: '[{"seq":8,"text":"b0c6384f6230524d4515ae3af7ea5fd2b316a8f7这个commit的改造还在工作吗？"}]',
-      }],
-    })
-    assert.deepEqual(offlineWin, { ok: true, text: 'b0c6384这个commit的改造还在工作吗' })
+      sessionId: 'sess_sse',
+      purpose: 'unknown-purpose',
+      messages: [{ role: 'user', content: 'hi' }],
+    })) {
+      unknownAux.push(ch)
+    }
+    assert.equal(unknownAux.at(-1).reason.kind, 'error')
+    assert.equal(unknownAux.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION')
   } finally {
-    await new Promise(resolve => mockUpstream.close(resolve))
+    await new Promise(resolve => mockDaemon.close(resolve))
   }
 })

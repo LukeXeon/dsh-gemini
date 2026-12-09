@@ -22,7 +22,7 @@ DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff �
         │     ├── 维护 replayState（复用同一 Gemini 对话，隔离 subagent_fork，/compact 本地占位应答并保持原对话）
         │     ├── Step-Yielding TurnBridge（将 MCP 工具调用原生 yield 为 DSH tool-call，支持 ImageBlock 多模态回传）
         │     ├── 物化粘贴图片附件传给 Gemini，结束后自动清理临时文件
-        │     ├── 辅助单轮请求（如 session-title 标题生成）全自动经 ctx.llm 免费插件借道 / OpenCode / Kilo / Pollinations 多级竞速降级并带本地兜底，不占用 Gemini 窗口与额度
+        │     ├── 会话标题直接同步复用 Gemini.app 首轮回复后自动生成的原生侧栏标题（中断/离线时本地词边界兜底），零外部接口依赖
         │     └── 消费 daemon SSE，输出 reasoning-delta / text-delta / usage 及标准 LlmFailure 错误码（QUOTA/AUTH 等）
         ├── DSH 宿主事件与前端槽位集成
         │     ├── 监听 workspace/session-stop · session-archived · session-unarchiving 自动停止并回收 Gemini 侧栏对话

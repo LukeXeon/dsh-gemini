@@ -25,6 +25,15 @@ export interface AxSchedulerStatus {
   completedSlices: number
 }
 
+export interface ChatSummary {
+  chatId: string
+  title: string
+  badge?: string | null
+  badgeText?: string | null
+  selected?: boolean
+  watched?: boolean
+}
+
 export interface GeminiStatus {
   phase: string
   message: string | null
@@ -43,6 +52,7 @@ export interface GeminiStatus {
   quota: string
   accountTier?: string | null
   quotaDetails?: QuotaDetails | null
+  chats?: ChatSummary[]
   scheduler?: AxSchedulerStatus
   selftest?: Array<{ name: string; ok: boolean; detail: string }>
 }
@@ -83,6 +93,7 @@ export type DaemonStreamEvent =
     type: 'observation'
     chatId: string
     turnId: number
+    chatTitle?: string | null
     running: boolean
     userSeen: boolean
     summary: string | null
@@ -94,7 +105,7 @@ export type DaemonStreamEvent =
     stopped: boolean
     card: ConfirmCardEvent | null
   }
-  | { type: 'done'; chatId: string; turnId: number; reason: string; markdown: string }
+  | { type: 'done'; chatId: string; turnId: number; chatTitle?: string | null; reason: string; markdown: string }
   | { type: 'error'; message: string }
 
 export class DaemonClient {
@@ -127,6 +138,16 @@ export class DaemonClient {
     })
     if (!res.ok) throw new Error(`daemon /models failed: HTTP ${res.status}`)
     return await res.json() as ModelsResponse
+  }
+
+  async listChats(signal?: AbortSignal): Promise<ChatSummary[]> {
+    const res = await fetch(`${this.baseUrl}/chats`, {
+      headers: this.headers(),
+      signal,
+    })
+    if (!res.ok) throw new Error(`daemon /chats failed: HTTP ${res.status}`)
+    const data = await res.json() as { chats?: ChatSummary[] }
+    return Array.isArray(data.chats) ? data.chats : []
   }
 
   async registerMcp(params: {

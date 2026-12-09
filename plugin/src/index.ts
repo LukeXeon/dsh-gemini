@@ -97,6 +97,71 @@ function extractChatIdFromSessionEvents(session: SessionLike | undefined, sid: s
   return undefined
 }
 
+function syncNativeTitleToSession(
+  session: SessionLike | undefined,
+  cleanTitle: string,
+  provider: string,
+  model: string | undefined,
+): void {
+  if (!session || typeof session.snapshotEvents !== 'function' || typeof session.append !== 'function') {
+    return
+  }
+  let events: readonly { type: string; seq?: number; data?: unknown }[]
+  try {
+    events = session.snapshotEvents()
+  } catch {
+    return
+  }
+  if (!Array.isArray(events)) return
+
+  let firstUserSeq: number | undefined
+  let latestTitle: string | undefined
+  let latestSourceKind: string | undefined
+
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue
+    if (firstUserSeq === undefined && ev.type === 'user/message' && typeof ev.seq === 'number') {
+      const dataObj = (ev.data && typeof ev.data === 'object') ? ev.data as Record<string, unknown> : undefined
+      const srcObj = (dataObj?.source && typeof dataObj.source === 'object')
+        ? dataObj.source as Record<string, unknown>
+        : undefined
+      if (!srcObj || srcObj.kind === 'user') {
+        firstUserSeq = ev.seq
+      }
+    } else if (ev.type === 'session/title' && ev.data && typeof ev.data === 'object') {
+      const dataObj = ev.data as Record<string, unknown>
+      if (typeof dataObj.title === 'string') {
+        latestTitle = dataObj.title
+      }
+      const srcObj = (dataObj.source && typeof dataObj.source === 'object')
+        ? dataObj.source as Record<string, unknown>
+        : undefined
+      if (typeof srcObj?.kind === 'string') {
+        latestSourceKind = srcObj.kind
+      }
+    }
+  }
+
+  // Respect explicit user renames (`source.kind === 'user'`) and skip duplicate writes.
+  if (firstUserSeq === undefined || latestSourceKind === 'user' || latestTitle === cleanTitle) {
+    return
+  }
+
+  try {
+    session.append('session/title', {
+      title: cleanTitle,
+      messageSeqs: [firstUserSeq],
+      source: {
+        kind: 'provider',
+        provider: 'session-title-first-prompt-llm',
+        ...(model ? { model: { provider, model } } : {}),
+      },
+    })
+  } catch {
+    // Non-fatal if session already closed or disposed.
+  }
+}
+
 interface ArchiveCleanupAttempt {
   cancelled: boolean
   done: Promise<void>
@@ -453,9 +518,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     },
     {
       syncStatePath: join(dataDir(), 'session_sync.json'),
-      auxClientOptions: {
-        hostLlm: ctx.llm,
-        selfProvider: config.provider,
+      onSessionTitle: (sid, cleanTitle, model) => {
+        const session = ctx.agents.get(sid)?.session ?? sessionsRef?.get?.(sid)
+        syncNativeTitleToSession(session, cleanTitle, config.provider, model)
       },
     },
   )

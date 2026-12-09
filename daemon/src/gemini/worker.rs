@@ -126,6 +126,7 @@ pub enum Event {
     Observation {
         chat_id: String,
         turn_id: i64,
+        chat_title: Option<String>,
         running: bool,
         user_seen: bool,
         /// Gemini shows its usage-limit-reached banner in the chat pane.
@@ -309,6 +310,7 @@ fn hash_obs(
     running: bool,
     user_seen: bool,
     quota_exhausted: bool,
+    chat_title: Option<&str>,
     row: &Option<AssistantRow>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -316,6 +318,7 @@ fn hash_obs(
     running.hash(&mut h);
     user_seen.hash(&mut h);
     quota_exhausted.hash(&mut h);
+    chat_title.hash(&mut h);
     if let Some(r) = row {
         r.summary.hash(&mut h);
         r.heading.hash(&mut h);
@@ -2007,7 +2010,7 @@ impl Worker {
         let next_card = row
             .as_ref()
             .and_then(|r| r.card.as_ref())
-            .map(|c| card_to_snapshot(chat_id, chat_title, c));
+            .map(|c| card_to_snapshot(chat_id, chat_title.clone(), c));
         if self.status.active_card != next_card {
             let should_update = next_card.is_some()
                 || self
@@ -2029,7 +2032,13 @@ impl Worker {
                 self.emit_status();
             }
         }
-        let h = hash_obs(running, user_seen, pane.quota_exhausted, &row);
+        let h = hash_obs(
+            running,
+            user_seen,
+            pane.quota_exhausted,
+            chat_title.as_deref(),
+            &row,
+        );
         let w = self.watches.get_mut(chat_id).unwrap();
         if matches!(sidebar_badge, Some(Badge::Ready)) {
             w.ready_harvested = true;
@@ -2044,6 +2053,7 @@ impl Worker {
         let _ = self.tx.send(Event::Observation {
             chat_id: chat_id.to_string(),
             turn_id,
+            chat_title,
             running,
             user_seen,
             quota_exhausted: pane.quota_exhausted,

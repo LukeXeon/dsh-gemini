@@ -37,6 +37,7 @@ const MAX_RETAINED_TURN_CONTROLS: usize = 256;
 struct ActiveTurn {
     tx: mpsc::UnboundedSender<StreamEvent>,
     chat_id: String,
+    last_chat_title: Option<String>,
     last_markdown: String,
     idle_since: Option<Instant>,
     user_seen: bool,
@@ -247,6 +248,7 @@ impl AppState {
                     let _ = a.tx.send(StreamEvent::Done {
                         chat_id: chat_id.to_string(),
                         turn_id: *id,
+                        chat_title: a.last_chat_title,
                         reason: "stopped".into(),
                         markdown: a.last_markdown,
                     });
@@ -384,6 +386,7 @@ impl AppState {
                     let _ = active.tx.send(StreamEvent::Done {
                         chat_id,
                         turn_id,
+                        chat_title: active.last_chat_title,
                         reason: "stopped".into(),
                         markdown: active.last_markdown,
                     });
@@ -403,6 +406,7 @@ impl AppState {
             DriverEvent::Observation {
                 chat_id,
                 turn_id,
+                chat_title,
                 running,
                 user_seen,
                 quota_exhausted,
@@ -416,6 +420,9 @@ impl AppState {
                     if let Some(active) = map.get_mut(&turn_id) {
                         if active.chat_id.is_empty() {
                             active.chat_id = chat_id.clone();
+                        }
+                        if let Some(t) = chat_title.filter(|s| !s.trim().is_empty()) {
+                            active.last_chat_title = Some(t);
                         }
                         if user_seen {
                             active.user_seen = true;
@@ -464,6 +471,7 @@ impl AppState {
                                 .send(StreamEvent::Observation {
                                     chat_id: chat_id.clone(),
                                     turn_id,
+                                    chat_title: active.last_chat_title.clone(),
                                     running,
                                     user_seen: active.user_seen,
                                     summary: r.summary,
@@ -482,6 +490,7 @@ impl AppState {
                                 let _ = active.tx.send(StreamEvent::Done {
                                     chat_id: chat_id.clone(),
                                     turn_id,
+                                    chat_title: active.last_chat_title.clone(),
                                     reason: "stopped".into(),
                                     markdown: active.last_markdown.clone(),
                                 });
@@ -495,6 +504,7 @@ impl AppState {
                                     let _ = active.tx.send(StreamEvent::Done {
                                         chat_id: chat_id.clone(),
                                         turn_id,
+                                        chat_title: active.last_chat_title.clone(),
                                         reason: "completed".into(),
                                         markdown: active.last_markdown.clone(),
                                     });
@@ -525,6 +535,7 @@ impl AppState {
                                         let _ = active.tx.send(StreamEvent::Done {
                                             chat_id: chat_id.clone(),
                                             turn_id,
+                                            chat_title: active.last_chat_title.clone(),
                                             reason: "completed".into(),
                                             markdown: active.last_markdown.clone(),
                                         });
@@ -556,6 +567,7 @@ impl AppState {
                                     let _ = active.tx.send(StreamEvent::Done {
                                         chat_id: chat_id.clone(),
                                         turn_id,
+                                        chat_title: active.last_chat_title.clone(),
                                         reason: "completed".into(),
                                         markdown: active.last_markdown.clone(),
                                     });
@@ -736,6 +748,7 @@ async fn send_turn_stream(
         ActiveTurn {
             tx: tx.clone(),
             chat_id: req.chat_id.clone().unwrap_or_default(),
+            last_chat_title: None,
             last_markdown: String::new(),
             idle_since: None,
             user_seen: false,
@@ -1301,6 +1314,7 @@ mod tests {
                 ActiveTurn {
                     tx,
                     chat_id: "c_1".into(),
+                    last_chat_title: None,
                     last_markdown: String::new(),
                     idle_since: None,
                     user_seen: true,
@@ -1317,6 +1331,7 @@ mod tests {
             state.on_driver_event(DriverEvent::Observation {
                 chat_id: "c_1".into(),
                 turn_id,
+                chat_title: Some("任务标题".into()),
                 running: false,
                 user_seen: true,
                 quota_exhausted,
@@ -1351,6 +1366,7 @@ mod tests {
             ActiveTurn {
                 tx: tx3,
                 chat_id: "c_1".into(),
+                last_chat_title: None,
                 last_markdown: String::new(),
                 idle_since: None,
                 user_seen: false,
@@ -1360,6 +1376,7 @@ mod tests {
         state.on_driver_event(DriverEvent::Observation {
             chat_id: "c_1".into(),
             turn_id: 3,
+            chat_title: None,
             running: false,
             user_seen: false,
             quota_exhausted: false,
@@ -1376,6 +1393,7 @@ mod tests {
         state.on_driver_event(DriverEvent::Observation {
             chat_id: "c_1".into(),
             turn_id: 3,
+            chat_title: None,
             running: false,
             user_seen: true,
             quota_exhausted: false,

@@ -379,6 +379,8 @@ pub enum StreamEvent {
     Observation {
         chat_id: String,
         turn_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_title: Option<String>,
         running: bool,
         user_seen: bool,
         summary: Option<String>,
@@ -393,6 +395,8 @@ pub enum StreamEvent {
     Done {
         chat_id: String,
         turn_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_title: Option<String>,
         reason: String,
         markdown: String,
     },
@@ -456,6 +460,7 @@ mod tests {
         let o = serde_json::to_value(StreamEvent::Observation {
             chat_id: "c_1".into(),
             turn_id: 7,
+            chat_title: Some("提交代码改造进度核查".into()),
             running: true,
             user_seen: true,
             summary: None,
@@ -471,6 +476,7 @@ mod tests {
         assert_eq!(o["type"], "observation");
         assert_eq!(o["chatId"], "c_1");
         assert_eq!(o["turnId"], 7);
+        assert_eq!(o["chatTitle"], "提交代码改造进度核查");
         assert_eq!(o["userSeen"], true);
         assert_eq!(o["waitingInput"], false);
         assert!(o.get("user_seen").is_none());
@@ -479,6 +485,7 @@ mod tests {
         let d = serde_json::to_value(StreamEvent::Done {
             chat_id: "c_1".into(),
             turn_id: 7,
+            chat_title: None,
             reason: "completed".into(),
             markdown: "ok".into(),
         })
@@ -486,6 +493,7 @@ mod tests {
         assert_eq!(d["type"], "done");
         assert_eq!(d["chatId"], "c_1");
         assert_eq!(d["turnId"], 7);
+        assert!(d.get("chatTitle").is_none());
     }
 
     #[test]

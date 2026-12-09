@@ -18,8 +18,7 @@ import type {
   RequestMessage,
   StreamChunk,
 } from './dsh-types.js'
-import type { DaemonClient, DaemonStreamEvent, SendTurnPayload } from './daemon-client.js'
-import { FreeAuxClient, type FreeAuxClientOptions } from './aux-llm.js'
+import type { ChatSummary, DaemonClient, DaemonStreamEvent, SendTurnPayload } from './daemon-client.js'
 import type { McpToolContentBlock } from './mcp-bridge.js'
 import { estimateTurnUsage, type TokenUsageTracker } from './tokenizer.js'
 
@@ -50,6 +49,123 @@ const MAX_REPLAY_TOOL_CHARS = 1_500
 const MAX_REPLAY_HISTORY_CHARS = 24_000
 const FAKE_COMPACTION_SUMMARY =
   'Gemini Desktop manages conversation context natively in the existing chat session; history compaction is a no-op.'
+
+const PLACEHOLDER_SIDEBAR_TITLES = new Set([
+  'gemini',
+  'new chat',
+  'untitled',
+  'loading',
+  'loading...',
+  '新对话',
+  '新建对话',
+  '未命名',
+  '加载中',
+  '加载中...',
+  '正在加载',
+])
+
+/**
+ * Extracts a finalized Gemini-generated sidebar title, rejecting initial raw prompt
+ * previews (`[DSH sid=...]`, `[GCode sid=...]`) and zero-state placeholders.
+ */
+export function extractCleanGeminiSidebarTitle(rawTitle: string | null | undefined): string | undefined {
+  if (typeof rawTitle !== 'string') return undefined
+  const compact = rawTitle.replace(/\s+/g, ' ').trim()
+  if (!compact) return undefined
+  if (/\[(?:DSH|GCode)\s+sid=/i.test(compact)) return undefined
+  if (PLACEHOLDER_SIDEBAR_TITLES.has(compact.toLowerCase())) return undefined
+  return compact
+}
+
+function isAsciiWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && /[A-Za-z0-9_.-]/.test(ch))
+}
+
+function truncateAtWordBoundary(input: string, maxLen: number): string {
+  if (input.length <= maxLen) return input
+  if (!isAsciiWordChar(input[maxLen - 1]) || !isAsciiWordChar(input[maxLen])) {
+    return input.slice(0, maxLen).trim()
+  }
+  let wordStart = maxLen - 1
+  while (wordStart > 0 && isAsciiWordChar(input[wordStart - 1])) {
+    wordStart--
+  }
+  let wordEnd = maxLen
+  while (wordEnd < input.length && isAsciiWordChar(input[wordEnd])) {
+    wordEnd++
+  }
+  if (wordEnd <= maxLen + 6) {
+    return input.slice(0, wordEnd).trim()
+  }
+  if (wordStart > 0) {
+    return input.slice(0, wordStart).trim()
+  }
+  return input.slice(0, maxLen).trim()
+}
+
+/**
+ * Local deterministic title fallback used only when a first turn is aborted before
+ * Gemini.app renames its sidebar chat or when running offline without a live sidebar.
+ */
+export function deriveFallbackSessionTitle(messages: readonly RequestMessage[]): string {
+  let candidate = ''
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m || m.role !== 'user') continue
+    const raw = extractTextFromMessage(m).trim()
+    if (!raw) continue
+
+    const jsonIdx = raw.indexOf('[{')
+    if (jsonIdx >= 0) {
+      try {
+        const arr = JSON.parse(raw.slice(jsonIdx)) as Array<{ text?: unknown }>
+        if (Array.isArray(arr)) {
+          for (let j = arr.length - 1; j >= 0; j--) {
+            const t = arr[j]?.text
+            if (typeof t === 'string' && t.trim().length > 0) {
+              candidate = t.trim()
+              break
+            }
+          }
+        }
+      } catch {
+        // Fall back to raw message text below.
+      }
+    }
+    if (!candidate) {
+      candidate = raw
+    }
+    if (candidate) break
+  }
+
+  const cleaned = candidate
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ')
+    .replace(/^\[(?:DSH|GCode)\s+sid=[^\]]*\]\s*/gim, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/(?<![0-9A-Za-z])([0-9a-fA-F]{7})[0-9a-fA-F]{5,33}(?![0-9A-Za-z])/g, '$1')
+    .replace(/(?:\/[\w.-]+){2,}\/([\w.-]+)/g, '$1')
+    .replace(/^[#>*\-\d.\s]+/gm, ' ')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .find(line => line.length > 0) ?? ''
+
+  const clause = (cleaned.split(/[。！？!?；;\n]/)[0] ?? cleaned)
+    .replace(/[\s"'“”‘’【】[\]()（）]+/g, ' ')
+    .trim()
+
+  if (!clause) return 'New Session'
+
+  const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/.test(clause)
+  if (hasCjk) {
+    const compact = clause.replace(/\s+/g, ' ').trim()
+    return truncateAtWordBoundary(compact, 24) || 'New Session'
+  }
+
+  const words = clause.split(/\s+/).filter(Boolean).slice(0, 7).join(' ')
+  return truncateAtWordBoundary(words, 48) || 'New Session'
+}
 
 let nextClientTurnSeq = (Date.now() % 1_000_000_000) * 1000
 function allocateClientTurnId(): number {
@@ -324,6 +440,7 @@ class ActiveTurnController {
     payload: SendTurnPayload,
     private releaseWindowLock?: () => void,
     private readonly onDelivered?: (chatId: string | undefined, syncedCount: number) => void,
+    private readonly onChatTitle?: (rawTitle: string | null | undefined) => void,
   ) {
     this.activeChatId = initialChatId
     void this.pumpSse(payload)
@@ -369,6 +486,9 @@ class ActiveTurnController {
           if (ev.type === 'started' || ev.type === 'observation') {
             this.deliveredToGemini = true
             this.onDelivered?.(this.activeChatId, this.syncedCount)
+          }
+          if ((ev.type === 'observation' || ev.type === 'done') && ev.chatTitle) {
+            this.onChatTitle?.(ev.chatTitle)
           }
         }
         this.push({ kind: 'sse', ev })
@@ -618,6 +738,7 @@ export interface ActiveSessionRegistry {
   getTurn?(sessionId: string): ActiveTurnController | undefined
   deleteTurn?(sessionId: string, controller: ActiveTurnController): void
   markAborted?(sessionId: string): void
+  wasRecentlyAborted?(sessionId: string): boolean
 }
 
 /**
@@ -1136,7 +1257,13 @@ function buildDeltaPrompt(
 
 export interface AdapterExtraOptions {
   syncStatePath?: string
-  auxClientOptions?: FreeAuxClientOptions
+  /** Notified when Gemini.app's sidebar produces or updates a session's native title. */
+  onSessionTitle?: (sid: string, title: string, model: string | undefined) => void
+  /** Internal timing overrides for deterministic unit tests. */
+  titleTurnStartGraceMs?: number
+  titleMaxWaitMs?: number
+  titlePostTurnPollIntervalMs?: number
+  titlePostTurnMaxPolls?: number
 }
 
 interface PersistedSyncStore {
@@ -1161,7 +1288,16 @@ export class GeminiDesktopAdapter {
   private readonly deletedChatIds = new Set<string>()
   private readonly sessionQueue = new SessionTurnQueue()
   private readonly syncStatePath: string | undefined
-  private readonly auxClient: FreeAuxClient
+  private readonly onSessionTitle: ((sid: string, title: string, model: string | undefined) => void) | undefined
+  private readonly sessionTitles = new Map<string, string>()
+  private readonly sessionLastModels = new Map<string, string | undefined>()
+  private readonly inFlightTurnCounts = new Map<string, number>()
+  private readonly pendingTitleRequests = new Map<string, number>()
+  private readonly titleWaiters = new Map<string, Set<() => void>>()
+  private readonly titleTurnStartGraceMs: number
+  private readonly titleMaxWaitMs: number
+  private readonly titlePostTurnPollIntervalMs: number
+  private readonly titlePostTurnMaxPolls: number
 
   constructor(
     private readonly daemon: DaemonClient,
@@ -1174,7 +1310,11 @@ export class GeminiDesktopAdapter {
     extraOptions: AdapterExtraOptions = {},
   ) {
     this.syncStatePath = extraOptions.syncStatePath
-    this.auxClient = new FreeAuxClient(extraOptions.auxClientOptions)
+    this.onSessionTitle = extraOptions.onSessionTitle
+    this.titleTurnStartGraceMs = extraOptions.titleTurnStartGraceMs ?? 200
+    this.titleMaxWaitMs = extraOptions.titleMaxWaitMs ?? 45_000
+    this.titlePostTurnPollIntervalMs = extraOptions.titlePostTurnPollIntervalMs ?? 650
+    this.titlePostTurnMaxPolls = extraOptions.titlePostTurnMaxPolls ?? 8
     this.loadPersistedSyncState()
   }
 
@@ -1246,7 +1386,199 @@ export class GeminiDesktopAdapter {
     if (chatId) {
       this.deletedChatIds.add(chatId)
     }
+    this.sessionTitles.delete(sid)
+    this.notifyTitleWaiters(sid)
     this.persistSyncState()
+  }
+
+  hasPendingTitleRequest(sid: string): boolean {
+    return (this.pendingTitleRequests.get(sid) ?? 0) > 0
+  }
+
+  private notifyTitleWaiters(sid: string | undefined): void {
+    if (!sid) return
+    const set = this.titleWaiters.get(sid)
+    if (!set || set.size === 0) return
+    this.titleWaiters.delete(sid)
+    for (const wake of set) {
+      wake()
+    }
+  }
+
+  private waitForTitleSignal(sid: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (timeoutMs <= 0 || signal?.aborted) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', finish)
+        const set = this.titleWaiters.get(sid)
+        if (set) {
+          set.delete(finish)
+          if (set.size === 0) this.titleWaiters.delete(sid)
+        }
+        resolve()
+      }
+      let set = this.titleWaiters.get(sid)
+      if (!set) {
+        set = new Set()
+        this.titleWaiters.set(sid, set)
+      }
+      set.add(finish)
+      const timer = setTimeout(finish, timeoutMs)
+      timer.unref?.()
+      signal?.addEventListener('abort', finish, { once: true })
+    })
+  }
+
+  private hasActiveTurnForSession(sid: string): boolean {
+    if ((this.inFlightTurnCounts.get(sid) ?? 0) > 0) return true
+    const parked = this.activeRegistry.getTurn?.(sid)
+    return Boolean(parked)
+  }
+
+  private recordNativeSessionTitle(
+    sid: string | undefined,
+    rawTitle: string | null | undefined,
+    model?: string,
+  ): string | undefined {
+    if (!sid) return undefined
+    const clean = extractCleanGeminiSidebarTitle(rawTitle)
+    if (!clean) return undefined
+    const prev = this.sessionTitles.get(sid)
+    if (prev === clean) return clean
+    if (this.sessionTitles.size >= MAX_SYNC_SESSIONS && !this.sessionTitles.has(sid)) {
+      const oldest = this.sessionTitles.keys().next().value
+      if (oldest !== undefined) this.sessionTitles.delete(oldest)
+    }
+    this.sessionTitles.set(sid, clean)
+    const effectiveModel = model ?? this.sessionLastModels.get(sid)
+    this.notifyTitleWaiters(sid)
+    if (!this.hasPendingTitleRequest(sid)) {
+      this.onSessionTitle?.(sid, clean, effectiveModel)
+    }
+    return clean
+  }
+
+  private async probeSidebarChatTitle(
+    sid: string,
+    chatId: string,
+    signal?: AbortSignal,
+  ): Promise<{ status: 'clean'; title: string } | { status: 'raw' } | { status: 'unavailable' }> {
+    if (!chatId || this.deletedChatIds.has(chatId)) {
+      return { status: 'unavailable' }
+    }
+    let chats: ChatSummary[] | undefined
+    try {
+      chats = await this.daemon.listChats(signal)
+    } catch {
+      try {
+        const st = await this.daemon.health(signal)
+        if (Array.isArray(st.chats)) {
+          chats = st.chats
+        }
+      } catch {
+        return { status: 'unavailable' }
+      }
+    }
+    if (!chats) return { status: 'unavailable' }
+    const entry = chats.find(c => c.chatId === chatId)
+    if (!entry) return { status: 'unavailable' }
+    const clean = this.recordNativeSessionTitle(sid, entry.title)
+    if (clean) {
+      return { status: 'clean', title: clean }
+    }
+    return { status: 'raw' }
+  }
+
+  private harvestPostTurnSidebarTitle(sid: string, chatId: string, model: string | undefined): void {
+    if (!sid || !chatId || this.sessionTitles.has(sid) || this.deletedChatIds.has(chatId)) return
+    if (!this.onSessionTitle && !this.hasPendingTitleRequest(sid)) return
+    void (async () => {
+      for (let i = 0; i < this.titlePostTurnMaxPolls; i++) {
+        if (this.sessionTitles.has(sid) || this.deletedChatIds.has(chatId)) return
+        const probe = await this.probeSidebarChatTitle(sid, chatId)
+        if (probe.status === 'clean') {
+          this.recordNativeSessionTitle(sid, probe.title, model)
+          return
+        }
+        if (probe.status === 'unavailable') return
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, this.titlePostTurnPollIntervalMs)
+          t.unref?.()
+        })
+      }
+    })()
+  }
+
+  private async resolveNativeSessionTitle(options: GenerateOptions): Promise<string> {
+    const sid = options.sessionId ? String(options.sessionId) : undefined
+    if (!sid) {
+      return deriveFallbackSessionTitle(options.messages)
+    }
+
+    const cached = this.sessionTitles.get(sid)
+    if (cached) return cached
+
+    this.pendingTitleRequests.set(sid, (this.pendingTitleRequests.get(sid) ?? 0) + 1)
+    try {
+      // On Turn 1, DSH's `session-title` request often enters `stream()` a few milliseconds
+      // ahead of the main conversation turn. Give the main turn a short grace window to register.
+      if (!this.hasActiveTurnForSession(sid) && !this.getKnownChatId(sid) && this.titleTurnStartGraceMs > 0) {
+        await this.waitForTitleSignal(sid, this.titleTurnStartGraceMs, options.signal)
+        if (options.signal?.aborted) return deriveFallbackSessionTitle(options.messages)
+      }
+
+      const deadline = Date.now() + this.titleMaxWaitMs
+      let lastProbeAt = 0
+      while (this.hasActiveTurnForSession(sid) && !options.signal?.aborted) {
+        const hit = this.sessionTitles.get(sid)
+        if (hit) return hit
+
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+
+        const activeCid = this.activeRegistry.getTurn?.(sid)?.activeChatId ?? this.getKnownChatId(sid)
+        if (activeCid && Date.now() - lastProbeAt >= 1_000) {
+          lastProbeAt = Date.now()
+          const probe = await this.probeSidebarChatTitle(sid, activeCid, options.signal)
+          if (probe.status === 'clean') return probe.title
+        }
+
+        await this.waitForTitleSignal(sid, Math.min(remaining, 1_000), options.signal)
+      }
+
+      if (options.signal?.aborted) {
+        return deriveFallbackSessionTitle(options.messages)
+      }
+
+      const afterTurnHit = this.sessionTitles.get(sid)
+      if (afterTurnHit) return afterTurnHit
+
+      // Gemini.app often updates the sidebar title 0.5s–4s right after finishing the first reply (`Done`).
+      const knownCid = this.getKnownChatId(sid)
+      if (knownCid && !this.activeRegistry.wasRecentlyAborted?.(sid)) {
+        for (let attempt = 0; attempt <= this.titlePostTurnMaxPolls; attempt++) {
+          if (options.signal?.aborted) break
+          const hit = this.sessionTitles.get(sid)
+          if (hit) return hit
+          const probe = await this.probeSidebarChatTitle(sid, knownCid, options.signal)
+          if (probe.status === 'clean') return probe.title
+          if (probe.status === 'unavailable') break
+          if (attempt < this.titlePostTurnMaxPolls) {
+            await this.waitForTitleSignal(sid, this.titlePostTurnPollIntervalMs, options.signal)
+          }
+        }
+      }
+
+      return this.sessionTitles.get(sid) ?? deriveFallbackSessionTitle(options.messages)
+    } finally {
+      const nextCount = (this.pendingTitleRequests.get(sid) ?? 1) - 1
+      if (nextCount <= 0) this.pendingTitleRequests.delete(sid)
+      else this.pendingTitleRequests.set(sid, nextCount)
+    }
   }
 
   private setDeliveredWatermark(sid: string, syncedCount: number, force = false): void {
@@ -1286,6 +1618,7 @@ export class GeminiDesktopAdapter {
         syncedCount,
         sessionId: sid,
       })
+      this.notifyTitleWaiters(sid)
       return
     }
     this.setDeliveredWatermark(sid, syncedCount)
@@ -1431,40 +1764,76 @@ export class GeminiDesktopAdapter {
       return
     }
 
-    // All other one-shot auxiliary calls (`session-title`, `auto-review`, `timeline-report`, etc.)
-    // run against keyless free model endpoints (with local fallback for `session-title`) instead
-    // of creating and deleting temporary Gemini Desktop chats.
-    if (options.purpose !== undefined) {
-      const outcome = await this.auxClient.complete(options)
-      if (!outcome.ok) {
-        if (outcome.aborted) {
-          yield {
-            type: 'finish',
-            reason: {
-              kind: 'aborted',
-              failure: { message: outcome.message, code: 'ABORTED' },
-            },
-          }
-        } else {
-          yield {
-            type: 'finish',
-            reason: {
-              kind: 'error',
-              failure: { message: outcome.message, code: classifyGeminiFailureCode(outcome.message) },
-            },
-          }
+    // Session titles mirror the native sidebar title that Gemini.app automatically generates
+    // for the conversation after its first reply (with local word-boundary fallback if aborted/offline).
+    if (options.purpose === 'session-title') {
+      if (options.signal?.aborted) {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'aborted',
+            failure: { message: 'Aborted by user', code: 'ABORTED' },
+          },
+        }
+        return
+      }
+      const title = await this.resolveNativeSessionTitle(options)
+      if (options.signal?.aborted) {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'aborted',
+            failure: { message: 'Aborted by user', code: 'ABORTED' },
+          },
         }
         return
       }
       yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: outcome.text }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: outcome.text } }
+      yield { type: 'text-delta', index: 0, text: title }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: title } }
       yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } }
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
 
+    // Reject any other auxiliary purpose cleanly without ever touching Gemini Desktop's window.
+    if (options.purpose !== undefined) {
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: {
+            message: `Gemini Desktop does not run auxiliary purpose "${options.purpose}"`,
+            code: 'UNSUPPORTED_OPTION',
+          },
+        },
+      }
+      return
+    }
+
     const sid = options.sessionId ? String(options.sessionId) : undefined
+    if (sid) {
+      this.sessionLastModels.set(sid, options.model)
+      this.inFlightTurnCounts.set(sid, (this.inFlightTurnCounts.get(sid) ?? 0) + 1)
+      this.notifyTitleWaiters(sid)
+    }
+
+    try {
+      yield* this.streamConversationTurn(options, sid)
+    } finally {
+      if (sid) {
+        const rem = (this.inFlightTurnCounts.get(sid) ?? 1) - 1
+        if (rem <= 0) this.inFlightTurnCounts.delete(sid)
+        else this.inFlightTurnCounts.set(sid, rem)
+        this.notifyTitleWaiters(sid)
+      }
+    }
+  }
+
+  private async *streamConversationTurn(
+    options: GenerateOptions,
+    sid: string | undefined,
+  ): AsyncIterable<StreamChunk> {
 
     // Check if we are resuming an active Gemini turn after DSH executed tool-calls for step N.
     let turn: ActiveTurnController | undefined
@@ -1532,6 +1901,9 @@ export class GeminiDesktopAdapter {
           releaseWindowLock,
           sid
             ? (cid, count) => { this.recordTurnDelivered(sid, cid, count) }
+            : undefined,
+          sid
+            ? (rawTitle) => { this.recordNativeSessionTitle(sid, rawTitle, options.model) }
             : undefined,
         )
         releaseWindowLock = undefined
@@ -1612,6 +1984,9 @@ export class GeminiDesktopAdapter {
         heldLock,
         sid
           ? (cid, count) => { this.recordTurnDelivered(sid, cid, count) }
+          : undefined,
+        sid
+          ? (rawTitle) => { this.recordNativeSessionTitle(sid, rawTitle, options.model) }
           : undefined,
       )
       turn.attachSessionLeave(heldLeave)
@@ -1705,6 +2080,9 @@ export class GeminiDesktopAdapter {
         }
         if (ev.type === 'observation') {
           turn.activeChatId = ev.chatId
+          if (ev.chatTitle) {
+            this.recordNativeSessionTitle(sid, ev.chatTitle, options.model)
+          }
           if (!turn.deliveredToGemini && ev.chatId) {
             turn.deliveredToGemini = true
             this.recordTurnDelivered(sid, ev.chatId, turn.syncedCount)
@@ -1771,6 +2149,9 @@ export class GeminiDesktopAdapter {
         }
         if (ev.type === 'done') {
           turn.activeChatId = ev.chatId
+          if (ev.chatTitle) {
+            this.recordNativeSessionTitle(sid, ev.chatTitle, options.model)
+          }
           const { delta: finalDelta, nextBaseline } = computeMarkdownDelta(
             turn.emittedText,
             ev.markdown,
@@ -1809,6 +2190,10 @@ export class GeminiDesktopAdapter {
             this.activeRegistry.markAborted?.(sid)
           }
           this.activeRegistry.deleteTurn?.(sid, turn)
+          this.notifyTitleWaiters(sid)
+          if (completedNormally && turn.activeChatId && !this.sessionTitles.has(sid)) {
+            this.harvestPostTurnSidebarTitle(sid, turn.activeChatId, options.model)
+          }
         }
         await turn.disposeAndSettle(shouldAbortGemini, true)
       }
