@@ -4,15 +4,15 @@
 当你在 DSH（通过 `dsh-gemini`）中自托管开发本仓库时：
 - **严禁直接 `kill` 或 `pkill` 正在运行的 `dsh-gemini-daemon` 或 `dsh web` 进程**（这会立刻切断当前会话的 MCP 工具链路）。
 - 开发、修改、静态检查和单元测试全部在当前工作区完成，不影响正在运行的实例：
-  - Rust daemon：`cd daemon && cargo clippy --all-targets -- -D warnings && cargo test`
-  - DSH plugin：`cd plugin && pnpm build && pnpm test`
+  - Rust Workspace（`crates/dsh-gemini-xpc` + `daemon` + `plugin/native`）：`cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
+  - DSH plugin（含 `napi-rs` 原生 `.node` 扩展）：`cd plugin && pnpm build && pnpm test`
 
 ## 标准重启接力流程
 只有当用户明确要求“重启”时，按改动范围执行对应脚本（脚本先完成全部编译，再脱离父进程延迟 2 秒平滑替换，确保当前轮次回复能正常送达）：
 - **沙箱权限要求**：在 DSH 中通过 `bash` 工具执行 `./scripts/restart-all.sh` 时，**必须显式传入 `sandbox_permissions: "danger-full-access"`**（并提供 `justification`），否则新拉起的 `dsh web` 会继承 `workspace-write` 限制而无法写入 `~/.dsh`（脚本前置探测到无写权限时会立即中止并保护当前会话不断线）。
-1. **只改了 `daemon/`（Rust 代码）**：执行 `./scripts/restart-daemon.sh`（热重启 `DSH Gemini.app` 守护进程，DSH Web UI 不断线）。
-2. **只改了 `plugin/`**：执行 `./scripts/restart-all.sh --plugin-only`（跳过 Rust 编译，接力重启 daemon + `dsh web`）。
-3. **全量更新（`daemon/` + `plugin/`）**：执行 `./scripts/restart-all.sh`（接力重启 `DSH Gemini.app` + `dsh web`，刷新浏览器即可自动恢复当前会话）。
+1. **只改了 `daemon/` 或 `crates/`**：执行 `./scripts/restart-daemon.sh`（通过 LaunchAgent `io.dsh.gemini-daemon` 热重启 `DSH Gemini.app` 守护进程，DSH Web UI 不断线）。
+2. **只改了 `plugin/`**：执行 `./scripts/restart-all.sh --plugin-only`（跳过 daemon 编译，接力重启 daemon + `dsh web`）。
+3. **全量更新（`crates/` + `daemon/` + `plugin/`）**：执行 `./scripts/restart-all.sh`（接力重启 LaunchAgent `DSH Gemini.app` + `dsh web`，刷新浏览器即可自动恢复当前会话）。
 
 ## 显示 / 隐藏 Gemini 窗口
 - 通过 macOS 顶部菜单栏的 **DSH Gemini** 控制面板一键显示 / 隐藏、刷新模型、重启 Gemini 或运行自检。

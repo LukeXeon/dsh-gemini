@@ -867,7 +867,7 @@
       </nav>
 
       <div class="sidebar-foot">
-        <div id="footEndpoint">HTTP 127.0.0.1:41936</div>
+        <div id="footEndpoint">XPC io.dsh.gemini-daemon.xpc</div>
         <div id="footGemini">Gemini: --</div>
       </div>
     </aside>
@@ -1819,7 +1819,7 @@
       const dot = document.getElementById('sidebarDot');
       dot.className = `dot ${meta.tone || 'tone-muted'}${meta.pulse ? ' pulse' : ''}`;
       setText(document.getElementById('sidebarPhase'), meta.label);
-      setText(document.getElementById('footEndpoint'), `HTTP 127.0.0.1:${data.port || 41936}`);
+      setText(document.getElementById('footEndpoint'), `XPC ${data.xpcService || 'io.dsh.gemini-daemon.xpc'}`);
       setText(
         document.getElementById('footGemini'),
         st.installed ? `Gemini ${st.version || ''} · ${st.uiLanguage || '--'}` : 'Gemini 未安装',

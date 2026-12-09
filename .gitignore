@@ -1,6 +1,8 @@
+/target/
 daemon/target/
 plugin/node_modules/
 plugin/dist/
+plugin/native/*.node
 .DS_Store
 *.log
 .idea/

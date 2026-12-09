@@ -1,3 +1,9 @@
+import {
+  DEFAULT_XPC_SERVICE_NAME,
+  createNativeXpcTransport,
+  type XpcTransport,
+} from './xpc-binding.js'
+
 export interface QuotaPool {
   kind: 'fiveHour' | 'weekly' | 'other' | string
   title: string
@@ -108,45 +114,98 @@ export type DaemonStreamEvent =
   | { type: 'done'; chatId: string; turnId: number; chatTitle?: string | null; reason: string; markdown: string }
   | { type: 'error'; message: string }
 
-export class DaemonClient {
-  constructor(
-    private readonly baseUrl: string,
-    private readonly getAuthToken?: () => string | undefined,
-  ) {}
+function createAbortError(signal: AbortSignal): Error {
+  const reason = signal.reason
+  if (reason instanceof Error) return reason
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'The operation was aborted')
+  err.name = 'AbortError'
+  return err
+}
 
-  private headers(extra?: Record<string, string>): Record<string, string> {
-    const tok = this.getAuthToken?.()?.trim()
-    return {
-      ...(tok ? { authorization: `Bearer ${tok}` } : {}),
-      ...extra,
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => undefined)
+    return Promise.reject(createAbortError(signal))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(createAbortError(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+export class DaemonClient {
+  private readonly serviceName: string
+  private transport: XpcTransport | null
+
+  constructor(serviceNameOrTransport?: string | XpcTransport) {
+    if (typeof serviceNameOrTransport === 'object' && serviceNameOrTransport !== null) {
+      this.transport = serviceNameOrTransport
+      this.serviceName = serviceNameOrTransport.serviceName ?? DEFAULT_XPC_SERVICE_NAME
+    } else {
+      this.transport = null
+      this.serviceName = serviceNameOrTransport?.trim() || DEFAULT_XPC_SERVICE_NAME
     }
   }
 
-  async health(signal?: AbortSignal): Promise<GeminiStatus> {
-    const res = await fetch(`${this.baseUrl}/health`, {
-      headers: this.headers(),
+  get xpcServiceName(): string {
+    return this.serviceName
+  }
+
+  private getTransport(): XpcTransport {
+    if (!this.transport) {
+      this.transport = createNativeXpcTransport(this.serviceName)
+    }
+    return this.transport
+  }
+
+  close(): void {
+    if (this.transport) {
+      try {
+        this.transport.close()
+      } catch {
+        // ignore close errors
+      }
+      this.transport = null
+    }
+  }
+
+  private async callJson<T>(
+    method: string,
+    payload: unknown = {},
+    signal?: AbortSignal,
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw createAbortError(signal)
+    }
+    const raw = await raceWithSignal(
+      this.getTransport().request(method, JSON.stringify(payload), timeoutMs),
       signal,
-    })
-    if (!res.ok) throw new Error(`daemon /health failed: HTTP ${res.status}`)
-    return await res.json() as GeminiStatus
+    )
+    return (raw ? JSON.parse(raw) : {}) as T
+  }
+
+  async health(signal?: AbortSignal): Promise<GeminiStatus> {
+    return await this.callJson<GeminiStatus>('health', {}, signal, 5_000)
   }
 
   async listModels(signal?: AbortSignal): Promise<ModelsResponse> {
-    const res = await fetch(`${this.baseUrl}/models`, {
-      headers: this.headers(),
-      signal,
-    })
-    if (!res.ok) throw new Error(`daemon /models failed: HTTP ${res.status}`)
-    return await res.json() as ModelsResponse
+    return await this.callJson<ModelsResponse>('models', {}, signal, 5_000)
   }
 
   async listChats(signal?: AbortSignal): Promise<ChatSummary[]> {
-    const res = await fetch(`${this.baseUrl}/chats`, {
-      headers: this.headers(),
-      signal,
-    })
-    if (!res.ok) throw new Error(`daemon /chats failed: HTTP ${res.status}`)
-    const data = await res.json() as { chats?: ChatSummary[] }
+    const data = await this.callJson<{ chats?: ChatSummary[] }>('chats_list', {}, signal, 15_000)
     return Array.isArray(data.chats) ? data.chats : []
   }
 
@@ -157,34 +216,16 @@ export class DaemonClient {
     description: string
     restartIfChanged?: boolean
   }): Promise<{ changed: boolean; restarted: boolean }> {
-    const res = await fetch(`${this.baseUrl}/mcp/register`, {
-      method: 'POST',
-      headers: this.headers({ 'content-type': 'application/json' }),
-      body: JSON.stringify(params),
-    })
-    if (!res.ok) {
-      const body = await res.text().catch(() => '')
-      throw new Error(`daemon /mcp/register failed: HTTP ${res.status} ${body}`)
-    }
-    return await res.json() as { changed: boolean; restarted: boolean }
+    return await this.callJson<{ changed: boolean; restarted: boolean }>('mcp_register', params, undefined, 15_000)
   }
 
   async stopChat(chatId: string): Promise<void> {
-    await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}/stop`, {
-      method: 'POST',
-      headers: this.headers(),
-    }).catch(() => undefined)
+    await this.callJson('chat_stop', { chatId }, undefined, 10_000).catch(() => undefined)
   }
 
   async stopTurn(turnId: number): Promise<StopTurnResponse | undefined> {
     try {
-      const res = await fetch(`${this.baseUrl}/turns/${encodeURIComponent(String(turnId))}/cancel`, {
-        method: 'POST',
-        headers: this.headers({ connection: 'close' }),
-        signal: AbortSignal.timeout(8_000),
-      })
-      if (!res.ok) return undefined
-      const data = await res.json() as StopTurnResponse
+      const data = await this.callJson<StopTurnResponse>('stop_turn', { turnId }, undefined, 8_000)
       if (data && typeof data.submitted === 'boolean') {
         return data
       }
@@ -195,162 +236,102 @@ export class DaemonClient {
   }
 
   async deleteChat(chatId: string): Promise<void> {
-    await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}`, {
-      method: 'DELETE',
-      headers: this.headers(),
-    }).catch(() => undefined)
+    await this.callJson('chat_delete', { chatId }, undefined, 15_000).catch(() => undefined)
   }
 
   async setWindow(show: boolean): Promise<void> {
-    const res = await fetch(`${this.baseUrl}/window`, {
-      method: 'POST',
-      headers: this.headers({ 'content-type': 'application/json' }),
-      body: JSON.stringify({ show }),
-    })
-    if (!res.ok) throw new Error(`daemon /window failed: HTTP ${res.status}`)
+    await this.callJson('window_set', { show }, undefined, 5_000)
   }
 
   async restartGemini(): Promise<void> {
-    const res = await fetch(`${this.baseUrl}/restart`, {
-      method: 'POST',
-      headers: this.headers(),
-    })
-    if (!res.ok) throw new Error(`daemon /restart failed: HTTP ${res.status}`)
+    await this.callJson('restart_gemini', {}, undefined, 10_000)
   }
 
   async openAccessibility(): Promise<void> {
-    const res = await fetch(`${this.baseUrl}/accessibility/open`, {
-      method: 'POST',
-      headers: this.headers(),
-    })
-    if (!res.ok) throw new Error(`daemon /accessibility/open failed: HTTP ${res.status}`)
+    await this.callJson('accessibility_open', {}, undefined, 5_000)
   }
 
   async refreshModels(): Promise<string[]> {
-    const res = await fetch(`${this.baseUrl}/models/refresh`, {
-      method: 'POST',
-      headers: this.headers(),
-    })
-    if (!res.ok) throw new Error(`daemon /models/refresh failed: HTTP ${res.status}`)
-    const data = await res.json() as { models?: string[] }
+    const data = await this.callJson<{ models?: string[] }>('models_refresh', {}, undefined, 30_000)
     return Array.isArray(data.models) ? data.models : []
   }
 
   async selectModel(model: string): Promise<string> {
-    const res = await fetch(`${this.baseUrl}/models/select`, {
-      method: 'POST',
-      headers: this.headers({ 'content-type': 'application/json' }),
-      body: JSON.stringify({ model }),
-    })
-    if (!res.ok) throw new Error(`daemon /models/select failed: HTTP ${res.status}`)
-    const data = await res.json() as { currentModel?: string }
+    const data = await this.callJson<{ currentModel?: string }>('models_select', { model }, undefined, 15_000)
     return data.currentModel ?? model
   }
 
   async cleanupChats(): Promise<number> {
-    const res = await fetch(`${this.baseUrl}/chats/cleanup`, {
-      method: 'POST',
-      headers: this.headers(),
-    })
-    if (!res.ok) throw new Error(`daemon /chats/cleanup failed: HTTP ${res.status}`)
-    const data = await res.json() as { deleted?: number }
+    const data = await this.callJson<{ deleted?: number }>('chats_cleanup', {}, undefined, 30_000)
     return data.deleted ?? 0
   }
 
   async resetTelemetry(): Promise<number> {
-    const res = await fetch(`${this.baseUrl}/telemetry/reset`, {
-      method: 'POST',
-      headers: this.headers(),
-    })
-    if (!res.ok) throw new Error(`daemon /telemetry/reset failed: HTTP ${res.status}`)
-    const data = await res.json() as { resetEpoch?: number }
+    const data = await this.callJson<{ resetEpoch?: number }>('telemetry_reset', {}, undefined, 5_000)
     return data.resetEpoch ?? 0
   }
 
   async selftest(): Promise<Array<{ name: string; ok: boolean; detail: string }>> {
-    const res = await fetch(`${this.baseUrl}/selftest`, {
-      method: 'POST',
-      headers: this.headers(),
-    })
-    if (!res.ok) throw new Error(`daemon /selftest failed: HTTP ${res.status}`)
-    const data = await res.json() as { items?: Array<{ name: string; ok: boolean; detail: string }> }
+    const data = await this.callJson<{ items?: Array<{ name: string; ok: boolean; detail: string }> }>(
+      'selftest',
+      {},
+      undefined,
+      30_000,
+    )
     return Array.isArray(data.items) ? data.items : []
   }
 
   async pressCard(chatId: string, cardKey: string, buttonId: string): Promise<void> {
-    await fetch(`${this.baseUrl}/chats/${encodeURIComponent(chatId)}/card`, {
-      method: 'POST',
-      headers: this.headers({ 'content-type': 'application/json' }),
-      body: JSON.stringify({ cardKey, buttonId }),
-    }).catch(() => undefined)
+    await this.callJson('chat_press_card', { chatId, cardKey, buttonId }, undefined, 10_000).catch(() => undefined)
   }
 
   async pushTelemetry(payload: unknown): Promise<{ resetEpoch?: number } | undefined> {
     try {
-      const res = await fetch(`${this.baseUrl}/telemetry`, {
-        method: 'POST',
-        headers: this.headers({ 'content-type': 'application/json' }),
-        body: JSON.stringify(payload),
-      })
-      if (!res.ok) return undefined
-      return await res.json() as { resetEpoch?: number }
+      return await this.callJson<{ resetEpoch?: number }>('telemetry', payload, undefined, 5_000)
     } catch {
       return undefined
     }
   }
 
   async *sendTurnStream(payload: SendTurnPayload, signal?: AbortSignal): AsyncIterable<DaemonStreamEvent> {
-    const res = await fetch(`${this.baseUrl}/turns`, {
-      method: 'POST',
-      headers: this.headers({ 'content-type': 'application/json', accept: 'text/event-stream' }),
-      body: JSON.stringify(payload),
-      signal,
-    })
-    if (!res.ok || !res.body) {
-      const body = await res.text().catch(() => '')
-      throw new Error(`daemon /turns failed: HTTP ${res.status} ${body}`)
+    if (signal?.aborted) {
+      throw createAbortError(signal)
     }
+    const stream = await raceWithSignal(
+      this.getTransport().openStream('send_turn', JSON.stringify(payload), 15_000),
+      signal,
+    )
 
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-
-    const parseFrame = (frame: string): DaemonStreamEvent | undefined => {
-      const dataLines = frame
-        .split('\n')
-        .filter(line => line.startsWith('data:'))
-        .map(line => line.slice(5).trimStart())
-      if (dataLines.length === 0) return undefined
-      const raw = dataLines.join('\n')
-      if (!raw) return undefined
+    const onAbort = () => {
       try {
-        return JSON.parse(raw) as DaemonStreamEvent
+        stream.close()
       } catch {
-        return undefined
+        // ignore close errors
       }
     }
+    signal?.addEventListener('abort', onAbort, { once: true })
 
     try {
       while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
-        let idx = buffer.indexOf('\n\n')
-        while (idx !== -1) {
-          const frame = buffer.slice(0, idx)
-          buffer = buffer.slice(idx + 2)
-          idx = buffer.indexOf('\n\n')
-          const ev = parseFrame(frame)
-          if (ev) yield ev
+        if (signal?.aborted) {
+          throw createAbortError(signal)
+        }
+        const raw = await stream.nextEvent()
+        if (raw === null) break
+        if (!raw) continue
+        try {
+          yield JSON.parse(raw) as DaemonStreamEvent
+        } catch {
+          // Ignore malformed event frames.
         }
       }
-      buffer += decoder.decode().replace(/\r\n/g, '\n')
-      if (buffer.trim()) {
-        const ev = parseFrame(buffer)
-        if (ev) yield ev
-      }
     } finally {
-      reader.releaseLock()
+      signal?.removeEventListener('abort', onAbort)
+      try {
+        stream.close()
+      } catch {
+        // ignore close errors
+      }
     }
   }
 }

@@ -35,17 +35,6 @@ function dataDir(): string {
   return join(homedir(), '.dsh-gemini')
 }
 
-function readDaemonToken(explicit?: string): string | undefined {
-  const direct = explicit?.trim() || process.env.DSH_GEMINI_DAEMON_TOKEN?.trim()
-  if (direct) return direct
-  try {
-    const tok = readFileSync(join(dataDir(), 'daemon.token'), 'utf8').trim()
-    return tok.length >= 16 ? tok : undefined
-  } catch {
-    return undefined
-  }
-}
-
 function loadOrCreateMcpToken(explicit?: string): string {
   const direct = explicit?.trim()
   if (direct) return direct
@@ -223,10 +212,7 @@ interface ArchiveCleanupAttempt {
 export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const config = resolvePluginConfig(rawConfig)
 
-  const daemon = new DaemonClient(
-    config.daemonUrl.replace(/\/+$/, ''),
-    () => readDaemonToken(config.daemonToken),
-  )
+  const daemon = new DaemonClient(process.env.DSH_GEMINI_XPC_SERVICE)
   const token = loadOrCreateMcpToken(config.mcpToken)
   const turnBridge = new TurnBridgeRegistry()
   const tokenTracker = new TokenUsageTracker()
@@ -704,7 +690,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       // Auto-start the standalone DSH Gemini Tauri daemon if offline.
       if (config.autoStartDaemon) {
         await ensureDaemonRunning({
-          daemonUrl: config.daemonUrl,
+          daemon,
           daemonAppPath: config.daemonAppPath,
           logger: ctx.logger,
         })
@@ -725,7 +711,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           restartedForMcp = reg.restarted
           ctx.logger.info(`dsh-gemini MCP registered (changed=${reg.changed}, restarted=${reg.restarted})`)
         } catch (err: unknown) {
-          ctx.logger.warn(`dsh-gemini failed to register MCP with daemon at ${config.daemonUrl}: ${String(err)}`)
+          ctx.logger.warn(`dsh-gemini failed to register MCP with daemon via XPC (${daemon.xpcServiceName}): ${String(err)}`)
         }
 
         if (!restartedForMcp && !disposed) {
@@ -771,6 +757,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       archiveCleanups.clear()
       turnBridge.disposeAll()
       disposeAdapter()
+      daemon.close()
       const lease = presetLease
       presetLease = undefined
       const disposeLease = lease?.[Symbol.asyncDispose]

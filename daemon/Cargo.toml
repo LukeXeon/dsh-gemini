@@ -10,10 +10,8 @@ name = "dsh-gemini-daemon"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.8"
+dsh-gemini-xpc = { path = "../crates/dsh-gemini-xpc" }
 tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
-futures-util = "0.3"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,9 +37,3 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-
-[profile.release]
-codegen-units = 4
-lto = "thin"
-opt-level = 3
-strip = "debuginfo"

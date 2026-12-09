@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Self-hosting relay restart: rebuild DSH Gemini.app + plugin first, then detach and smoothly
-# restart both DSH Gemini.app and `dsh web` after 2s so the current agent turn can finish cleanly.
+# restart both DSH Gemini.app (via LaunchAgent XPC) and `dsh web` after 2s so the current agent turn can finish cleanly.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PATH="${DSH_GEMINI_APP_DIR:-/Applications}/DSH Gemini.app"
+LABEL="io.dsh.gemini-daemon"
+PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
+GUI_DOMAIN="gui/$(id -u)"
 DSH_LOG="/tmp/dsh-gemini-web.log"
 RESTART_LOG="/tmp/dsh-gemini-restart.log"
 
@@ -29,8 +32,8 @@ fi
 echo "[dsh-gemini] 2/2 Building DSH plugin..."
 (cd "$ROOT/plugin" && pnpm build)
 
-OLD_DAEMON_PIDS="$(lsof -tiTCP:41936 -sTCP:LISTEN || pgrep -f "dsh-gemini-daemon" || true)"
-OLD_DSH_PIDS="$(lsof -tiTCP:3080 -sTCP:LISTEN || true)"
+OLD_DAEMON_PIDS="$(lsof -tiTCP:41936 -sTCP:LISTEN 2>/dev/null || pgrep -f "dsh-gemini-daemon" || true)"
+OLD_DSH_PIDS="$(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true)"
 
 # Detect the working directory of the running `dsh web` process so `pnpm dsh web` restarts cleanly.
 DSH_CWD="${DSH_REPO_DIR:-}"
@@ -46,15 +49,28 @@ DSH_CWD="${DSH_CWD:-$ROOT}"
 DELAY_SECS="${DSH_RESTART_DELAY_SECS:-2}"
 
 perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $ARGV[0] or open STDOUT, ">/dev/null"; open STDERR, ">&STDOUT"; shift @ARGV; exec @ARGV' -- "$RESTART_LOG" bash -c '
-  echo "[dsh-gemini-restart] $(date "+%Y-%m-%d %H:%M:%S") scheduled relay sleeping ${7}s..."
-  sleep "$7"
-  echo "[dsh-gemini-restart] stopping old daemon ($1) and dsh web ($2)..."
-  for pid in $1 $2; do
+  OLD_DAEMON_PIDS="$1"
+  OLD_DSH_PIDS="$2"
+  APP_PATH="$3"
+  ENSURE_BUNDLE="$4"
+  DSH_LOG="$5"
+  DSH_CWD="$6"
+  DELAY_SECS="$7"
+  GUI_DOMAIN="$8"
+  LABEL="$9"
+  PLIST_PATH="${10}"
+  APP_BIN="${APP_PATH}/Contents/MacOS/dsh-gemini-daemon"
+
+  echo "[dsh-gemini-restart] $(date "+%Y-%m-%d %H:%M:%S") scheduled relay sleeping ${DELAY_SECS}s..."
+  sleep "$DELAY_SECS"
+  echo "[dsh-gemini-restart] stopping old daemon ($OLD_DAEMON_PIDS) and dsh web ($OLD_DSH_PIDS)..."
+  launchctl bootout "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || true
+  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS; do
     kill "$pid" 2>/dev/null || true
   done
   for _ in $(seq 1 35); do
     alive=0
-    for pid in $1 $2; do
+    for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS; do
       if kill -0 "$pid" 2>/dev/null; then
         alive=1
         break
@@ -68,17 +84,19 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
     fi
     sleep 0.3
   done
-  for pid in $1 $2 $(lsof -tiTCP:41936 -tiTCP:3080 -tiTCP:41937 -sTCP:LISTEN 2>/dev/null || true); do
+  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS $(lsof -tiTCP:41936 -tiTCP:3080 -tiTCP:41937 -sTCP:LISTEN 2>/dev/null || true); do
     if kill -0 "$pid" 2>/dev/null; then
       kill -9 "$pid" 2>/dev/null || true
     fi
   done
   sleep 0.3
 
-  echo "[dsh-gemini-restart] launching $3 ..."
-  open -g -j -a "$3" --args --background
+  echo "[dsh-gemini-restart] bootstrapping LaunchAgent ${LABEL} (${PLIST_PATH})..."
+  launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null || true
+  launchctl kickstart -k "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || open -g -j -a "$APP_PATH" --args --background
   for _ in $(seq 1 40); do
-    if curl -sf http://127.0.0.1:41936/health >/dev/null 2>&1; then
+    if "$APP_BIN" ctl health >/dev/null 2>&1; then
+      echo "[dsh-gemini-restart] XPC daemon health check passed."
       break
     fi
     sleep 0.3
@@ -89,7 +107,7 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
     nvm use 24 >/dev/null 2>&1 || true
   fi
 
-  cd "$6"
+  cd "$DSH_CWD"
   if command -v pnpm >/dev/null 2>&1 && [[ -f package.json ]]; then
     DSH=(pnpm dsh)
   elif command -v dsh >/dev/null 2>&1; then
@@ -98,9 +116,9 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
     DSH=(npx --yes @deepseek-ai/dsh)
   fi
   # Link the bundle while dsh web is down so a live profile reload never sees it twice.
-  "$4" "${DSH[@]}" || echo "[dsh-gemini-restart] linking the plugin bundle failed; dsh web starts without it"
-  echo "[dsh-gemini-restart] starting dsh web in $6 -> $5"
-  exec "${DSH[@]}" web --no-open </dev/null >"$5" 2>&1
-' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$ROOT/scripts/ensure-bundle.sh" "$DSH_LOG" "$DSH_CWD" "$DELAY_SECS" &
+  "$ENSURE_BUNDLE" "${DSH[@]}" || echo "[dsh-gemini-restart] linking the plugin bundle failed; dsh web starts without it"
+  echo "[dsh-gemini-restart] starting dsh web in $DSH_CWD -> $DSH_LOG"
+  exec "${DSH[@]}" web --no-open </dev/null >"$DSH_LOG" 2>&1
+' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$ROOT/scripts/ensure-bundle.sh" "$DSH_LOG" "$DSH_CWD" "$DELAY_SECS" "$GUI_DOMAIN" "$LABEL" "$PLIST_PATH" &
 
-echo "已安排在 ${DELAY_SECS} 秒后接力重启 DSH Gemini.app 与 DSH Web UI（cwd: ${DSH_CWD}，接力日志：${RESTART_LOG}，服务日志：${DSH_LOG}），刷新浏览器即可接续当前会话。"
+echo "已安排在 ${DELAY_SECS} 秒后接力重启 DSH Gemini.app (LaunchAgent XPC) 与 DSH Web UI（cwd: ${DSH_CWD}，接力日志：${RESTART_LOG}，服务日志：${DSH_LOG}），刷新浏览器即可接续当前会话。"

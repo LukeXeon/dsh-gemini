@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dsh-gemini-xpc",
+    "daemon",
+    "plugin/native",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+
+[profile.release]
+codegen-units = 4
+lto = "thin"
+opt-level = 3
+strip = "debuginfo"

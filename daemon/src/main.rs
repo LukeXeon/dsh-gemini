@@ -7,10 +7,11 @@ mod types;
 
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
-use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::time::Duration;
 
+use dsh_gemini_xpc::{XpcClient, XpcServer, DEFAULT_MACH_SERVICE_NAME};
 use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
 use serde_json::json;
 use tauri::image::Image;
@@ -31,7 +32,102 @@ thread_local! {
 
 struct ManagedState {
     app_state: Arc<AppState>,
-    port: u16,
+    xpc_service: String,
+}
+
+fn xpc_service_name() -> String {
+    std::env::var("DSH_GEMINI_XPC_SERVICE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MACH_SERVICE_NAME.to_string())
+}
+
+fn run_ctl_cli(args: &[String]) -> i32 {
+    let service = xpc_service_name();
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to create tokio runtime: {e}");
+            return 1;
+        }
+    };
+
+    rt.block_on(async move {
+        let client = match XpcClient::connect_mach_service(&service) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("XPC connect failed: {e}");
+                return 1;
+            }
+        };
+        let timeout = Some(Duration::from_secs(6));
+        let cmd = args.first().map(String::as_str).unwrap_or("health");
+        let sub = args.get(1).map(String::as_str);
+
+        let res: Result<Vec<u8>, String> = match cmd {
+            "health" => client
+                .request("health", b"{}", timeout)
+                .await
+                .map_err(|e| e.to_string()),
+            "panel" => client
+                .request("panel_show", b"{}", timeout)
+                .await
+                .map_err(|e| e.to_string()),
+            "restart" => client
+                .request("restart_gemini", b"{}", timeout)
+                .await
+                .map_err(|e| e.to_string()),
+            "window" => match sub.unwrap_or("status") {
+                "show" => client
+                    .request("window_set", br#"{"show":true}"#, timeout)
+                    .await
+                    .map_err(|e| e.to_string()),
+                "hide" => client
+                    .request("window_set", br#"{"show":false}"#, timeout)
+                    .await
+                    .map_err(|e| e.to_string()),
+                "status" => client
+                    .request("health", b"{}", timeout)
+                    .await
+                    .map_err(|e| e.to_string()),
+                "toggle" => match client.request("health", b"{}", timeout).await {
+                    Ok(bytes) => {
+                        let shown = serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .ok()
+                            .and_then(|v| v.get("showWindow").and_then(|b| b.as_bool()))
+                            .unwrap_or(false);
+                        let body = if shown {
+                            br#"{"show":false}"#.as_slice()
+                        } else {
+                            br#"{"show":true}"#.as_slice()
+                        };
+                        client
+                            .request("window_set", body, timeout)
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                },
+                other => Err(format!("unknown window action: {other}")),
+            },
+            other => Err(format!("unknown ctl command: {other}")),
+        };
+
+        match res {
+            Ok(bytes) => {
+                println!("{}", String::from_utf8_lossy(&bytes));
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    })
 }
 
 /// Acquire a non-blocking exclusive flock on `~/.dsh-gemini/daemon.lock` so concurrent
@@ -93,7 +189,7 @@ fn get_dashboard(state: State<'_, ManagedState>) -> serde_json::Value {
     json!({
         "status": status,
         "telemetry": telemetry,
-        "port": state.port,
+        "xpcService": state.xpc_service,
     })
 }
 
@@ -176,11 +272,25 @@ fn repair_mcp_config(state: State<'_, ManagedState>) -> Result<RegisterMcpRespon
 }
 
 fn main() {
+    let cli_args: Vec<String> = std::env::args().collect();
+    if cli_args.get(1).map(String::as_str) == Some("ctl") {
+        let code = run_ctl_cli(&cli_args[2..]);
+        std::process::exit(code);
+    }
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let background_launch = cli_args.iter().any(|a| a == "--background")
+        || std::env::var("DSH_GEMINI_BACKGROUND")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
     let instance_lock = match acquire_instance_lock() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
+            if !background_launch {
+                let _ = run_ctl_cli(&["panel".to_string()]);
+            }
             log::info!("another dsh-gemini-daemon instance is already running; exiting cleanly");
             return;
         }
@@ -190,15 +300,7 @@ fn main() {
         }
     };
 
-    let background_launch = std::env::args().any(|a| a == "--background")
-        || std::env::var("DSH_GEMINI_BACKGROUND")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-
-    let port: u16 = std::env::var("DSH_GEMINI_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(41936);
+    let xpc_service = xpc_service_name();
     let keep_hidden = std::env::var("DSH_GEMINI_KEEP_HIDDEN")
         .map(|v| v != "0" && v.to_lowercase() != "false")
         .unwrap_or(true);
@@ -233,17 +335,10 @@ fn main() {
         *slot.borrow_mut() = vdisp_owner;
     });
 
-    let daemon_token = match types::ensure_daemon_token() {
-        Ok(tok) => Some(tok),
-        Err(e) => {
-            log::error!("failed to initialize daemon auth token: {e}");
-            None
-        }
-    };
-
     let (gemini, mut events) = GeminiHandle::spawn(false, keep_hidden, vdisp_handle);
-    let app_state = AppState::new(gemini.clone(), daemon_token);
+    let app_state = AppState::new(gemini.clone());
     let server_state = app_state.clone();
+    let server_xpc_service = xpc_service.clone();
     let shutdown_gemini = gemini.clone();
 
     let app = tauri::Builder::default()
@@ -251,7 +346,7 @@ fn main() {
         .activate_ignoring_other_apps(!background_launch)
         .manage(ManagedState {
             app_state: app_state.clone(),
-            port,
+            xpc_service,
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
@@ -276,11 +371,18 @@ fn main() {
 
             let app_handle = app.handle().clone();
             ax_guide::register_app_handle(app_handle.clone());
+            let panel_handle = app_handle.clone();
+            server_state.set_show_panel_callback(Arc::new(move || {
+                let h = panel_handle.clone();
+                let _ = panel_handle.run_on_main_thread(move || {
+                    show_control_panel(&h);
+                });
+            }));
             let pump_state = server_state.clone();
 
-            // Start the Axum HTTP server + driver event pump on a background Tokio runtime.
+            // Start the native macOS XPC MachService listener + driver event pump on a background Tokio runtime.
             std::thread::Builder::new()
-                .name("dsh-gemini-http".into())
+                .name("dsh-gemini-xpc".into())
                 .spawn(move || {
                     let rt = match tokio::runtime::Builder::new_multi_thread()
                         .enable_all()
@@ -322,22 +424,27 @@ fn main() {
                             }
                         });
 
-                        let router = api::router(pump_state);
-                        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                        log::info!("dsh-gemini-daemon listening on http://{addr}");
-                        match tokio::net::TcpListener::bind(addr).await {
-                            Ok(listener) => {
-                                if let Err(e) = axum::serve(listener, router).await {
-                                    log::error!("HTTP server exited with error: {e}");
-                                }
+                        let handler = api::xpc_handler(pump_state);
+                        match XpcServer::bind_mach_service(
+                            &server_xpc_service,
+                            tokio::runtime::Handle::current(),
+                            handler,
+                        ) {
+                            Ok(_server) => {
+                                log::info!(
+                                    "dsh-gemini-daemon listening on macOS XPC MachService: {server_xpc_service}"
+                                );
+                                std::future::pending::<()>().await;
                             }
                             Err(e) => {
-                                log::error!("failed to bind http://{addr}: {e}");
+                                log::error!(
+                                    "failed to bind XPC MachService {server_xpc_service}: {e}"
+                                );
                             }
                         }
                     });
                 })
-                .expect("spawn http thread");
+                .expect("spawn xpc thread");
 
             // Build macOS menu bar tray icon and menu.
             let show_panel_item = MenuItem::with_id(app, "show_panel", "打开控制面板", true, None::<&str>)?;

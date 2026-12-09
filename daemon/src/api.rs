@@ -1,29 +1,21 @@
 use std::collections::{HashMap, VecDeque};
-use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Request, State};
-use axum::http::{header, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use dsh_gemini_xpc::{XpcRequest, XpcRequestHandler, XpcStreamSender};
 use parking_lot::Mutex;
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tokio_stream::StreamExt;
 
 use crate::gemini::setup::{self, DEFAULT_SERVER_NAME};
 use crate::gemini::worker::{Event as DriverEvent, GeminiHandle, SendTurnParams};
 use crate::types::{
     data_dir, quota_exhausted_message, ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus,
-    PressCardRequest, QuotaState, RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest,
-    SendTurnOutcome, SendTurnRequest, StreamEvent, WindowRequest,
+    QuotaState, RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest, SendTurnOutcome,
+    SendTurnRequest, StreamEvent, WindowRequest,
 };
 
 /// Fallback idle timeout (when Gemini has not emitted an explicit `finished` marker yet).
@@ -120,17 +112,6 @@ fn should_complete_on_idle(c: IdleCheck) -> bool {
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn zeroed_token_usage(existing: Option<&serde_json::Value>) -> serde_json::Value {
     let tokenizer = existing
         .and_then(|t| t.get("tokenizer"))
@@ -152,7 +133,7 @@ pub struct AppState {
     pub gemini: GeminiHandle,
     pub status: Mutex<GeminiStatus>,
     pub telemetry: Mutex<serde_json::Value>,
-    pub auth_token: Option<String>,
+    on_show_panel: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     token_reset_epoch: AtomicU64,
     last_mcp_reg: Mutex<Option<RegisterMcpRequest>>,
     active_turns: Mutex<HashMap<i64, ActiveTurn>>,
@@ -162,12 +143,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(gemini: GeminiHandle, auth_token: Option<String>) -> Arc<Self> {
+    pub fn new(gemini: GeminiHandle) -> Arc<Self> {
         Arc::new(Self {
             gemini,
             status: Mutex::new(GeminiStatus::default()),
             telemetry: Mutex::new(json!({})),
-            auth_token,
+            on_show_panel: Mutex::new(None),
             token_reset_epoch: AtomicU64::new(0),
             last_mcp_reg: Mutex::new(None),
             active_turns: Mutex::new(HashMap::new()),
@@ -175,6 +156,16 @@ impl AppState {
             turn_control_order: Mutex::new(VecDeque::new()),
             next_turn_id: AtomicI64::new(1),
         })
+    }
+
+    pub fn set_show_panel_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_show_panel.lock() = Some(cb);
+    }
+
+    pub fn trigger_show_panel(&self) {
+        if let Some(cb) = self.on_show_panel.lock().clone() {
+            cb();
+        }
     }
 
     fn register_turn_control(&self, turn_id: i64, initial_chat_id: Option<String>) -> Arc<TurnControl> {
@@ -609,156 +600,202 @@ impl AppState {
     }
 }
 
-async fn guard_http_request(
-    State(st): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    // Reject all browser cross-origin / CSRF requests unconditionally (Tauri UI uses IPC invoke).
-    if req.headers().contains_key(header::ORIGIN) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "cross-origin requests are forbidden" })),
-        )
-            .into_response();
-    }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnIdRequest {
+    turn_id: i64,
+}
 
-    // Require local bearer token on every route except read-only loopback `/health` probes.
-    if req.uri().path() != "/health" {
-        if let Some(expected) = st.auth_token.as_deref() {
-            let authorized = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(|got| constant_time_eq(got.trim().as_bytes(), expected.as_bytes()))
-                .unwrap_or(false);
-            if !authorized {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({ "error": "unauthorized" })),
-                )
-                    .into_response();
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatIdRequest {
+    chat_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatPressCardRequest {
+    chat_id: String,
+    card_key: String,
+    button_id: String,
+}
+
+fn parse_payload<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(bytes).map_err(|e| format!("invalid request payload: {e}"))
+}
+
+fn encode_json<T: serde::Serialize>(val: &T) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(val).map_err(|e| format!("failed to serialize response: {e}"))
+}
+
+pub fn xpc_handler(state: Arc<AppState>) -> XpcRequestHandler {
+    Arc::new(move |req: XpcRequest| {
+        let st = state.clone();
+        Box::pin(async move { dispatch_xpc_request(st, req).await })
+    })
+}
+
+async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<u8>, String> {
+    match req.method.as_str() {
+        "health" => {
+            let status = st.status.lock().clone();
+            encode_json(&status)
+        }
+        "dashboard" => {
+            let status = st.status.lock().clone();
+            let telemetry = st.telemetry.lock().clone();
+            encode_json(&json!({
+                "status": status,
+                "telemetry": telemetry,
+                "resetEpoch": st.current_reset_epoch(),
+            }))
+        }
+        "telemetry" => {
+            let payload: serde_json::Value = parse_payload(&req.payload)?;
+            let reset_epoch = st.ingest_telemetry(payload);
+            encode_json(&json!({ "ok": true, "resetEpoch": reset_epoch }))
+        }
+        "telemetry_reset" => {
+            let reset_epoch = st.reset_token_usage();
+            encode_json(&json!({ "ok": true, "resetEpoch": reset_epoch }))
+        }
+        "models" => {
+            let s = st.status.lock().clone();
+            encode_json(&json!({
+                "phase": s.phase,
+                "models": s.models,
+                "currentModel": s.current_model,
+                "modelsSyncedAtMs": s.models_synced_at_ms,
+            }))
+        }
+        "models_refresh" => {
+            let models = st.gemini.refresh_models().await?;
+            encode_json(&json!({ "models": models }))
+        }
+        "models_select" => {
+            let body: SelectModelRequest = parse_payload(&req.payload)?;
+            let chosen = st.gemini.select_model(&body.model).await?;
+            encode_json(&json!({ "ok": true, "currentModel": chosen }))
+        }
+        "send_turn" => {
+            let body: SendTurnRequest = parse_payload(&req.payload)?;
+            let stream = req
+                .stream
+                .ok_or_else(|| "send_turn requires a reverse XPC stream endpoint".to_string())?;
+            let turn_id = start_turn_stream(st, body, stream);
+            encode_json(&json!({ "ok": true, "turnId": turn_id }))
+        }
+        "stop_turn" => {
+            let body: TurnIdRequest = parse_payload(&req.payload)?;
+            let outcome = st.stop_turn_by_id(body.turn_id).await?;
+            encode_json(&json!({
+                "ok": true,
+                "submitted": outcome.submitted,
+                "chatId": outcome.chat_id,
+                "stopped": outcome.stopped,
+            }))
+        }
+        "chats_list" => {
+            let chats = st.gemini.list_chats().await?;
+            encode_json(&json!({ "chats": chats }))
+        }
+        "chats_cleanup" => {
+            let deleted = st.gemini.cleanup_inactive_chats().await?;
+            encode_json(&json!({ "ok": true, "deleted": deleted }))
+        }
+        "chat_stop" => {
+            let body: ChatIdRequest = parse_payload(&req.payload)?;
+            let removed_turns = st.stop_chat_by_id(&body.chat_id).await?;
+            encode_json(&json!({ "ok": true, "stoppedTurns": removed_turns }))
+        }
+        "chat_press_card" => {
+            let body: ChatPressCardRequest = parse_payload(&req.payload)?;
+            st.gemini
+                .press_card(&body.chat_id, &body.card_key, &body.button_id)
+                .await?;
+            encode_json(&json!({ "ok": true }))
+        }
+        "chat_delete" => {
+            let body: ChatIdRequest = parse_payload(&req.payload)?;
+            st.gemini.unwatch(&body.chat_id, None);
+            st.gemini.delete_chat(&body.chat_id).await?;
+            encode_json(&json!({ "ok": true }))
+        }
+        "window_set" => {
+            let body: WindowRequest = parse_payload(&req.payload)?;
+            st.gemini.show_window(body.show);
+            encode_json(&json!({ "ok": true }))
+        }
+        "panel_show" => {
+            st.trigger_show_panel();
+            encode_json(&json!({ "ok": true }))
+        }
+        "restart_gemini" => {
+            st.gemini.restart();
+            encode_json(&json!({ "ok": true }))
+        }
+        "selftest" => {
+            let items = st.gemini.selftest().await;
+            encode_json(&json!({ "items": items }))
+        }
+        "accessibility_open" => {
+            crate::ax_guide::open_system_settings_accessibility()?;
+            crate::ax_guide::show_async();
+            encode_json(&json!({ "ok": true }))
+        }
+        "mcp_register" => {
+            let body: RegisterMcpRequest = parse_payload(&req.payload)?;
+            let resp = st.apply_mcp_registration(body)?;
+            encode_json(&resp)
+        }
+        "mcp_repair" => {
+            let resp = st.repair_mcp_registration()?;
+            encode_json(&resp)
+        }
+        other => Err(format!("unknown XPC method: {other}")),
+    }
+}
+
+fn spawn_xpc_stream_pump(
+    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
+    stream: XpcStreamSender,
+) {
+    tokio::spawn(async move {
+        let mut seq: u64 = 0;
+        loop {
+            tokio::select! {
+                _ = stream.closed() => {
+                    // Client disconnected or crashed; dropping `rx` triggers `tx_disconnect.closed().await`.
+                    break;
+                }
+                maybe_ev = rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        stream.finish();
+                        break;
+                    };
+                    let is_terminal = matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+                    seq += 1;
+                    if let Ok(bytes) = serde_json::to_vec(&ev) {
+                        if !stream.send_event(seq, &bytes) {
+                            break;
+                        }
+                    }
+                    if is_terminal {
+                        stream.finish();
+                        break;
+                    }
+                }
             }
         }
-    }
-
-    next.run(req).await
+        drop(rx);
+    });
 }
 
-pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/dashboard", get(dashboard))
-        .route("/telemetry", post(update_telemetry))
-        .route("/telemetry/reset", post(reset_telemetry))
-        .route("/models", get(models))
-        .route("/models/refresh", post(refresh_models))
-        .route("/models/select", post(select_model))
-        .route("/turns", post(send_turn_stream))
-        .route("/turns/{turn_id}/cancel", post(stop_turn))
-        .route("/chats", get(list_chats))
-        .route("/chats/cleanup", post(cleanup_chats))
-        .route("/chats/{chat_id}/stop", post(stop_chat))
-        .route("/chats/{chat_id}/card", post(press_card))
-        .route("/chats/{chat_id}", delete(delete_chat))
-        .route("/window", post(set_window))
-        .route("/restart", post(restart_gemini))
-        .route("/selftest", post(run_selftest))
-        .route("/accessibility/open", post(open_accessibility))
-        .route("/mcp/register", post(register_mcp))
-        .route("/mcp/repair", post(repair_mcp))
-        .layer(middleware::from_fn_with_state(state.clone(), guard_http_request))
-        .with_state(state)
-}
-
-async fn health(State(st): State<Arc<AppState>>) -> Json<GeminiStatus> {
-    Json(st.status.lock().clone())
-}
-
-async fn dashboard(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let status = st.status.lock().clone();
-    let telemetry = st.telemetry.lock().clone();
-    Json(json!({
-        "status": status,
-        "telemetry": telemetry,
-        "resetEpoch": st.current_reset_epoch(),
-    }))
-}
-
-async fn update_telemetry(
-    State(st): State<Arc<AppState>>,
-    Json(payload): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let reset_epoch = st.ingest_telemetry(payload);
-    (
-        StatusCode::OK,
-        Json(json!({ "ok": true, "resetEpoch": reset_epoch })),
-    )
-}
-
-async fn reset_telemetry(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let reset_epoch = st.reset_token_usage();
-    (
-        StatusCode::OK,
-        Json(json!({ "ok": true, "resetEpoch": reset_epoch })),
-    )
-}
-
-async fn list_chats(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    match st.gemini.list_chats().await {
-        Ok(chats) => (StatusCode::OK, Json(json!({ "chats": chats }))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn cleanup_chats(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    match st.gemini.cleanup_inactive_chats().await {
-        Ok(deleted) => (StatusCode::OK, Json(json!({ "ok": true, "deleted": deleted }))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn models(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let s = st.status.lock().clone();
-    Json(json!({
-        "phase": s.phase,
-        "models": s.models,
-        "currentModel": s.current_model,
-        "modelsSyncedAtMs": s.models_synced_at_ms,
-    }))
-}
-
-async fn refresh_models(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    match st.gemini.refresh_models().await {
-        Ok(models) => (StatusCode::OK, Json(json!({ "models": models }))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn select_model(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<SelectModelRequest>,
-) -> impl IntoResponse {
-    match st.gemini.select_model(&req.model).await {
-        Ok(chosen) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "currentModel": chosen })),
-        )
-            .into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-fn stream_event_to_sse(ev: StreamEvent) -> Result<SseEvent, Infallible> {
-    let data = serde_json::to_string(&ev).unwrap_or_default();
-    Ok(SseEvent::default().data(data))
-}
-
-async fn send_turn_stream(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<SendTurnRequest>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>> {
+fn start_turn_stream(
+    st: Arc<AppState>,
+    req: SendTurnRequest,
+    stream: XpcStreamSender,
+) -> i64 {
     let turn_id = req
         .turn_id
         .unwrap_or_else(|| st.next_turn_id.fetch_add(1, Ordering::Relaxed));
@@ -798,9 +835,10 @@ async fn send_turn_stream(
     if let Some(message) = reject_msg {
         let _ = tx.send(StreamEvent::Error { message });
         drop(tx);
-        let stream = UnboundedReceiverStream::new(rx).map(stream_event_to_sse);
-        return Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)));
+        spawn_xpc_stream_pump(rx, stream);
+        return turn_id;
     }
+
     let ctrl = st.register_turn_control(turn_id, req.chat_id.clone());
     let st_clone = st.clone();
 
@@ -926,142 +964,14 @@ async fn send_turn_stream(
         }
     });
 
-    let stream = UnboundedReceiverStream::new(rx).map(stream_event_to_sse);
-
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-}
-
-async fn stop_turn(
-    State(st): State<Arc<AppState>>,
-    Path(turn_id): Path<i64>,
-) -> impl IntoResponse {
-    match st.stop_turn_by_id(turn_id).await {
-        Ok(outcome) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "submitted": outcome.submitted,
-                "chatId": outcome.chat_id,
-                "stopped": outcome.stopped,
-            })),
-        )
-            .into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn stop_chat(
-    State(st): State<Arc<AppState>>,
-    Path(chat_id): Path<String>,
-) -> impl IntoResponse {
-    match st.stop_chat_by_id(&chat_id).await {
-        Ok(removed_turns) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "stoppedTurns": removed_turns })),
-        )
-            .into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn press_card(
-    State(st): State<Arc<AppState>>,
-    Path(chat_id): Path<String>,
-    Json(req): Json<PressCardRequest>,
-) -> impl IntoResponse {
-    match st
-        .gemini
-        .press_card(&chat_id, &req.card_key, &req.button_id)
-        .await
-    {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn delete_chat(
-    State(st): State<Arc<AppState>>,
-    Path(chat_id): Path<String>,
-) -> impl IntoResponse {
-    st.gemini.unwatch(&chat_id, None);
-    match st.gemini.delete_chat(&chat_id).await {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn set_window(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<WindowRequest>,
-) -> impl IntoResponse {
-    st.gemini.show_window(req.show);
-    (StatusCode::OK, Json(json!({ "ok": true })))
-}
-
-async fn restart_gemini(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    st.gemini.restart();
-    (StatusCode::OK, Json(json!({ "ok": true })))
-}
-
-async fn run_selftest(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let items = st.gemini.selftest().await;
-    (StatusCode::OK, Json(json!({ "items": items })))
-}
-
-async fn open_accessibility() -> impl IntoResponse {
-    match crate::ax_guide::open_system_settings_accessibility() {
-        Ok(_) => {
-            crate::ax_guide::show_async();
-            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn register_mcp(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<RegisterMcpRequest>,
-) -> impl IntoResponse {
-    match st.apply_mcp_registration(req) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn repair_mcp(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    match st.repair_mcp_registration() {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
-    }
+    spawn_xpc_stream_pump(rx, stream);
+    turn_id
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    async fn send_raw_http(addr: std::net::SocketAddr, raw_req: &str) -> u16 {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream.write_all(raw_req.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.unwrap();
-        let head = String::from_utf8_lossy(&buf);
-        let status_line = head.lines().next().unwrap_or("");
-        status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0)
-    }
+    use dsh_gemini_xpc::{XpcClient, XpcServer};
 
     #[test]
     fn idle_fallback_does_not_fire_while_waiting_input_or_showing_card() {
@@ -1114,7 +1024,7 @@ mod tests {
     #[test]
     fn reset_token_usage_guards_against_stale_telemetry_overwrites() {
         let gemini = GeminiHandle::detached_for_test();
-        let state = AppState::new(gemini, None);
+        let state = AppState::new(gemini);
         state.ingest_telemetry(json!({
             "tokenUsage": { "turns": 5, "totalTokens": 12000 },
             "ackResetEpoch": 0,
@@ -1139,79 +1049,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_guard_blocks_cross_origin_and_enforces_bearer_token() {
+    async fn xpc_rpc_routes_work_and_panel_show_triggers_callback() {
         let gemini = GeminiHandle::detached_for_test();
-        let state = AppState::new(gemini, Some("secret-daemon-tok".into()));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(state)).await;
-        });
+        let state = AppState::new(gemini);
+        let panel_shown = Arc::new(AtomicBool::new(false));
+        let panel_flag = panel_shown.clone();
+        state.set_show_panel_callback(Arc::new(move || {
+            panel_flag.store(true, Ordering::Release);
+        }));
 
-        let s1 = send_raw_http(
-            addr,
-            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(s1, 200);
+        let (server, endpoint) =
+            XpcServer::bind_anonymous(tokio::runtime::Handle::current(), xpc_handler(state))
+                .unwrap();
+        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
 
-        let s2 = send_raw_http(
-            addr,
-            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(s2, 403);
+        let health_bytes = client
+            .request("health", b"{}", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let health: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
+        assert!(health.get("phase").is_some());
 
-        let s3 = send_raw_http(
-            addr,
-            "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(s3, 401);
+        let models_bytes = client
+            .request("models", b"{}", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let models: serde_json::Value = serde_json::from_slice(&models_bytes).unwrap();
+        assert!(models["models"].is_array());
 
-        let s4 = send_raw_http(
-            addr,
-            "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(s4, 401);
+        let _ = client
+            .request("panel_show", b"{}", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert!(panel_shown.load(Ordering::Acquire));
 
-        let s5 = send_raw_http(
-            addr,
-            "GET /models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-daemon-tok\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(s5, 200);
+        let err = client
+            .request("nonexistent_method", b"{}", Some(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown XPC method"));
 
-        let s6 = send_raw_http(
-            addr,
-            "POST /restart HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer secret-daemon-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(s6, 403);
-
-        srv.abort();
-    }
-
-    async fn send_raw_http_body(addr: std::net::SocketAddr, raw_req: &str) -> (u16, String) {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream.write_all(raw_req.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.unwrap();
-        let text = String::from_utf8_lossy(&buf).to_string();
-        let status = text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        let body = text
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b.to_string())
-            .unwrap_or_default();
-        (status, body)
+        server.shutdown();
     }
 
     #[tokio::test]
@@ -1219,12 +1097,11 @@ mod tests {
         use crate::gemini::worker::Cmd;
 
         let (gemini, rx) = GeminiHandle::with_receiver_for_test();
-        let state = AppState::new(gemini, None);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, router(state)).await;
-        });
+        let state = AppState::new(gemini);
+        let (server, endpoint) =
+            XpcServer::bind_anonymous(tokio::runtime::Handle::current(), xpc_handler(state))
+                .unwrap();
+        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
 
         // Fake driver thread simulating:
         // - turn 101: cancelled BEFORE send.press() (`submitted: false`)
@@ -1261,7 +1138,6 @@ mod tests {
                         while !cancel.load(Ordering::Acquire) {
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        // Simulate bounded sidebar harvest after active-pane stop.
                         std::thread::sleep(Duration::from_millis(30));
                         let _ = reply.send(Ok(SendTurnOutcome {
                             submitted: true,
@@ -1280,78 +1156,62 @@ mod tests {
         });
 
         // 1. Pre-send cancel (turn 101):
-        let body_101 = r#"{"turnId":101,"text":"unsent msg"}"#;
-        let mut sse_101 = TcpStream::connect(addr).await.unwrap();
-        sse_101
-            .write_all(
-                format!(
-                    "POST /turns HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body_101.len(),
-                    body_101
-                )
-                .as_bytes(),
+        let stream_101 = client
+            .open_stream(
+                "send_turn",
+                br#"{"turnId":101,"text":"unsent msg"}"#,
+                Some(Duration::from_secs(5)),
             )
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(25)).await;
-        let (st_101, resp_101) = send_raw_http_body(
-            addr,
-            "POST /turns/101/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(st_101, 200);
-        let json_101: serde_json::Value = serde_json::from_str(&resp_101).unwrap();
-        assert_eq!(json_101["submitted"], false);
-        assert!(json_101["chatId"].is_null());
-        drop(sse_101);
-
-        // 2. First-message post-click blind-spot cancel (turn 102):
-        let body_102 = r#"{"turnId":102,"text":"first msg in new session"}"#;
-        let mut sse_102 = TcpStream::connect(addr).await.unwrap();
-        sse_102
-            .write_all(
-                format!(
-                    "POST /turns HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body_102.len(),
-                    body_102
-                )
-                .as_bytes(),
+        let resp_101 = client
+            .request(
+                "stop_turn",
+                br#"{"turnId":101}"#,
+                Some(Duration::from_secs(5)),
             )
             .await
             .unwrap();
-        // Read initial SSE frame and confirm `submitted` event arrives BEFORE `started`!
-        let mut chunk = vec![0u8; 1024];
-        let mut collected = String::new();
-        for _ in 0..10 {
-            let n = sse_102.read(&mut chunk).await.unwrap();
-            collected.push_str(&String::from_utf8_lossy(&chunk[..n]));
-            if collected.contains(r#""type":"submitted""#) {
-                break;
-            }
-        }
-        assert!(collected.contains(r#""type":"submitted""#));
-        assert!(!collected.contains(r#""type":"started""#));
+        let json_101: serde_json::Value = serde_json::from_slice(&resp_101).unwrap();
+        assert_eq!(json_101["submitted"], false);
+        assert!(json_101["chatId"].is_null());
+        drop(stream_101);
 
-        // Now user interrupts BEFORE `started` is emitted: `/turns/102/cancel` must wait for harvest & return `chat_first_102`!
-        let (st_102, resp_102) = send_raw_http_body(
-            addr,
-            "POST /turns/102/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(st_102, 200);
-        let json_102: serde_json::Value = serde_json::from_str(&resp_102).unwrap();
+        // 2. First-message post-click blind-spot cancel (turn 102):
+        let mut stream_102 = client
+            .open_stream(
+                "send_turn",
+                br#"{"turnId":102,"text":"first msg in new session"}"#,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        let ev = stream_102.next_event().await.unwrap().unwrap();
+        let ev_json: serde_json::Value = serde_json::from_slice(&ev.payload).unwrap();
+        assert_eq!(ev_json["type"], "submitted");
+
+        let resp_102 = client
+            .request(
+                "stop_turn",
+                br#"{"turnId":102}"#,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        let json_102: serde_json::Value = serde_json::from_slice(&resp_102).unwrap();
         assert_eq!(json_102["submitted"], true);
         assert_eq!(json_102["chatId"], "chat_first_102");
 
-        drop(sse_102);
-        srv.abort();
+        drop(stream_102);
+        server.shutdown();
         let _ = worker_thread.join();
     }
 
     #[test]
     fn quota_banner_without_answer_fails_turn_but_answered_turn_completes() {
         let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
-        let state = AppState::new(gemini, None);
+        let state = AppState::new(gemini);
         let observe = |turn_id: i64, quota_exhausted: bool, markdown: Option<&str>| {
             let (tx, mut rx) = mpsc::unbounded_channel();
             state.active_turns.lock().insert(
@@ -1473,7 +1333,7 @@ mod tests {
     #[test]
     fn finished_stabilization_window_captures_late_markdown_tail() {
         let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
-        let state = AppState::new(gemini, None);
+        let state = AppState::new(gemini);
         let (tx, mut rx) = mpsc::unbounded_channel();
         state.active_turns.lock().insert(
             77,
@@ -1535,13 +1395,13 @@ mod tests {
     #[tokio::test]
     async fn duplicate_turn_id_and_concurrency_cap_are_rejected() {
         let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
-        let state = AppState::new(gemini, None);
-        let app = router(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let state = AppState::new(gemini);
+        let (server, endpoint) = XpcServer::bind_anonymous(
+            tokio::runtime::Handle::current(),
+            xpc_handler(state.clone()),
+        )
+        .unwrap();
+        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
 
         // Pre-populate active turn 500 to test duplicate turn_id rejection.
         let (tx_existing, _rx_existing) = mpsc::unbounded_channel();
@@ -1559,19 +1419,16 @@ mod tests {
             },
         );
 
-        let post_turn = |payload: &str| {
-            format!(
-                "POST /turns HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                payload.len(),
-                payload
+        let mut dup_stream = client
+            .open_stream(
+                "send_turn",
+                br#"{"turnId":500,"text":"duplicate"}"#,
+                Some(Duration::from_secs(5)),
             )
-        };
-        let (dup_status, dup_body) = send_raw_http_body(
-            addr,
-            &post_turn(r#"{"turnId":500,"text":"duplicate"}"#),
-        )
-        .await;
-        assert_eq!(dup_status, 200);
+            .await
+            .unwrap();
+        let dup_ev = dup_stream.next_event().await.unwrap().unwrap();
+        let dup_body = String::from_utf8_lossy(&dup_ev.payload);
         assert!(dup_body.contains("重复的 turn_id"), "got: {dup_body}");
 
         // Fill up to MAX_CONCURRENT_ACTIVE_TURNS to test concurrency cap rejection.
@@ -1591,14 +1448,18 @@ mod tests {
                 },
             );
         }
-        let (cap_status, cap_body) = send_raw_http_body(
-            addr,
-            &post_turn(r#"{"turnId":999,"text":"over cap"}"#),
-        )
-        .await;
-        assert_eq!(cap_status, 200);
+        let mut cap_stream = client
+            .open_stream(
+                "send_turn",
+                br#"{"turnId":999,"text":"over cap"}"#,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        let cap_ev = cap_stream.next_event().await.unwrap().unwrap();
+        let cap_body = String::from_utf8_lossy(&cap_ev.payload);
         assert!(cap_body.contains("并发上限"), "got: {cap_body}");
 
-        srv.abort();
+        server.shutdown();
     }
 }

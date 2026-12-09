@@ -5,11 +5,7 @@
 //    via the pure-data `Symbol.for('schemastery')` AST graph.
 
 export interface PluginConfig {
-  /** Base URL of the local Rust/Tauri DSH Gemini daemon. */
-  daemonUrl?: string
-  /** Optional bearer token for authenticating with `dsh-gemini-daemon` (defaults to `~/.dsh-gemini/daemon.token`). */
-  daemonToken?: string
-  /** Optional path to the standalone `DSH Gemini.app` bundle for auto-start. */
+  /** Optional path to the standalone `DSH Gemini.app` bundle for auto-start fallback. */
   daemonAppPath?: string
   /** Whether to automatically launch `DSH Gemini.app` / daemon when DSH starts. */
   autoStartDaemon?: boolean
@@ -28,8 +24,6 @@ export interface PluginConfig {
 }
 
 export interface ResolvedPluginConfig {
-  daemonUrl: string
-  daemonToken?: string
   daemonAppPath?: string
   autoStartDaemon: boolean
   provider: string
@@ -81,8 +75,6 @@ function node(
 
 export function resolvePluginConfig(raw: PluginConfig = {}): ResolvedPluginConfig {
   return {
-    daemonUrl: raw.daemonUrl ?? 'http://127.0.0.1:41936',
-    ...(raw.daemonToken !== undefined ? { daemonToken: raw.daemonToken } : {}),
     ...(raw.daemonAppPath !== undefined ? { daemonAppPath: raw.daemonAppPath } : {}),
     autoStartDaemon: raw.autoStartDaemon ?? true,
     provider: raw.provider ?? 'gemini-desktop',
@@ -128,19 +120,6 @@ export function validatePluginConfig(input: unknown): StandardSchemaResult<Resol
     return val
   }
 
-  const daemonUrl = checkString('daemonUrl', true)
-  if (daemonUrl !== undefined) {
-    try {
-      const parsed = new URL(daemonUrl)
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        issues.push({ path: ['daemonUrl'], message: 'daemonUrl must use http:// or https://' })
-      }
-    } catch {
-      issues.push({ path: ['daemonUrl'], message: 'daemonUrl must be a valid URL' })
-    }
-  }
-
-  const daemonToken = checkString('daemonToken')
   const daemonAppPath = checkString('daemonAppPath')
   const autoStartDaemon = checkBoolean('autoStartDaemon')
   const provider = checkString('provider', true)
@@ -164,8 +143,6 @@ export function validatePluginConfig(input: unknown): StandardSchemaResult<Resol
 
   return {
     value: resolvePluginConfig({
-      ...(daemonUrl !== undefined ? { daemonUrl } : {}),
-      ...(daemonToken !== undefined ? { daemonToken } : {}),
       ...(daemonAppPath !== undefined ? { daemonAppPath } : {}),
       ...(autoStartDaemon !== undefined ? { autoStartDaemon } : {}),
       ...(provider !== undefined ? { provider } : {}),
@@ -194,21 +171,6 @@ export const Config: NativeSchemaNode & {
       },
     },
     {
-      daemonUrl: node('string', {
-        default: 'http://127.0.0.1:41936',
-        min: 1,
-        description: {
-          en: 'Base HTTP URL of the local DSH Gemini daemon.',
-          zh: '本地 DSH Gemini 守护进程的基础 HTTP 地址。',
-        },
-      }),
-      daemonToken: node('string', {
-        role: 'secret',
-        description: {
-          en: 'Optional bearer token for daemon authentication (defaults to ~/.dsh-gemini/daemon.token).',
-          zh: '守护进程认证 Bearer Token（默认读取 ~/.dsh-gemini/daemon.token）。',
-        },
-      }),
       daemonAppPath: node('string', {
         description: {
           en: 'Optional path to standalone DSH Gemini.app bundle for auto-launch.',

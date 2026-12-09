@@ -3,22 +3,31 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PATH="${DSH_GEMINI_APP_DIR:-/Applications}/DSH Gemini.app"
+APP_BIN="$APP_PATH/Contents/MacOS/dsh-gemini-daemon"
+LABEL="io.dsh.gemini-daemon"
+PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
+GUI_DOMAIN="gui/$(id -u)"
 
-if [[ ! -d "$APP_PATH" ]]; then
-  echo "[dsh-gemini] Building standalone DSH Gemini.app..."
+if [[ ! -d "$APP_PATH" || ! -f "$PLIST_PATH" ]]; then
+  echo "[dsh-gemini] Building standalone DSH Gemini.app and LaunchAgent..."
   "$ROOT/scripts/build-app.sh"
 fi
 
-if [[ ! -f "$ROOT/plugin/dist/index.js" ]]; then
+if [[ ! -f "$ROOT/plugin/dist/index.js" || ! -f "$ROOT/plugin/native/dsh-gemini-xpc.node" ]]; then
   echo "[dsh-gemini] Building DSH plugin..."
   (cd "$ROOT/plugin" && pnpm build)
 fi
 
-if ! curl -sf http://127.0.0.1:41936/health >/dev/null 2>&1; then
-  echo "[dsh-gemini] Launching $APP_PATH ..."
-  open -g -j -a "$APP_PATH" --args --background
+if ! launchctl print "${GUI_DOMAIN}/${LABEL}" >/dev/null 2>&1; then
+  echo "[dsh-gemini] Bootstrapping LaunchAgent ${LABEL}..."
+  launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null || true
+fi
+
+if ! "$APP_BIN" ctl health >/dev/null 2>&1; then
+  echo "[dsh-gemini] Activating ${LABEL} via launchd..."
+  launchctl kickstart "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || open -g -j -a "$APP_PATH" --args --background
   for _ in $(seq 1 40); do
-    if curl -sf http://127.0.0.1:41936/health >/dev/null 2>&1; then
+    if "$APP_BIN" ctl health >/dev/null 2>&1; then
       break
     fi
     sleep 0.3
@@ -45,5 +54,5 @@ else
 fi
 "$ROOT/scripts/ensure-bundle.sh" "${DSH[@]}"
 
-echo "[dsh-gemini] Daemon ready. Starting DeepSeek Harness Web UI..."
+echo "[dsh-gemini] Daemon ready (XPC). Starting DeepSeek Harness Web UI..."
 exec "${DSH[@]}" web "$@"

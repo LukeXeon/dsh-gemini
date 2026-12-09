@@ -20,6 +20,180 @@ import {
 } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { TokenUsageTracker } from '../dist/tokenizer.js'
+import { loadNativeXpcBinding, setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
+
+/**
+ * Test-only XPC transport shim that adapts existing in-process mock daemon handlers
+ * to `XpcTransport` so the full adapter/lifecycle regression suite runs without touching
+ * the live system LaunchAgent.
+ */
+function createHttpBackedXpcTransport(baseUrl, getAuthToken) {
+  const headers = (extra) => {
+    const tok = getAuthToken?.()?.trim()
+    return { ...(tok ? { authorization: `Bearer ${tok}` } : {}), ...extra }
+  }
+  const route = (method, payload) => {
+    switch (method) {
+      case 'health': return { method: 'GET', path: '/health' }
+      case 'models': return { method: 'GET', path: '/models' }
+      case 'models_refresh': return { method: 'POST', path: '/models/refresh' }
+      case 'models_select': return { method: 'POST', path: '/models/select', body: payload }
+      case 'chats_list': return { method: 'GET', path: '/chats' }
+      case 'chats_cleanup': return { method: 'POST', path: '/chats/cleanup' }
+      case 'chat_stop': return { method: 'POST', path: `/chats/${encodeURIComponent(payload.chatId)}/stop` }
+      case 'chat_delete': return { method: 'DELETE', path: `/chats/${encodeURIComponent(payload.chatId)}` }
+      case 'chat_press_card': return { method: 'POST', path: `/chats/${encodeURIComponent(payload.chatId)}/card`, body: { cardKey: payload.cardKey, buttonId: payload.buttonId } }
+      case 'stop_turn': return { method: 'POST', path: `/turns/${encodeURIComponent(String(payload.turnId))}/cancel` }
+      case 'mcp_register': return { method: 'POST', path: '/mcp/register', body: payload }
+      case 'window_set': return { method: 'POST', path: '/window', body: payload }
+      case 'restart_gemini': return { method: 'POST', path: '/restart' }
+      case 'accessibility_open': return { method: 'POST', path: '/accessibility/open' }
+      case 'telemetry': return { method: 'POST', path: '/telemetry', body: payload }
+      case 'telemetry_reset': return { method: 'POST', path: '/telemetry/reset' }
+      case 'selftest': return { method: 'POST', path: '/selftest' }
+      default: throw new Error(`unknown test XPC method: ${method}`)
+    }
+  }
+  return {
+    serviceName: 'io.dsh.gemini-daemon.xpc.test',
+    async request(method, payloadJson, timeoutMs) {
+      const payload = payloadJson ? JSON.parse(payloadJson) : {}
+      const r = route(method, payload)
+      const res = await fetch(`${baseUrl}${r.path}`, {
+        method: r.method,
+        headers: headers(r.body !== undefined ? { 'content-type': 'application/json' } : undefined),
+        ...(r.body !== undefined ? { body: JSON.stringify(r.body) } : {}),
+        ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      })
+      if (!res.ok) throw new Error(`XPC ${method} failed: HTTP ${res.status}`)
+      return await res.text()
+    },
+    async openStream(method, payloadJson, timeoutMs) {
+      if (method !== 'send_turn') throw new Error(`unexpected stream method: ${method}`)
+      const ac = new AbortController()
+      const res = await fetch(`${baseUrl}/turns`, {
+        method: 'POST',
+        headers: headers({ 'content-type': 'application/json', accept: 'text/event-stream' }),
+        body: payloadJson,
+        signal: timeoutMs ? AbortSignal.any([ac.signal, AbortSignal.timeout(timeoutMs)]) : ac.signal,
+      })
+      if (!res.ok || !res.body) throw new Error(`XPC send_turn failed: HTTP ${res.status}`)
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      const queue = []
+      let closed = false
+      const parseFrame = (frame) => {
+        const dataLines = frame
+          .split('\n')
+          .filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5).trimStart())
+        return dataLines.length > 0 ? dataLines.join('\n') : null
+      }
+      return {
+        initialReply: JSON.stringify({ ok: true }),
+        async nextEvent() {
+          while (queue.length === 0) {
+            if (closed) return null
+            let chunk
+            try {
+              chunk = await reader.read()
+            } catch (err) {
+              if (closed || err?.name === 'AbortError') return null
+              throw err
+            }
+            const { done, value } = chunk
+            if (done) {
+              buffer += decoder.decode().replace(/\r\n/g, '\n')
+              if (buffer.trim()) {
+                const ev = parseFrame(buffer)
+                buffer = ''
+                if (ev) return ev
+              }
+              return null
+            }
+            buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+            let idx = buffer.indexOf('\n\n')
+            while (idx !== -1) {
+              const frame = buffer.slice(0, idx)
+              buffer = buffer.slice(idx + 2)
+              idx = buffer.indexOf('\n\n')
+              const ev = parseFrame(frame)
+              if (ev) queue.push(ev)
+            }
+          }
+          return queue.shift() ?? null
+        },
+        close() {
+          if (closed) return
+          closed = true
+          try { Promise.resolve(reader.cancel()).catch(() => {}) } catch {}
+          try { ac.abort() } catch {}
+        },
+      }
+    },
+    close() {},
+  }
+}
+
+test('Native macOS XPC N-API addon loads cleanly and completes real anonymous XPC RPC + stream round-trip', async () => {
+  const binding = loadNativeXpcBinding()
+  assert.equal(binding.defaultXpcServiceName(), 'io.dsh.gemini-daemon.xpc')
+  const ok = await binding.selfTestAnonymousXpc()
+  assert.equal(ok, true)
+})
+
+test('DaemonClient XPC transport handles RPC, streaming events, and AbortSignal instant stream close', async () => {
+  let streamClosed = false
+  let resolveSecond = null
+  const client = new DaemonClient({
+    serviceName: 'io.dsh.gemini-daemon.xpc.unit',
+    async request(method, payloadJson) {
+      if (method === 'health') return JSON.stringify({ phase: 'ready', models: ['Gemini 3.1 Pro'] })
+      if (method === 'stop_turn') {
+        const { turnId } = JSON.parse(payloadJson)
+        return JSON.stringify({ ok: true, submitted: true, chatId: `c_${turnId}`, stopped: true })
+      }
+      return JSON.stringify({ ok: true })
+    },
+    async openStream() {
+      let step = 0
+      return {
+        initialReply: JSON.stringify({ ok: true, turnId: 42 }),
+        async nextEvent() {
+          step++
+          if (step === 1) {
+            return JSON.stringify({ type: 'started', chatId: 'c_42', turnId: 42 })
+          }
+          return await new Promise((resolve) => {
+            resolveSecond = resolve
+          })
+        },
+        close() {
+          streamClosed = true
+          resolveSecond?.(null)
+        },
+      }
+    },
+    close() {},
+  })
+
+  const st = await client.health()
+  assert.equal(st.phase, 'ready')
+  const stopRes = await client.stopTurn(42)
+  assert.equal(stopRes?.chatId, 'c_42')
+
+  const ac = new AbortController()
+  const received = []
+  await assert.rejects(async () => {
+    for await (const ev of client.sendTurnStream({ turnId: 42, text: 'hi' }, ac.signal)) {
+      received.push(ev.type)
+      ac.abort()
+    }
+  }, { name: 'AbortError' })
+  assert.deepEqual(received, ['started'])
+  assert.equal(streamClosed, true)
+})
 
 test('dist output only imports node builtins, relative modules, or declared dependencies', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
@@ -207,7 +381,7 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     const attachments = {
       async readImage(ref) {
@@ -531,7 +705,7 @@ test('Adapter handles CRLF SSE, closed reasoning guard, and clean abort/error te
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const adapter = new GeminiDesktopAdapter(client, { enter: () => () => {} }, () => undefined, 'dsh')
 
     // 1. CRLF + reasoning close guard + EOF flush
@@ -664,7 +838,7 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const bridge = new TurnBridgeRegistry()
     const adapter = new GeminiDesktopAdapter(client, bridge, () => undefined, 'dsh')
 
@@ -783,7 +957,7 @@ test('Mid-turn agent messages reach Gemini through the tool result, and a turn c
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const bridge = new TurnBridgeRegistry()
     let entered = 0
     let left = 0
@@ -877,7 +1051,7 @@ test('ensureDaemonRunning returns immediately when daemon /health is already onl
   await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
   const port = mockDaemon.address().port
   try {
-    const res = await ensureDaemonRunning({ daemonUrl: `http://127.0.0.1:${port}` })
+    const res = await ensureDaemonRunning({ daemon: new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`)) })
     assert.equal(res.online, true)
     assert.equal(res.started, false)
   } finally {
@@ -1006,7 +1180,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const adapter = new GeminiDesktopAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
 
     // Case 1: First turn delivered to Gemini (`started` received), then aborted before any output.
@@ -1241,7 +1415,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const registry = new TurnBridgeRegistry()
     const adapter = new GeminiDesktopAdapter(client, registry, () => undefined, 'dsh')
 
@@ -1418,7 +1592,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`, () => 'daemon-secret-123')
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`, () => 'daemon-secret-123'))
     const registry = new TurnBridgeRegistry()
     const adapter = new GeminiDesktopAdapter(
       client,
@@ -1583,7 +1757,6 @@ test('Config exports both native Schemastery AST for cordis_inspect and Standard
   assert.equal(Config.dict.mcpPort.meta.step, 1)
   assert.equal(Config.dict.mcpPort.meta.min, 0)
   assert.equal(Config.dict.mcpPort.meta.max, 65535)
-  assert.equal(Config.dict.daemonToken.meta.role, 'secret')
   assert.equal(Config.dict.mcpToken.meta.role, 'secret')
   assert.equal(Config.dict.cleanupChatOnArchive.meta.default, true)
 
@@ -1591,7 +1764,6 @@ test('Config exports both native Schemastery AST for cordis_inspect and Standard
   assert.equal(Config['~standard'].version, 1)
   const defaults = Config['~standard'].validate(undefined)
   assert.equal(defaults.issues, undefined)
-  assert.equal(defaults.value.daemonUrl, 'http://127.0.0.1:41936')
   assert.equal(defaults.value.provider, 'gemini-desktop')
   assert.equal(defaults.value.mcpPort, 41937)
   assert.equal(defaults.value.cleanupChatOnArchive, true)
@@ -1600,9 +1772,9 @@ test('Config exports both native Schemastery AST for cordis_inspect and Standard
   assert.ok(Array.isArray(badPort.issues) && badPort.issues.length === 1)
   assert.deepEqual(badPort.issues[0].path, ['mcpPort'])
 
-  const badUrl = Config['~standard'].validate({ daemonUrl: 'ftp://127.0.0.1:41936' })
-  assert.ok(Array.isArray(badUrl.issues) && badUrl.issues.length === 1)
-  assert.deepEqual(badUrl.issues[0].path, ['daemonUrl'])
+  // Legacy daemonUrl / daemonToken keys from pre-XPC profiles are silently accepted
+  const legacy = Config['~standard'].validate({ daemonUrl: 'http://127.0.0.1:41936', daemonToken: 'legacy-tok' })
+  assert.equal(legacy.issues, undefined)
 
   const badProvider = Config['~standard'].validate({ provider: '   ' })
   assert.ok(Array.isArray(badProvider.issues) && badProvider.issues.length === 1)
@@ -1659,7 +1831,7 @@ test('Multimodal MCP tool results forward DSH ImageBlocks as base64 MCP image bl
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const bridge = new TurnBridgeRegistry()
     const adapter = new GeminiDesktopAdapter(client, bridge, () => attachments, 'dsh')
 
@@ -1926,8 +2098,8 @@ test('Session lifecycle events stop running chats, clean archived Gemini chats (
     emit() {},
   }
 
+  setXpcTransportFactoryForTest(() => createHttpBackedXpcTransport(`http://127.0.0.1:${daemonPort}`))
   apply(mockCtx, {
-    daemonUrl: `http://127.0.0.1:${daemonPort}`,
     mcpPort: 0,
     mcpToken: 'life-tok',
     autoRegisterMcp: false,
@@ -1980,6 +2152,7 @@ test('Session lifecycle events stop running chats, clean archived Gemini chats (
     await new Promise(r => setTimeout(r, 30))
     assert.ok(!deletedChats.includes('chat_cold_cancel'))
   } finally {
+    setXpcTransportFactoryForTest(null)
     try { holdSse?.end() } catch {}
     for (const c of cleanups) c()
     await new Promise(resolve => mockDaemon.close(resolve))
@@ -2026,7 +2199,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const adapter = new GeminiDesktopAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
 
     // 1. Parent session turn 1 creates chat_gen_1
@@ -2215,9 +2388,8 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
     emit() {},
   }
 
+  setXpcTransportFactoryForTest(() => createHttpBackedXpcTransport(`http://127.0.0.1:${daemonPort}`))
   apply(mockCtx, {
-    daemonUrl: `http://127.0.0.1:${daemonPort}`,
-    daemonToken: 'super-secret-daemon-tok',
     mcpToken: 'super-secret-mcp-tok',
     mcpPort: 0,
     autoRegisterMcp: false,
@@ -2316,6 +2488,7 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
     for (const c of clientCleanups) c()
     assert.deepEqual(localeRegs, [], 'Client locale registrations must dispose cleanly')
   } finally {
+    setXpcTransportFactoryForTest(null)
     for (const c of cleanups) c()
     await new Promise(resolve => mockDaemon.close(resolve))
   }
@@ -2392,7 +2565,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
   const port = mockDaemon.address().port
 
   try {
-    const client = new DaemonClient(`http://127.0.0.1:${port}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const adapter1 = new GeminiDesktopAdapter(
       client,
       new TurnBridgeRegistry(),
@@ -2604,8 +2777,6 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       'autoStartDaemon',
       'cleanupChatOnArchive',
       'daemonAppPath',
-      'daemonToken',
-      'daemonUrl',
       'mcpPort',
       'mcpServerName',
       'mcpToken',
@@ -2772,7 +2943,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
 
   try {
     const backfilled = []
-    const client = new DaemonClient(`http://127.0.0.1:${dPort}`)
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${dPort}`))
     const adapter = new GeminiDesktopAdapter(
       client,
       new TurnBridgeRegistry(),
@@ -2876,6 +3047,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
 
     let capturedAdapter = null
     let effectCleanup = null
+    setXpcTransportFactoryForTest(() => createHttpBackedXpcTransport(`http://127.0.0.1:${dPort}`))
     apply(
       {
         logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -2898,7 +3070,6 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
         emit() {},
       },
       {
-        daemonUrl: `http://127.0.0.1:${dPort}`,
         autoStartDaemon: false,
         autoRegisterMcp: false,
         mcpPort: 0,
@@ -2933,6 +3104,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       assert.equal(pinnedTitles.length, 1)
       assert.equal(pinnedTitles[0].data.title, '用户自定义固定标题')
     } finally {
+      setXpcTransportFactoryForTest(null)
       effectCleanup?.()
     }
 
@@ -3103,6 +3275,7 @@ test('Late native title sync delegates to ctx.sessionTitle.refresh() when availa
       },
     }
 
+    setXpcTransportFactoryForTest(() => createHttpBackedXpcTransport(`http://127.0.0.1:${dPort}`))
     apply(
       {
         logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -3130,7 +3303,6 @@ test('Late native title sync delegates to ctx.sessionTitle.refresh() when availa
         emit() {},
       },
       {
-        daemonUrl: `http://127.0.0.1:${dPort}`,
         autoStartDaemon: false,
         autoRegisterMcp: false,
         mcpPort: 0,
@@ -3157,6 +3329,7 @@ test('Late native title sync delegates to ctx.sessionTitle.refresh() when availa
       assert.equal(titlesBySession.get('sess_other_provider')?.title, '其他模型会话')
       assert.deepEqual(directAppends, [], 'Must not bypass ctx.sessionTitle with direct session.append')
     } finally {
+      setXpcTransportFactoryForTest(null)
       effectCleanup?.()
     }
   } finally {
