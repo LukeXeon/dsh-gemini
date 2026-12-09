@@ -74,11 +74,7 @@ extern "C" {
 
 static REARRANGING_DISPLAY: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "C" fn on_display_reconfigured(
-    _display: u32,
-    flags: u32,
-    user_info: *mut c_void,
-) {
+unsafe extern "C" fn on_display_reconfigured(_display: u32, flags: u32, user_info: *mut c_void) {
     if (flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0 || user_info.is_null() {
         return;
     }
@@ -152,7 +148,10 @@ impl VirtualDisplayHandle {
 
     /// Target top-left position and clamped size for placing a window comfortably inside
     /// the virtual display.
-    pub fn target_window_frame(&self, current_size: Option<(f64, f64)>) -> Option<(f64, f64, f64, f64)> {
+    pub fn target_window_frame(
+        &self,
+        current_size: Option<(f64, f64)>,
+    ) -> Option<(f64, f64, f64, f64)> {
         let b = self.bounds()?;
         let max_w = (b.w - 40.0).max(800.0);
         let max_h = (b.h - 56.0).max(600.0);
@@ -169,7 +168,12 @@ impl VirtualDisplayHandle {
     /// Does not move the user's physical cursor, though WindowServer may still activate the
     /// clicked window's owning app — callers should prefer pure-AX actions first and wrap
     /// fallback clicks with `app::FocusPreserver`.
-    fn click_global(&self, global_x: f64, global_y: f64, button: MouseButton) -> Result<(), String> {
+    fn click_global(
+        &self,
+        global_x: f64,
+        global_y: f64,
+        button: MouseButton,
+    ) -> Result<(), String> {
         let id = self
             .display_id()
             .ok_or_else(|| "虚拟显示器未激活".to_string())?;
@@ -297,11 +301,7 @@ fn physical_display_rects(virtual_id: u32) -> Vec<DisplayRect> {
     let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0
         && count > 0;
     let mut out = Vec::new();
-    let slice: &[u32] = if ok {
-        &ids[..count as usize]
-    } else {
-        &[]
-    };
+    let slice: &[u32] = if ok { &ids[..count as usize] } else { &[] };
     for &d in slice {
         if d == 0 || d == virtual_id {
             continue;

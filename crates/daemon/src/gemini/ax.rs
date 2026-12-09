@@ -184,7 +184,11 @@ fn cf_to_string(v: &CFType) -> Option<String> {
         return n.to_f64().map(|f| f.to_string());
     }
     if let Some(b) = v.downcast::<CFBoolean>() {
-        return Some(if bool::from(b) { "1".into() } else { "0".into() });
+        return Some(if bool::from(b) {
+            "1".into()
+        } else {
+            "0".into()
+        });
     }
     None
 }
@@ -194,7 +198,10 @@ fn is_ax_element(r: CFTypeRef) -> bool {
 }
 
 fn is_ax_error_value(r: CFTypeRef) -> bool {
-    unsafe { CFGetTypeID(r) == AXValueGetTypeID() && AXValueGetType(r as AXValueRef) == kAXValueTypeAXError }
+    unsafe {
+        CFGetTypeID(r) == AXValueGetTypeID()
+            && AXValueGetType(r as AXValueRef) == kAXValueTypeAXError
+    }
 }
 
 pub fn is_trusted() -> bool {
@@ -265,20 +272,21 @@ pub fn system_focused_target() -> Option<(i32, Option<u32>)> {
         AXUIElementSetMessagingTimeout(app_el, 0.2);
         let win_attr = cfstr("AXFocusedWindow");
         let mut win_ref: CFTypeRef = ptr::null();
-        let wid = if AXUIElementCopyAttributeValue(app_el, win_attr.as_concrete_TypeRef(), &mut win_ref)
-            == kAXErrorSuccess
-            && !win_ref.is_null()
-        {
-            let w = if is_ax_element(win_ref) {
-                super::skylight::ax_element_window_id(win_ref as AXUIElementRef)
+        let wid =
+            if AXUIElementCopyAttributeValue(app_el, win_attr.as_concrete_TypeRef(), &mut win_ref)
+                == kAXErrorSuccess
+                && !win_ref.is_null()
+            {
+                let w = if is_ax_element(win_ref) {
+                    super::skylight::ax_element_window_id(win_ref as AXUIElementRef)
+                } else {
+                    None
+                };
+                CFRelease(win_ref);
+                w
             } else {
                 None
             };
-            CFRelease(win_ref);
-            w
-        } else {
-            None
-        };
         CFRelease(app_ref);
         Some((pid, wid))
     }
@@ -288,7 +296,10 @@ pub fn system_focused_target() -> Option<(i32, Option<u32>)> {
 pub fn prompt_trust() -> bool {
     unsafe {
         let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
-        let dict = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFBoolean::true_value().as_CFType())]);
+        let dict = CFDictionary::from_CFType_pairs(&[(
+            key.as_CFType(),
+            CFBoolean::true_value().as_CFType(),
+        )]);
         AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef() as _)
     }
 }
@@ -343,11 +354,13 @@ impl El {
     }
 
     pub fn bool_attr(&self, name: &str) -> Option<bool> {
-        self.copy_attr(name).and_then(|v| v.downcast::<CFBoolean>().map(bool::from))
+        self.copy_attr(name)
+            .and_then(|v| v.downcast::<CFBoolean>().map(bool::from))
     }
 
     pub fn num_attr(&self, name: &str) -> Option<f64> {
-        self.copy_attr(name).and_then(|v| v.downcast::<CFNumber>().and_then(|n| n.to_f64()))
+        self.copy_attr(name)
+            .and_then(|v| v.downcast::<CFNumber>().and_then(|n| n.to_f64()))
     }
 
     pub fn point_attr(&self, name: &str) -> Option<(f64, f64)> {
@@ -358,7 +371,11 @@ impl El {
         }
         let mut pt = CGPoint { x: 0.0, y: 0.0 };
         let ok = unsafe {
-            AXValueGetValue(r as AXValueRef, kAXValueTypeCGPoint, &mut pt as *mut CGPoint as *mut c_void)
+            AXValueGetValue(
+                r as AXValueRef,
+                kAXValueTypeCGPoint,
+                &mut pt as *mut CGPoint as *mut c_void,
+            )
         };
         if ok {
             Some((pt.x, pt.y))
@@ -375,7 +392,11 @@ impl El {
         }
         let mut sz = CGSize { w: 0.0, h: 0.0 };
         let ok = unsafe {
-            AXValueGetValue(r as AXValueRef, kAXValueTypeCGSize, &mut sz as *mut CGSize as *mut c_void)
+            AXValueGetValue(
+                r as AXValueRef,
+                kAXValueTypeCGSize,
+                &mut sz as *mut CGSize as *mut c_void,
+            )
         };
         if ok {
             Some((sz.w, sz.h))
@@ -395,7 +416,9 @@ impl El {
     }
 
     pub fn els_attr(&self, name: &str) -> Vec<El> {
-        let Some(v) = self.copy_attr(name) else { return vec![] };
+        let Some(v) = self.copy_attr(name) else {
+            return vec![];
+        };
         els_from_array(&v)
     }
 
@@ -456,7 +479,10 @@ impl El {
             };
         }
         record_ax_error(err);
-        let mut node = Node { enabled: true, ..Default::default() };
+        let mut node = Node {
+            enabled: true,
+            ..Default::default()
+        };
         let mut kids = Vec::new();
         if err != kAXErrorSuccess || out.is_null() {
             return (node, kids);
@@ -469,8 +495,12 @@ impl El {
             }
             match BATCH[i] {
                 "AXChildren" => kids = els_from_array(&v),
-                "AXSelected" => node.selected = v.downcast::<CFBoolean>().map(bool::from).unwrap_or(false),
-                "AXEnabled" => node.enabled = v.downcast::<CFBoolean>().map(bool::from).unwrap_or(true),
+                "AXSelected" => {
+                    node.selected = v.downcast::<CFBoolean>().map(bool::from).unwrap_or(false)
+                }
+                "AXEnabled" => {
+                    node.enabled = v.downcast::<CFBoolean>().map(bool::from).unwrap_or(true)
+                }
                 name => {
                     let s = cf_to_string(&v).unwrap_or_default();
                     match name {
@@ -509,7 +539,11 @@ impl El {
     ) -> Tree {
         let (node, kids) = self.fetch();
         *budget = budget.saturating_sub(1);
-        let mut t = Tree { node, el: self.clone(), kids: vec![] };
+        let mut t = Tree {
+            node,
+            el: self.clone(),
+            kids: vec![],
+        };
         if max_depth == 0 || *budget == 0 || Instant::now() >= deadline || skip(&t.node) {
             return t;
         }
@@ -517,7 +551,8 @@ impl El {
             if *budget == 0 || Instant::now() >= deadline {
                 break;
             }
-            t.kids.push(k.tree_until(max_depth - 1, budget, deadline, skip));
+            t.kids
+                .push(k.tree_until(max_depth - 1, budget, deadline, skip));
         }
         t
     }
@@ -562,13 +597,18 @@ impl El {
     }
 
     pub fn set_bool(&self, attr: &str, value: bool) -> Result<(), i32> {
-        let v = if value { CFBoolean::true_value() } else { CFBoolean::false_value() };
+        let v = if value {
+            CFBoolean::true_value()
+        } else {
+            CFBoolean::false_value()
+        };
         self.set_raw(attr, v.as_CFTypeRef())
     }
 
     pub fn set_point(&self, attr: &str, x: f64, y: f64) -> Result<(), i32> {
         let pt = CGPoint { x, y };
-        let val = unsafe { AXValueCreate(kAXValueTypeCGPoint, &pt as *const CGPoint as *const c_void) };
+        let val =
+            unsafe { AXValueCreate(kAXValueTypeCGPoint, &pt as *const CGPoint as *const c_void) };
         if val.is_null() {
             return Err(kAXErrorFailure);
         }
@@ -579,7 +619,8 @@ impl El {
 
     pub fn set_size(&self, attr: &str, w: f64, h: f64) -> Result<(), i32> {
         let sz = CGSize { w, h };
-        let val = unsafe { AXValueCreate(kAXValueTypeCGSize, &sz as *const CGSize as *const c_void) };
+        let val =
+            unsafe { AXValueCreate(kAXValueTypeCGSize, &sz as *const CGSize as *const c_void) };
         if val.is_null() {
             return Err(kAXErrorFailure);
         }
@@ -640,15 +681,24 @@ impl AppObserver {
             .name(format!("gemini-ax-observer-{pid}"))
             .spawn(move || unsafe {
                 let mut obs: AXObserverRef = ptr::null_mut();
-                if AXObserverCreate(pid, ax_observer_cb, &mut obs) != kAXErrorSuccess || obs.is_null() {
+                if AXObserverCreate(pid, ax_observer_cb, &mut obs) != kAXErrorSuccess
+                    || obs.is_null()
+                {
                     let _ = tx.send(None);
                     return;
                 }
                 let app_el = AXUIElementCreateApplication(pid);
-                let ctx = Box::into_raw(Box::new(ObserverCtx { on_event: Box::new(on_event) }));
+                let ctx = Box::into_raw(Box::new(ObserverCtx {
+                    on_event: Box::new(on_event),
+                }));
                 for notif in OBSERVER_NOTIFICATIONS {
                     let n = cfstr(notif);
-                    let _ = AXObserverAddNotification(obs, app_el, n.as_concrete_TypeRef(), ctx as *mut c_void);
+                    let _ = AXObserverAddNotification(
+                        obs,
+                        app_el,
+                        n.as_concrete_TypeRef(),
+                        ctx as *mut c_void,
+                    );
                 }
                 let rl = CFRunLoop::get_current();
                 let src = AXObserverGetRunLoopSource(obs);
@@ -716,8 +766,11 @@ impl Drop for AppObserver {
 }
 
 fn els_from_array(v: &CFType) -> Vec<El> {
-    let Some(untyped) = v.downcast::<CFArray>() else { return vec![] };
-    let arr: CFArray<CFType> = unsafe { CFArray::wrap_under_get_rule(untyped.as_concrete_TypeRef()) };
+    let Some(untyped) = v.downcast::<CFArray>() else {
+        return vec![];
+    };
+    let arr: CFArray<CFType> =
+        unsafe { CFArray::wrap_under_get_rule(untyped.as_concrete_TypeRef()) };
     let mut out = Vec::with_capacity(arr.len() as usize);
     for item in arr.iter() {
         let r = item.as_CFTypeRef();

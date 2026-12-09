@@ -1,5 +1,4 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -35,32 +34,8 @@ function dataDir(): string {
   return join(homedir(), '.dsh-gemini')
 }
 
-function loadOrCreateMcpToken(explicit?: string): string {
-  const direct = explicit?.trim()
-  if (direct) return direct
-  const dir = dataDir()
-  const path = join(dir, 'mcp.token')
-  try {
-    const existing = readFileSync(path, 'utf8').trim()
-    if (existing.length >= 16) {
-      try { chmodSync(path, 0o600) } catch {}
-      return existing
-    }
-  } catch {
-    // Generate new token below.
-  }
-
-  const generated = randomBytes(24).toString('hex')
-  try {
-    mkdirSync(dir, { recursive: true })
-    const tmp = `${path}.tmp.${process.pid}`
-    writeFileSync(tmp, `${generated}\n`, { mode: 0o600 })
-    renameSync(tmp, path)
-  } catch {
-    // Sandboxed / ephemeral test runs fall back to the in-memory random token.
-  }
-  return generated
-}
+const MCP_BRIDGE_DESCRIPTION =
+  'DeepSeek Harness (DSH) local coding tools bridge. Use these tools for all local file operations, code search, and shell commands; pass _dsh_sid from the [DSH sid=...] message header.'
 
 function extractChatIdFromSessionEvents(session: SessionLike | undefined, sid: string): string | undefined {
   const events = session?.snapshotEvents?.()
@@ -213,7 +188,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const config = resolvePluginConfig(rawConfig)
 
   const daemon = new DaemonClient(process.env.DSH_GEMINI_XPC_SERVICE)
-  const token = loadOrCreateMcpToken(config.mcpToken)
+  const token = randomBytes(24).toString('hex')
   const turnBridge = new TurnBridgeRegistry()
   const tokenTracker = new TokenUsageTracker()
 
@@ -222,6 +197,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let presetAcquirePromise: Promise<void> | null = null
   let pluginDisposed = false
   let restartedForPresetTools = false
+  let reregisteringMcp = false
   let ackResetEpoch = 0
   let lastModelsSignature = ''
   let lastToolsSignature = ''
@@ -249,6 +225,31 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           ackResetEpoch,
           updatedAt: Date.now(),
         })
+      }
+      if (
+        config.autoRegisterMcp
+        && res?.mcpPeerRegistered === false
+        && !reregisteringMcp
+        && !pluginDisposed
+        && mcpRef.port > 0
+      ) {
+        reregisteringMcp = true
+        try {
+          const reg = await daemon.registerMcp({
+            serverName: config.mcpServerName,
+            serverUrl: mcpRef.serverUrl,
+            token,
+            description: MCP_BRIDGE_DESCRIPTION,
+            restartIfChanged: true,
+          })
+          ctx.logger.info(
+            `dsh-gemini re-registered MCP with restarted daemon (changed=${reg.changed}, restarted=${reg.restarted})`,
+          )
+        } catch (err: unknown) {
+          ctx.logger.debug(`dsh-gemini MCP re-registration skipped: ${String(err)}`)
+        } finally {
+          reregisteringMcp = false
+        }
       }
     })()
   }
@@ -536,7 +537,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         }
       },
     },
-    config.mcpPort,
+    0,
   )
   mcpRef = mcp
 
@@ -704,8 +705,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             serverName: config.mcpServerName,
             serverUrl: mcp.serverUrl,
             token,
-            description:
-              'DeepSeek Harness (DSH) local coding tools bridge. Use these tools for all local file operations, code search, and shell commands; pass _dsh_sid from the [DSH sid=...] message header.',
+            description: MCP_BRIDGE_DESCRIPTION,
             restartIfChanged: true,
           })
           restartedForMcp = reg.restarted

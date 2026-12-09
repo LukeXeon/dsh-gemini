@@ -14,7 +14,10 @@ use crate::types::{data_dir, home_dir, McpConfigHealth};
 pub const DEFAULT_SERVER_NAME: &str = "dsh";
 
 pub fn mcp_config_path() -> PathBuf {
-    home_dir().join(".gemini").join("config").join("mcp_config.json")
+    home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json")
 }
 
 /// Non-mutating check of `~/.gemini/config/mcp_config.json` for `server_name`.

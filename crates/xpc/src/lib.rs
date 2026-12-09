@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -201,6 +201,7 @@ impl XpcStreamSender {
 pub struct XpcRequest {
     pub method: String,
     pub payload: Vec<u8>,
+    pub peer_id: u64,
     pub peer_pid: i32,
     pub stream: Option<XpcStreamSender>,
 }
@@ -208,6 +209,9 @@ pub struct XpcRequest {
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type XpcRequestHandler =
     Arc<dyn Fn(XpcRequest) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync>;
+pub type PeerDisconnectHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+static NEXT_PEER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// macOS XPC server backed by either a LaunchAgent MachService or an anonymous listener.
 pub struct XpcServer {
@@ -219,6 +223,15 @@ impl XpcServer {
         service_name: &str,
         rt: tokio::runtime::Handle,
         handler: XpcRequestHandler,
+    ) -> Result<Self, XpcError> {
+        Self::bind_mach_service_with_disconnect(service_name, rt, handler, None)
+    }
+
+    pub fn bind_mach_service_with_disconnect(
+        service_name: &str,
+        rt: tokio::runtime::Handle,
+        handler: XpcRequestHandler,
+        on_disconnect: Option<PeerDisconnectHook>,
     ) -> Result<Self, XpcError> {
         let mut listener = XpcListener::bind(
             XpcListenerConfig::new(service_name.to_string())
@@ -244,7 +257,13 @@ impl XpcServer {
                             }
                             break;
                         };
-                        Self::spawn_peer(peer, expected_uid, &rt_accept, handler.clone());
+                        Self::spawn_peer(
+                            peer,
+                            expected_uid,
+                            &rt_accept,
+                            handler.clone(),
+                            on_disconnect.clone(),
+                        );
                     }
                 }
             }
@@ -256,6 +275,14 @@ impl XpcServer {
     pub fn bind_anonymous(
         rt: tokio::runtime::Handle,
         handler: XpcRequestHandler,
+    ) -> Result<(Self, XpcEndpoint), XpcError> {
+        Self::bind_anonymous_with_disconnect(rt, handler, None)
+    }
+
+    pub fn bind_anonymous_with_disconnect(
+        rt: tokio::runtime::Handle,
+        handler: XpcRequestHandler,
+        on_disconnect: Option<PeerDisconnectHook>,
     ) -> Result<(Self, XpcEndpoint), XpcError> {
         let (mut listener_conn, endpoint) =
             XpcEndpoint::anonymous_channel(Some("io.dsh.gemini.xpc.anon-listener"))?;
@@ -275,7 +302,13 @@ impl XpcServer {
                     ev = listener_conn.recv() => {
                         match ev {
                             Some(XpcEvent::Connection(peer)) => {
-                                Self::spawn_peer(peer, expected_uid, &rt_accept, handler.clone());
+                                Self::spawn_peer(
+                                    peer,
+                                    expected_uid,
+                                    &rt_accept,
+                                    handler.clone(),
+                                    on_disconnect.clone(),
+                                );
                             }
                             Some(XpcEvent::Error(_)) | None => break,
                             Some(XpcEvent::Message(_)) => {}
@@ -293,6 +326,7 @@ impl XpcServer {
         expected_uid: u32,
         rt: &tokio::runtime::Handle,
         handler: XpcRequestHandler,
+        on_disconnect: Option<PeerDisconnectHook>,
     ) {
         let peer_uid = peer.euid();
         let peer_pid = peer.pid();
@@ -303,6 +337,7 @@ impl XpcServer {
             peer.cancel();
             return;
         }
+        let peer_id = NEXT_PEER_ID.fetch_add(1, Ordering::Relaxed);
 
         let rt_req = rt.clone();
         rt.spawn(async move {
@@ -325,14 +360,17 @@ impl XpcServer {
                                     return;
                                 }
                             };
-                            let method = dict_take_string(&mut dict, KEY_METHOD).unwrap_or_default();
-                            let payload = dict_take_data(&mut dict, KEY_PAYLOAD).unwrap_or_default();
+                            let method =
+                                dict_take_string(&mut dict, KEY_METHOD).unwrap_or_default();
+                            let payload =
+                                dict_take_data(&mut dict, KEY_PAYLOAD).unwrap_or_default();
                             let stream = dict_take_endpoint(&mut dict, KEY_STREAM_ENDPOINT)
                                 .and_then(|ep| XpcStreamSender::from_endpoint(ep, &rt_stream));
 
                             let result = handler_clone(XpcRequest {
                                 method,
                                 payload,
+                                peer_id,
                                 peer_pid,
                                 stream,
                             })
@@ -355,6 +393,9 @@ impl XpcServer {
                     XpcEvent::Error(_) => break,
                     XpcEvent::Connection(_) => {}
                 }
+            }
+            if let Some(hook) = on_disconnect {
+                hook(peer_id);
             }
         });
     }
@@ -436,7 +477,10 @@ impl XpcClient {
         timeout: Option<Duration>,
     ) -> Result<Vec<u8>, XpcError> {
         let mut dict = BTreeMap::new();
-        dict.insert(KEY_METHOD.to_string(), XpcMessage::String(method.to_string()));
+        dict.insert(
+            KEY_METHOD.to_string(),
+            XpcMessage::String(method.to_string()),
+        );
         dict.insert(KEY_PAYLOAD.to_string(), XpcMessage::Data(payload.to_vec()));
         self.send_with_reply(XpcMessage::Dictionary(dict), timeout)
             .await
@@ -523,7 +567,10 @@ impl XpcClient {
         });
 
         let mut dict = BTreeMap::new();
-        dict.insert(KEY_METHOD.to_string(), XpcMessage::String(method.to_string()));
+        dict.insert(
+            KEY_METHOD.to_string(),
+            XpcMessage::String(method.to_string()),
+        );
         dict.insert(KEY_PAYLOAD.to_string(), XpcMessage::Data(payload.to_vec()));
         dict.insert(
             KEY_STREAM_ENDPOINT.to_string(),
@@ -561,7 +608,9 @@ impl XpcClient {
         };
 
         let XpcMessage::Dictionary(mut dict) = reply else {
-            return Err(XpcError::Protocol("unexpected non-dictionary XPC reply".into()));
+            return Err(XpcError::Protocol(
+                "unexpected non-dictionary XPC reply".into(),
+            ));
         };
         let ok = dict_take_bool(&mut dict, KEY_OK).unwrap_or(false);
         if ok {
@@ -689,6 +738,57 @@ mod tests {
         assert!(
             disconnect_flag.load(Ordering::Acquire),
             "server should observe client stream drop via XPC_ERROR_CONNECTION_INVALID"
+        );
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn anonymous_xpc_peer_disconnect_hook_fires() {
+        let seen_peer = Arc::new(AtomicU64::new(0));
+        let disconnected_peer = Arc::new(AtomicU64::new(0));
+
+        let seen_clone = seen_peer.clone();
+        let handler: XpcRequestHandler = Arc::new(move |req| {
+            seen_clone.store(req.peer_id, Ordering::Release);
+            Box::pin(
+                async move { Ok(serde_json::to_vec(&json!({ "peerId": req.peer_id })).unwrap()) },
+            )
+        });
+        let disc_clone = disconnected_peer.clone();
+        let on_disconnect: PeerDisconnectHook = Arc::new(move |peer_id| {
+            disc_clone.store(peer_id, Ordering::Release);
+        });
+
+        let (server, endpoint) = XpcServer::bind_anonymous_with_disconnect(
+            tokio::runtime::Handle::current(),
+            handler,
+            Some(on_disconnect),
+        )
+        .unwrap();
+        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
+        let reply = client
+            .request("ping", b"{}", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        let pid = parsed["peerId"].as_u64().unwrap();
+        assert!(pid > 0);
+        assert_eq!(seen_peer.load(Ordering::Acquire), pid);
+
+        client.cancel();
+        drop(client);
+
+        for _ in 0..50 {
+            if disconnected_peer.load(Ordering::Acquire) == pid {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            disconnected_peer.load(Ordering::Acquire),
+            pid,
+            "disconnect hook should fire with the disconnected peer_id"
         );
 
         server.shutdown();

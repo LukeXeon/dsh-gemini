@@ -17,8 +17,8 @@ use objc2_app_kit::{
     NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton, NSColor, NSDragOperation,
     NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
     NSFloatingWindowLevel, NSFont, NSImageAlignment, NSImageScaling, NSImageView, NSPanel,
-    NSScreen, NSTextAlignment, NSTextField, NSView, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSScreen, NSTextAlignment, NSTextField, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSBundle, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
@@ -286,7 +286,9 @@ fn build_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
 
     // Subtitle
     let subtitle = NSTextField::wrappingLabelWithString(
-        &NSString::from_str("将下方 DSH Gemini.app 图标直接拖入右侧「系统设置 › 辅助功能」列表中，并开启开关。"),
+        &NSString::from_str(
+            "将下方 DSH Gemini.app 图标直接拖入右侧「系统设置 › 辅助功能」列表中，并开启开关。",
+        ),
         mtm,
     );
     subtitle.setFrame(NSRect::new(
@@ -312,7 +314,9 @@ fn build_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
     card.setContentViewMargins(NSSize::new(0.0, 0.0));
     content.addSubview(&card);
 
-    let card_content = card.contentView().unwrap_or_else(|| card.clone().into_super());
+    let card_content = card
+        .contentView()
+        .unwrap_or_else(|| card.clone().into_super());
 
     // App icon inside card
     let icon = NSWorkspace::sharedWorkspace().iconForFile(&ns_app_path);

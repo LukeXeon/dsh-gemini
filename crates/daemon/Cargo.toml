@@ -10,7 +10,7 @@ name = "dsh-gemini-daemon"
 path = "src/main.rs"
 
 [dependencies]
-dsh-gemini-xpc = { path = "../crates/dsh-gemini-xpc" }
+dsh-gemini-xpc = { path = "../xpc" }
 tokio = { version = "1", features = ["full"] }
 
 serde = { version = "1", features = ["derive"] }

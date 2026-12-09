@@ -285,9 +285,9 @@ export class DaemonClient {
     await this.callJson('chat_press_card', { chatId, cardKey, buttonId }, undefined, 10_000).catch(() => undefined)
   }
 
-  async pushTelemetry(payload: unknown): Promise<{ resetEpoch?: number } | undefined> {
+  async pushTelemetry(payload: unknown): Promise<{ resetEpoch?: number; mcpPeerRegistered?: boolean } | undefined> {
     try {
-      return await this.callJson<{ resetEpoch?: number }>('telemetry', payload, undefined, 5_000)
+      return await this.callJson<{ resetEpoch?: number; mcpPeerRegistered?: boolean }>('telemetry', payload, undefined, 5_000)
     } catch {
       return undefined
     }

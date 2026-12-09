@@ -316,7 +316,11 @@ pub struct WindowRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum StreamEvent {
     Submitted {
         turn_id: i64,
@@ -491,8 +495,18 @@ mod tests {
         };
         let q = QuotaDetails {
             pools: vec![
-                pool(QuotaPoolKind::FiveHour, "5 小时限额", 100, "重置时间：07:00"),
-                pool(QuotaPoolKind::Weekly, "每周限额", 41, "重置时间：周一 08:00"),
+                pool(
+                    QuotaPoolKind::FiveHour,
+                    "5 小时限额",
+                    100,
+                    "重置时间：07:00",
+                ),
+                pool(
+                    QuotaPoolKind::Weekly,
+                    "每周限额",
+                    41,
+                    "重置时间：周一 08:00",
+                ),
             ],
             ..Default::default()
         };

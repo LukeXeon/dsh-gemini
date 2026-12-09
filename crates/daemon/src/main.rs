@@ -311,7 +311,8 @@ fn main() {
     // CoreGraphics virtual displays require the macOS main thread + CFRunLoop.
     // Creating VirtualDisplayOwner right here on the main thread before Tauri takes over the
     // NSApplication run loop guarantees topology callbacks and clean teardown on exit.
-    let mtm = MainThreadMarker::new().expect("dsh-gemini-daemon must start on the macOS main thread");
+    let mtm =
+        MainThreadMarker::new().expect("dsh-gemini-daemon must start on the macOS main thread");
     gemini::power::disable_app_nap();
     gemini::app::set_background_guard_active(keep_hidden);
     gemini::app::install_workspace_focus_tracker();
@@ -319,7 +320,9 @@ fn main() {
         match VirtualDisplayOwner::create(mtm) {
             Ok(owner) => Some(owner),
             Err(e) => {
-                log::warn!("virtual display unavailable ({e}); falling back to legacy window hiding");
+                log::warn!(
+                    "virtual display unavailable ({e}); falling back to legacy window hiding"
+                );
                 None
             }
         }
@@ -424,11 +427,13 @@ fn main() {
                             }
                         });
 
+                        let disconnect_hook = api::xpc_disconnect_hook(pump_state.clone());
                         let handler = api::xpc_handler(pump_state);
-                        match XpcServer::bind_mach_service(
+                        match XpcServer::bind_mach_service_with_disconnect(
                             &server_xpc_service,
                             tokio::runtime::Handle::current(),
                             handler,
+                            Some(disconnect_hook),
                         ) {
                             Ok(_server) => {
                                 log::info!(

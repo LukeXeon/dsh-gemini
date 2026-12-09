@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
 use core_foundation_sys::string::CFStringRef;
+use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::msg_send;
 use objc2_foundation::NSString;
 use parking_lot::Mutex;
 

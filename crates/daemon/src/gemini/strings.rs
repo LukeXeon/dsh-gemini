@@ -33,7 +33,12 @@ pub fn available_langs(app: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(resources(app))
         .map(|rd| {
             rd.flatten()
-                .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".lproj")).map(str::to_string))
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(|n| n.strip_suffix(".lproj"))
+                        .map(str::to_string)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -73,12 +78,21 @@ pub fn lproj_candidates(tag: &str) -> Vec<String> {
 /// Preferred UI languages for Gemini: its own override first, then the system list.
 pub fn preferred_tags() -> Vec<String> {
     let mut tags = Vec::new();
-    for args in [vec!["read", "com.google.GeminiMacOS", "AppleLanguages"], vec!["read", "-g", "AppleLanguages"]] {
-        if let Ok(out) = std::process::Command::new("/usr/bin/defaults").args(&args).output() {
+    for args in [
+        vec!["read", "com.google.GeminiMacOS", "AppleLanguages"],
+        vec!["read", "-g", "AppleLanguages"],
+    ] {
+        if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+            .args(&args)
+            .output()
+        {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
-                    let t = line.trim().trim_matches(|c| c == ',' || c == '"' || c == '(' || c == ')').trim();
+                    let t = line
+                        .trim()
+                        .trim_matches(|c| c == ',' || c == '"' || c == '(' || c == ')')
+                        .trim();
                     if !t.is_empty() {
                         tags.push(t.to_string());
                     }
@@ -113,7 +127,10 @@ impl GeminiStrings {
         if map.is_empty() {
             return None;
         }
-        Some(GeminiStrings { lang: lang.to_string(), map })
+        Some(GeminiStrings {
+            lang: lang.to_string(),
+            map,
+        })
     }
 
     /// Pick the localization matching the user's language preferences.
@@ -132,7 +149,11 @@ impl GeminiStrings {
     }
 
     /// Find the localization whose `key` equals `observed` (used to verify against the live UI).
-    pub fn detect_by_observation(app: &Path, key: &str, observed: &[String]) -> Option<GeminiStrings> {
+    pub fn detect_by_observation(
+        app: &Path,
+        key: &str,
+        observed: &[String],
+    ) -> Option<GeminiStrings> {
         for lang in available_langs(app) {
             let mut m = HashMap::new();
             let dir = resources(app).join(format!("{lang}.lproj"));
@@ -157,7 +178,8 @@ impl GeminiStrings {
     /// Regex that matches the rendered form of a format string; `%@`-style placeholders become groups.
     pub fn pattern(&self, key: &str, fallback: &str) -> Regex {
         let fmt = self.get(key).unwrap_or(fallback);
-        Regex::new(&format_to_regex(fmt)).unwrap_or_else(|_| Regex::new(&regex::escape(fmt)).unwrap())
+        Regex::new(&format_to_regex(fmt))
+            .unwrap_or_else(|_| Regex::new(&regex::escape(fmt)).unwrap())
     }
 }
 
@@ -188,7 +210,10 @@ mod tests {
         assert_eq!(lproj_candidates("zh-Hans-CN")[0], "zh_CN");
         assert_eq!(lproj_candidates("zh-Hant-HK")[0], "zh_HK");
         assert_eq!(lproj_candidates("zh-Hant")[0], "zh_TW");
-        assert_eq!(lproj_candidates("en-GB")[..2], ["en_GB".to_string(), "en".to_string()]);
+        assert_eq!(
+            lproj_candidates("en-GB")[..2],
+            ["en_GB".to_string(), "en".to_string()]
+        );
         assert_eq!(lproj_candidates("ja")[0], "ja");
     }
 
@@ -199,7 +224,10 @@ mod tests {
         assert_eq!(&c[1], "DSH 连接测试");
         assert_eq!(&c[2], "进行中");
         let r2 = Regex::new(&format_to_regex("要运行“%@”吗？")).unwrap();
-        assert_eq!(&r2.captures("要运行“Probe Edit”吗？").unwrap()[1], "Probe Edit");
+        assert_eq!(
+            &r2.captures("要运行“Probe Edit”吗？").unwrap()[1],
+            "Probe Edit"
+        );
         let r3 = Regex::new(&format_to_regex("%@，选择模型")).unwrap();
         assert_eq!(&r3.captures("Neon 高，选择模型").unwrap()[1], "Neon 高");
         let r4 = Regex::new(&format_to_regex("已使用 %d%%")).unwrap();

@@ -130,7 +130,7 @@ export class McpBridgeServer {
     if (this.sseClients.size === 0) return 0
     const frame = `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`
     let sent = 0
-    for (const res of [...this.sseClients]) {
+    for (const res of Array.from(this.sseClients)) {
       if (res.writableEnded || res.destroyed) {
         this.sseClients.delete(res)
         continue

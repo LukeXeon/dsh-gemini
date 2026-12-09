@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/dsh-gemini-xpc",
-    "daemon",
-    "plugin/native",
+    "crates/xpc",
+    "crates/daemon",
+    "crates/napi",
 ]
 
 [workspace.package]

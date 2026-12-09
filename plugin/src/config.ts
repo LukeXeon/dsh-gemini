@@ -13,10 +13,6 @@ export interface PluginConfig {
   provider?: string
   /** Server name written into `~/.gemini/config/mcp_config.json`. */
   mcpServerName?: string
-  /** Fixed port for the local MCP bridge (0 = ephemeral, fixed avoids unnecessary Gemini restarts). */
-  mcpPort?: number
-  /** Stable bearer token for MCP auth (persisted in `~/.dsh-gemini/mcp.token` if omitted). */
-  mcpToken?: string
   /** Whether to automatically register the MCP server in `~/.gemini/config/mcp_config.json` on startup. */
   autoRegisterMcp?: boolean
   /** Whether archiving a DSH session automatically deletes its bound Gemini sidebar chat. */
@@ -28,8 +24,6 @@ export interface ResolvedPluginConfig {
   autoStartDaemon: boolean
   provider: string
   mcpServerName: string
-  mcpPort: number
-  mcpToken: string
   autoRegisterMcp: boolean
   cleanupChatOnArchive: boolean
 }
@@ -79,8 +73,6 @@ export function resolvePluginConfig(raw: PluginConfig = {}): ResolvedPluginConfi
     autoStartDaemon: raw.autoStartDaemon ?? true,
     provider: raw.provider ?? 'gemini-desktop',
     mcpServerName: raw.mcpServerName ?? 'dsh',
-    mcpPort: raw.mcpPort ?? 41937,
-    mcpToken: raw.mcpToken ?? '',
     autoRegisterMcp: raw.autoRegisterMcp ?? true,
     cleanupChatOnArchive: raw.cleanupChatOnArchive ?? true,
   }
@@ -124,18 +116,8 @@ export function validatePluginConfig(input: unknown): StandardSchemaResult<Resol
   const autoStartDaemon = checkBoolean('autoStartDaemon')
   const provider = checkString('provider', true)
   const mcpServerName = checkString('mcpServerName', true)
-  const mcpToken = checkString('mcpToken')
   const autoRegisterMcp = checkBoolean('autoRegisterMcp')
   const cleanupChatOnArchive = checkBoolean('cleanupChatOnArchive')
-
-  let mcpPort: number | undefined
-  if (raw.mcpPort !== undefined && raw.mcpPort !== null) {
-    if (typeof raw.mcpPort !== 'number' || !Number.isInteger(raw.mcpPort) || raw.mcpPort < 0 || raw.mcpPort > 65535) {
-      issues.push({ path: ['mcpPort'], message: 'mcpPort must be an integer between 0 and 65535' })
-    } else {
-      mcpPort = raw.mcpPort
-    }
-  }
 
   if (issues.length > 0) {
     return { issues }
@@ -147,8 +129,6 @@ export function validatePluginConfig(input: unknown): StandardSchemaResult<Resol
       ...(autoStartDaemon !== undefined ? { autoStartDaemon } : {}),
       ...(provider !== undefined ? { provider } : {}),
       ...(mcpServerName !== undefined ? { mcpServerName } : {}),
-      ...(mcpPort !== undefined ? { mcpPort } : {}),
-      ...(mcpToken !== undefined ? { mcpToken } : {}),
       ...(autoRegisterMcp !== undefined ? { autoRegisterMcp } : {}),
       ...(cleanupChatOnArchive !== undefined ? { cleanupChatOnArchive } : {}),
     }),
@@ -198,24 +178,6 @@ export const Config: NativeSchemaNode & {
         description: {
           en: 'MCP server key managed in ~/.gemini/config/mcp_config.json.',
           zh: '写入 ~/.gemini/config/mcp_config.json 的 MCP 服务名称。',
-        },
-      }),
-      mcpPort: node('number', {
-        default: 41937,
-        min: 0,
-        max: 65535,
-        step: 1,
-        description: {
-          en: 'Local TCP port for the MCP HTTP bridge (0 selects an ephemeral port).',
-          zh: '本地 MCP HTTP 桥接监听端口（0 表示动态随机端口）。',
-        },
-      }),
-      mcpToken: node('string', {
-        default: '',
-        role: 'secret',
-        description: {
-          en: 'Optional bearer token for MCP bridge auth (persisted in ~/.dsh-gemini/mcp.token when empty).',
-          zh: 'MCP 桥接认证 Bearer Token（留空时自动持久化至 ~/.dsh-gemini/mcp.token）。',
         },
       }),
       autoRegisterMcp: node('boolean', {

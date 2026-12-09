@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dsh_gemini_xpc::{XpcRequest, XpcRequestHandler, XpcStreamSender};
+use dsh_gemini_xpc::{PeerDisconnectHook, XpcRequest, XpcRequestHandler, XpcStreamSender};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
@@ -13,9 +13,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::gemini::setup::{self, DEFAULT_SERVER_NAME};
 use crate::gemini::worker::{Event as DriverEvent, GeminiHandle, SendTurnParams};
 use crate::types::{
-    data_dir, quota_exhausted_message, ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus,
-    QuotaState, RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest, SendTurnOutcome,
-    SendTurnRequest, StreamEvent, WindowRequest,
+    quota_exhausted_message, ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus, QuotaState,
+    RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest, SendTurnOutcome, SendTurnRequest,
+    StreamEvent, WindowRequest,
 };
 
 /// Fallback idle timeout (when Gemini has not emitted an explicit `finished` marker yet).
@@ -104,9 +104,7 @@ fn should_complete_on_idle(c: IdleCheck) -> bool {
         return false;
     };
     if c.has_row {
-        c.has_markdown
-            && c.started_elapsed > MIN_TURN_AGE_WITH_ROW
-            && idle > IDLE_FALLBACK_WITH_ROW
+        c.has_markdown && c.started_elapsed > MIN_TURN_AGE_WITH_ROW && idle > IDLE_FALLBACK_WITH_ROW
     } else {
         c.started_elapsed > MIN_TURN_AGE_WITHOUT_ROW && idle > IDLE_FALLBACK_WITHOUT_ROW
     }
@@ -136,6 +134,7 @@ pub struct AppState {
     on_show_panel: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     token_reset_epoch: AtomicU64,
     last_mcp_reg: Mutex<Option<RegisterMcpRequest>>,
+    active_mcp_peer: Mutex<Option<u64>>,
     active_turns: Mutex<HashMap<i64, ActiveTurn>>,
     turn_controls: Mutex<HashMap<i64, Arc<TurnControl>>>,
     turn_control_order: Mutex<VecDeque<i64>>,
@@ -151,6 +150,7 @@ impl AppState {
             on_show_panel: Mutex::new(None),
             token_reset_epoch: AtomicU64::new(0),
             last_mcp_reg: Mutex::new(None),
+            active_mcp_peer: Mutex::new(None),
             active_turns: Mutex::new(HashMap::new()),
             turn_controls: Mutex::new(HashMap::new()),
             turn_control_order: Mutex::new(VecDeque::new()),
@@ -168,7 +168,11 @@ impl AppState {
         }
     }
 
-    fn register_turn_control(&self, turn_id: i64, initial_chat_id: Option<String>) -> Arc<TurnControl> {
+    fn register_turn_control(
+        &self,
+        turn_id: i64,
+        initial_chat_id: Option<String>,
+    ) -> Arc<TurnControl> {
         let ctrl = TurnControl::new(initial_chat_id);
         let mut controls = self.turn_controls.lock();
         let mut order = self.turn_control_order.lock();
@@ -297,8 +301,8 @@ impl AppState {
 
         if submitted {
             if let Some(ref cid) = resolved_cid {
-                let need_stop = !send_outcome.stopped
-                    && !ctrl.stopped_once.swap(true, Ordering::AcqRel);
+                let need_stop =
+                    !send_outcome.stopped && !ctrl.stopped_once.swap(true, Ordering::AcqRel);
                 let still_active = self.active_turns.lock().contains_key(&turn_id);
                 if need_stop || still_active {
                     let _ = self.stop_chat_by_id(cid).await;
@@ -313,15 +317,43 @@ impl AppState {
         })
     }
 
+    pub fn has_registered_mcp_peer(&self, peer_id: u64) -> bool {
+        self.active_mcp_peer.lock().is_some_and(|p| p == peer_id)
+            && self.last_mcp_reg.lock().is_some()
+    }
+
+    pub fn on_xpc_peer_disconnect(&self, peer_id: u64) {
+        let matched = {
+            let mut slot = self.active_mcp_peer.lock();
+            if *slot == Some(peer_id) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if matched {
+            *self.last_mcp_reg.lock() = None;
+            if let Some(obj) = self.telemetry.lock().as_object_mut() {
+                obj.remove("mcp");
+            }
+            log::info!("XPC MCP peer #{peer_id} disconnected; cleared active MCP endpoint state");
+        }
+    }
+
     pub fn apply_mcp_registration(
         &self,
         req: RegisterMcpRequest,
+        peer_id: Option<u64>,
     ) -> Result<RegisterMcpResponse, String> {
         let name = req
             .server_name
             .as_deref()
             .unwrap_or(DEFAULT_SERVER_NAME)
             .to_string();
+        if let Some(pid) = peer_id {
+            *self.active_mcp_peer.lock() = Some(pid);
+        }
         *self.last_mcp_reg.lock() = Some(req.clone());
         let changed =
             setup::ensure_registered(&name, &req.server_url, &req.token, &req.description)
@@ -335,40 +367,11 @@ impl AppState {
     }
 
     pub fn repair_mcp_registration(&self) -> Result<RegisterMcpResponse, String> {
-        let cached = self.last_mcp_reg.lock().clone();
-        let req = match cached {
-            Some(mut r) => {
-                r.restart_if_changed = true;
-                r
-            }
-            None => {
-                let server_url = self
-                    .telemetry
-                    .lock()
-                    .get("mcp")
-                    .and_then(|m| m.get("serverUrl"))
-                    .and_then(|u| u.as_str())
-                    .filter(|u| !u.trim().is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "http://127.0.0.1:41937/mcp".to_string());
-                let token_path = data_dir().join("mcp.token");
-                let token = std::fs::read_to_string(&token_path)
-                    .map(|s| s.trim().to_string())
-                    .ok()
-                    .filter(|s| s.len() >= 16)
-                    .ok_or_else(|| {
-                        "尚未获取到 DSH 插件的 MCP 凭证，请确保 DSH 正在运行".to_string()
-                    })?;
-                RegisterMcpRequest {
-                    server_name: Some(DEFAULT_SERVER_NAME.to_string()),
-                    server_url,
-                    token,
-                    description: "DeepSeek Harness (DSH) local coding tools bridge. Use these tools for all local file operations, code search, and shell commands; pass _dsh_sid from the [DSH sid=...] message header.".to_string(),
-                    restart_if_changed: true,
-                }
-            }
-        };
-        self.apply_mcp_registration(req)
+        let mut req = self.last_mcp_reg.lock().clone().ok_or_else(|| {
+            "尚未收到 DSH 插件的 MCP 端口协商，请确保 dsh web 正在运行".to_string()
+        })?;
+        req.restart_if_changed = true;
+        self.apply_mcp_registration(req, None)
     }
 
     pub fn on_driver_event(self: &Arc<Self>, ev: DriverEvent) {
@@ -498,7 +501,8 @@ impl AppState {
                                 if md_changed {
                                     active.finished_since = Some(Instant::now());
                                 } else {
-                                    let since = active.finished_since.get_or_insert_with(Instant::now);
+                                    let since =
+                                        active.finished_since.get_or_insert_with(Instant::now);
                                     if since.elapsed() >= FINISHED_STABILIZATION_WINDOW {
                                         if active.last_markdown.is_empty() && pools_exhausted {
                                             let message =
@@ -635,6 +639,12 @@ pub fn xpc_handler(state: Arc<AppState>) -> XpcRequestHandler {
     })
 }
 
+pub fn xpc_disconnect_hook(state: Arc<AppState>) -> PeerDisconnectHook {
+    Arc::new(move |peer_id: u64| {
+        state.on_xpc_peer_disconnect(peer_id);
+    })
+}
+
 async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<u8>, String> {
     match req.method.as_str() {
         "health" => {
@@ -653,7 +663,12 @@ async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<
         "telemetry" => {
             let payload: serde_json::Value = parse_payload(&req.payload)?;
             let reset_epoch = st.ingest_telemetry(payload);
-            encode_json(&json!({ "ok": true, "resetEpoch": reset_epoch }))
+            let mcp_peer_registered = st.has_registered_mcp_peer(req.peer_id);
+            encode_json(&json!({
+                "ok": true,
+                "resetEpoch": reset_epoch,
+                "mcpPeerRegistered": mcp_peer_registered,
+            }))
         }
         "telemetry_reset" => {
             let reset_epoch = st.reset_token_usage();
@@ -745,7 +760,7 @@ async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<
         }
         "mcp_register" => {
             let body: RegisterMcpRequest = parse_payload(&req.payload)?;
-            let resp = st.apply_mcp_registration(body)?;
+            let resp = st.apply_mcp_registration(body, Some(req.peer_id))?;
             encode_json(&resp)
         }
         "mcp_repair" => {
@@ -756,10 +771,7 @@ async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<
     }
 }
 
-fn spawn_xpc_stream_pump(
-    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
-    stream: XpcStreamSender,
-) {
+fn spawn_xpc_stream_pump(mut rx: mpsc::UnboundedReceiver<StreamEvent>, stream: XpcStreamSender) {
     tokio::spawn(async move {
         let mut seq: u64 = 0;
         loop {
@@ -791,11 +803,7 @@ fn spawn_xpc_stream_pump(
     });
 }
 
-fn start_turn_stream(
-    st: Arc<AppState>,
-    req: SendTurnRequest,
-    stream: XpcStreamSender,
-) -> i64 {
+fn start_turn_stream(st: Arc<AppState>, req: SendTurnRequest, stream: XpcStreamSender) -> i64 {
     let turn_id = req
         .turn_id
         .unwrap_or_else(|| st.next_turn_id.fetch_add(1, Ordering::Relaxed));
@@ -1246,8 +1254,9 @@ mod tests {
             // When finished with markdown, allow the stabilization window to settle on the next tick.
             if let Some(active) = state.active_turns.lock().get_mut(&turn_id) {
                 if active.finished_since.is_some() {
-                    active.finished_since =
-                        Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
+                    active.finished_since = Some(
+                        Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50),
+                    );
                 }
             }
             if state.active_turns.lock().contains_key(&turn_id) && markdown.is_some() {
@@ -1327,7 +1336,10 @@ mod tests {
         assert!(!state.active_turns.lock().contains_key(&3));
         let settled_ev = serde_json::to_value(rx3.try_recv().unwrap()).unwrap();
         assert_eq!(settled_ev["type"], "error");
-        assert!(settled_ev["message"].as_str().unwrap().contains("额度已用完"));
+        assert!(settled_ev["message"]
+            .as_str()
+            .unwrap()
+            .contains("额度已用完"));
     }
 
     #[test]
@@ -1372,7 +1384,12 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // 2. Late markdown tail arrives -> resets stabilization window, still active.
-        state.active_turns.lock().get_mut(&77).unwrap().finished_since =
+        state
+            .active_turns
+            .lock()
+            .get_mut(&77)
+            .unwrap()
+            .finished_since =
             Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
         send_obs("Hello, full tail!", false, true);
         assert!(state.active_turns.lock().contains_key(&77));
@@ -1381,7 +1398,12 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // 3. Once unchanged for >= FINISHED_STABILIZATION_WINDOW -> emits Done with full tail.
-        state.active_turns.lock().get_mut(&77).unwrap().finished_since =
+        state
+            .active_turns
+            .lock()
+            .get_mut(&77)
+            .unwrap()
+            .finished_since =
             Some(Instant::now() - FINISHED_STABILIZATION_WINDOW - Duration::from_millis(50));
         send_obs("Hello, full tail!", false, true);
         assert!(!state.active_turns.lock().contains_key(&77));

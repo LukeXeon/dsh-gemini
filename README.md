@@ -9,7 +9,7 @@
 - **不修改 Gemini.app**：只在 `~/.gemini/config/mcp_config.json` 里维护一个独立的 `dsh` 条目，不动其他 MCP 配置。Gemini 窗口停放在虚拟显示器上，在后台驱动，不抢焦点。
 - **多会话并发**：多个 DSH 会话可以同时运行，每个会话轮流观察 950ms，出现待确认或已完成的会话优先处理。MCP 回调按 `_dsh_sid` 分发到对应会话。
 - **额度保护**：额度用完时，消息不会发给 Gemini，DSH 直接收到 `QUOTA` 错误和重置时间。
-- **菜单栏控制面板**：显示 5 小时额度和周额度、模型目录、侧栏会话、MCP 工具和 12 项链路健康巡检，状态在 Gemini 空闲时自动同步。
+- **菜单栏控制面板**：显示 5 小时额度和周额度、模型目录、侧栏会话、MCP 工具和端到端链路健康巡检，状态在 Gemini 空闲时自动同步。
 
 ## 工作原理
 
@@ -21,7 +21,7 @@ flowchart TB
     loop@{ shape: subproc, label: "agent-loop<br/>审批 · 沙箱 · Diff · Session Log" }
     subgraph plugin["@dsh-gemini/plugin"]
       adapter["GeminiDesktopAdapter"]
-      bridge["McpBridgeServer<br/>:41937/mcp"]
+      bridge["McpBridgeServer<br/>127.0.0.1:0 (动态端口)"]
     end
   end
   daemon@{ shape: procs, label: "DSH Gemini.app<br/>XPC LaunchAgent" }
@@ -44,12 +44,13 @@ flowchart TB
 
 | 组件 | 目录 | 作用 |
 | --- | --- | --- |
-| `dsh-gemini-xpc` | `crates/dsh-gemini-xpc/` | 共享 macOS 原生 XPC 传输库（基于 `rama-net-apple-xpc`），实现 Mach 服务 RPC、同 UID 鉴权和反向匿名端点事件流。 |
-| `@dsh-gemini/plugin` | `plugin/`（含 `plugin/native/`） | DSH Cordis 插件与 `napi-rs` 原生 XPC 客户端绑定。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（Bearer 认证），在输入框底部显示 5 小时 / 周额度，并注册 `/dsh-gemini/status` 页面。运行时只依赖 `ai-tokenizer`，不依赖 `@deepseek-ai/*` 包。 |
-| `DSH Gemini.app` | `daemon/` | Tauri 菜单栏应用与 LaunchAgent XPC 守护进程（`io.dsh.gemini-daemon.xpc`）。通过 macOS Accessibility API 操作 Gemini.app，读取额度和模型列表，提供控制面板。 |
-| 脚本 | `scripts/` | 构建、启动、窗口控制和接力重启。 |
+| `dsh-gemini-xpc` | `crates/xpc/` | 共享 macOS 原生 XPC 传输库（基于 `rama-net-apple-xpc`），实现 Mach 服务 RPC、同 UID 鉴权、对端断连检测与反向匿名端点事件流。 |
+| `DSH Gemini.app` | `crates/daemon/` | Tauri 菜单栏应用与 LaunchAgent XPC 守护进程（`io.dsh.gemini-daemon.xpc`）。通过 macOS Accessibility API 操作 Gemini.app，读取额度和模型列表，提供控制面板。 |
+| `dsh-gemini-xpc-napi` | `crates/napi/` | 面向 Node.js 的 `napi-rs` 原生 XPC 客户端绑定（编译产物拷贝至 `plugin/native/dsh-gemini-xpc.node`）。 |
+| `@dsh-gemini/plugin` | `plugin/` | DSH Cordis 插件。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 纯内存 Bearer Token），在输入框底部显示 5 小时 / 周额度，并注册 `/dsh-gemini/status` 页面。运行时只依赖 `ai-tokenizer`，不依赖 `@deepseek-ai/*` 包。 |
+| 脚本 | `scripts/` | 构建、多语言静态检查（`lint.sh`）、启动、窗口控制和接力重启。 |
 
-插件启动时先读取默认 Agent Preset 的工具作用域，在 `127.0.0.1:41937/mcp` 启动 MCP 桥，按需拉起 `DSH Gemini.app`，让 daemon 写入 `mcp_config.json` 的 `dsh` 条目，最后注册模型提供方。MCP 桥向 Gemini 暴露的工具是默认 Agent Preset、当前活跃 Agent 和全局 `ctx.tools` 的合集；DSH 的工具列表变化（`tools/change`）时，桥会推送 `notifications/tools/list_changed`。
+插件启动时先读取默认 Agent Preset 的工具作用域，在 `127.0.0.1:0` 绑定 OS 分配的动态回环端口并生成纯内存随机 Bearer Token（不落盘），按需拉起 `DSH Gemini.app` 后通过 XPC 将 `{ serverUrl, token }` 协商给 daemon 写入 `mcp_config.json`（`0600`）的 `dsh` 条目，最后注册模型提供方。MCP 桥向 Gemini 暴露的工具是默认 Agent Preset、当前活跃 Agent 和全局 `ctx.tools` 的合集；DSH 的工具列表变化（`tools/change`）时，桥会推送 `notifications/tools/list_changed`。
 
 ### 一轮对话
 
@@ -121,7 +122,7 @@ flowchart TD
   - Gemini 云端对单次 MCP 调用有约 20 秒超时。MCP 桥会把 `wait_agent`、带 `wait: true` 的 `job_output`，以及能自动转后台的前台 `bash` 的等待上限压到 15 秒以内（`wait_agent` 最少 10 秒），超时后转后台，或由模型再次调用来取结果。
   - Gemini 内置的联网搜索和内部思考不会作为 DSH 工具卡片记录。
   - 模型偶尔会忽略 MCP 工具直接回答；MCP server 的描述会引导它优先使用 `dsh` 工具。
-- **依赖 macOS 和 Gemini 的界面结构**：控件定位依赖 Gemini 的 Accessibility 树和本地化文案。Gemini 大版本改版导致巡检失败时，需要更新 `daemon/src/gemini/ui.rs`。
+- **依赖 macOS 和 Gemini 的界面结构**：控件定位依赖 Gemini 的 Accessibility 树和本地化文案。Gemini 大版本改版导致巡检失败时，需要更新 `crates/daemon/src/gemini/ui.rs`。
 
 > [!IMPORTANT]
 > - 仅支持 macOS，需要在 **系统设置 › 隐私与安全性 › 辅助功能** 中授权 `DSH Gemini.app`。
@@ -162,7 +163,7 @@ dsh plugin --profile web add "link:$PWD"
 | 模型与路由 | 自动同步的任务模式模型列表，点击切换默认模型 |
 | 会话与任务 | 多会话轮流处理的队列；在面板内审批 Gemini 确认卡；停止活跃会话，或批量清理不活跃的临时会话 |
 | MCP 桥接 | `mcp_config.json` 注册状态、暴露给 Gemini 的 DSH 工具列表、最近工具调用及耗时 |
-| 运行时与状态 | 已完成的调度步数、虚拟显示器状态、12 项链路健康巡检（Gemini 未就绪时也会巡检，方便看出卡在哪一项），以及重启 Gemini、在主屏显示 / 隐藏窗口、辅助功能授权入口 |
+| 运行时与状态 | 已完成的调度步数、虚拟显示器状态、端到端链路健康巡检（Gemini 未就绪时也会巡检，方便看出卡在哪一项），以及重启 Gemini、在主屏显示 / 隐藏窗口、辅助功能授权入口 |
 
 也可以在终端控制 Gemini 窗口：
 
@@ -176,8 +177,8 @@ dsh plugin --profile web add "link:$PWD"
 
 | 改动范围 | 命令 | 说明 |
 | --- | --- | --- |
-| 只改 `daemon/` 或 `crates/` | `./scripts/restart-daemon.sh` | 重新构建 `DSH Gemini.app` 并通过 LaunchAgent 热重启，DSH Web UI 不断线 |
-| 只改 `plugin/` | `./scripts/restart-all.sh --plugin-only` | 跳过 daemon 编译（仍会构建 `plugin/native` 与 TS），接力重启 daemon 和 `dsh web` |
+| 只改 `crates/daemon` 或 `crates/xpc` | `./scripts/restart-daemon.sh` | 重新构建 `DSH Gemini.app` 并通过 LaunchAgent 热重启，DSH Web UI 不断线 |
+| 只改 `plugin/` 或 `crates/napi` | `./scripts/restart-all.sh --plugin-only` | 跳过 daemon 编译（仍会构建 `crates/napi` 与 TS），接力重启 daemon 和 `dsh web` |
 | 全量更新 | `./scripts/restart-all.sh` | 重新构建两者，接力重启 LaunchAgent daemon 和 `dsh web`，刷新浏览器即可恢复当前会话 |
 
 > [!WARNING]
@@ -186,8 +187,11 @@ dsh plugin --profile web add "link:$PWD"
 ### 测试
 
 ```bash
-# Rust Workspace（XPC crate + daemon + napi-rs）：lint + 单元测试
-cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+# 一键多语言静态检查（Rust rustfmt/clippy + TS/JS oxlint/tsc + Shell bash -n）
+./scripts/lint.sh
+
+# Rust Workspace（crates/xpc + crates/daemon + crates/napi）单元测试
+cargo test --workspace
 
 # TS 插件 + 原生 XPC addon：编译 + 单元测试（需要 Node 24）
 cd plugin && pnpm build && pnpm test

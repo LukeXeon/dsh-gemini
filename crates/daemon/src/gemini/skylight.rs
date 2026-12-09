@@ -282,7 +282,10 @@ pub fn process_layer0_windows(pid: i32) -> Vec<WindowInfo> {
                 .map(|f| unsafe { f(cid, wid, &mut rect) == 0 })
                 .unwrap_or(false);
         if !got_sls_bounds {
-            if let Some(b_raw) = dict.find(&k_bounds).and_then(|v| v.downcast::<CFDictionary>()) {
+            if let Some(b_raw) = dict
+                .find(&k_bounds)
+                .and_then(|v| v.downcast::<CFDictionary>())
+            {
                 let bd: CFDictionary<CFString, CFType> =
                     unsafe { CFDictionary::wrap_under_get_rule(b_raw.as_concrete_TypeRef()) };
                 rect.x = dict_f64(&bd, &k_x).unwrap_or(0.0);
@@ -388,7 +391,12 @@ pub fn discover_remote_ax_windows(pid: i32) -> Vec<AXUIElementRef> {
     // 1. Check previously observed element IDs for this PID first (sub-millisecond hit).
     let cached_ids: Vec<u64> = remote_cache().lock().get(&pid).cloned().unwrap_or_default();
     for elem_id in cached_ids {
-        try_elem(elem_id, &mut found_wids, &mut found_els, &mut found_elem_ids);
+        try_elem(
+            elem_id,
+            &mut found_wids,
+            &mut found_els,
+            &mut found_elem_ids,
+        );
         if found_wids.len() == target_wids.len() {
             return found_els;
         }
@@ -400,7 +408,12 @@ pub fn discover_remote_ax_windows(pid: i32) -> Vec<AXUIElementRef> {
         if elem_id % 32 == 0 && Instant::now() >= deadline {
             break;
         }
-        try_elem(elem_id, &mut found_wids, &mut found_els, &mut found_elem_ids);
+        try_elem(
+            elem_id,
+            &mut found_wids,
+            &mut found_els,
+            &mut found_elem_ids,
+        );
         if found_wids.len() == target_wids.len() {
             break;
         }

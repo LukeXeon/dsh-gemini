@@ -21,8 +21,7 @@ use crate::types::{
     load_runtime_cache, now_ms, quota_exhausted_message, save_runtime_cache,
     upgrade_required_message, ActiveCardSnapshot, AxSchedulerStatus, ChatSummary,
     ConfirmButtonEvent, DriverPhase, GeminiStatus, QuotaDetails, QuotaPoolKind, QuotaState,
-    RuntimeCache, SelfTestItem, SendTurnOutcome,
-    RUNTIME_CACHE_SCHEMA_VERSION,
+    RuntimeCache, SelfTestItem, SendTurnOutcome, RUNTIME_CACHE_SCHEMA_VERSION,
 };
 
 /// Fair viewport time slice per active session when 2+ sessions run concurrently.
@@ -269,19 +268,25 @@ fn pick_round_robin_chat(
     }
 
     // Check if any non-front watched chat urgently needs a card decision or final Ready harvest.
-    let urgent_idx = watch_order.iter().enumerate().skip(1).find_map(|(idx, cid)| {
-        let w = watches.get(cid)?;
-        let badge = entries
-            .iter()
-            .find(|e| e.chat_id == *cid)
-            .and_then(|e| e.badge.as_ref());
-        let is_urgent = match badge {
-            Some(Badge::NeedsAttention) => w.card_seen.is_none(),
-            Some(Badge::Ready) => !w.ready_harvested && w.since.elapsed() >= Duration::from_secs(2),
-            _ => false,
-        };
-        is_urgent.then_some(idx)
-    });
+    let urgent_idx = watch_order
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, cid)| {
+            let w = watches.get(cid)?;
+            let badge = entries
+                .iter()
+                .find(|e| e.chat_id == *cid)
+                .and_then(|e| e.badge.as_ref());
+            let is_urgent = match badge {
+                Some(Badge::NeedsAttention) => w.card_seen.is_none(),
+                Some(Badge::Ready) => {
+                    !w.ready_harvested && w.since.elapsed() >= Duration::from_secs(2)
+                }
+                _ => false,
+            };
+            is_urgent.then_some(idx)
+        });
 
     if let Some(idx) = urgent_idx {
         if let Some(urgent_cid) = watch_order.remove(idx) {
@@ -622,7 +627,8 @@ impl Worker {
     }
 
     fn sync_scheduler_status(&mut self) {
-        self.watch_order.retain(|cid| self.watches.contains_key(cid));
+        self.watch_order
+            .retain(|cid| self.watches.contains_key(cid));
         let pending_cleanup = self
             .cleanup_job
             .as_ref()
@@ -1017,7 +1023,10 @@ impl Worker {
                 }
             });
             if ok.is_none() {
-                self.set_phase(DriverPhase::Error, Some("Gemini 启动后没有出现主窗口".into()));
+                self.set_phase(
+                    DriverPhase::Error,
+                    Some("Gemini 启动后没有出现主窗口".into()),
+                );
                 return;
             }
             std::thread::sleep(Duration::from_millis(600));
@@ -1072,10 +1081,14 @@ impl Worker {
             }
         };
         if !pane.login_needed && pane.input.is_none() {
-            if let Some(hydrated) = wait_for(Duration::from_millis(2500), Duration::from_millis(180), || {
-                let p = self.d.pane().ok()?;
-                (p.login_needed || p.input.is_some()).then_some(p)
-            }) {
+            if let Some(hydrated) = wait_for(
+                Duration::from_millis(2500),
+                Duration::from_millis(180),
+                || {
+                    let p = self.d.pane().ok()?;
+                    (p.login_needed || p.input.is_some()).then_some(p)
+                },
+            ) {
                 pane = hydrated;
             }
         }
@@ -1364,7 +1377,11 @@ impl Worker {
             if self.watches.is_empty() {
                 self.status.active_card = self.d.active_card_from(p).and_then(|c| {
                     let entry = selected_entry?;
-                    Some(card_to_snapshot(&entry.chat_id, Some(entry.title.clone()), &c))
+                    Some(card_to_snapshot(
+                        &entry.chat_id,
+                        Some(entry.title.clone()),
+                        &c,
+                    ))
                 });
             }
         }
@@ -1505,12 +1522,6 @@ impl Worker {
                 "未运行".into()
             },
         );
-        let lang = self.d.sel.as_ref().map(|s| s.lang().to_string());
-        push(
-            "识别界面语言",
-            lang.is_some(),
-            lang.unwrap_or_else(|| "未识别".into()),
-        );
         match pane_opt {
             Some(p) => {
                 push(
@@ -1563,11 +1574,7 @@ impl Worker {
                 },
             ),
         }
-        push(
-            "侧栏对话列表",
-            running,
-            format!("{} 个对话", entries.len()),
-        );
+        push("侧栏对话列表", running, format!("{} 个对话", entries.len()));
         push(
             "任务模式",
             self.status.task_mode_available == Some(true),
@@ -1712,9 +1719,8 @@ impl Worker {
                     .as_deref()
                     .and_then(|m| self.resolve_requested_task_model(m))
                     .filter(|m| self.status.models.is_empty() || self.status.models.contains(m));
-                let effective_new_task_model = requested_model
-                    .as_deref()
-                    .or(fallback_current.as_deref());
+                let effective_new_task_model =
+                    requested_model.as_deref().or(fallback_current.as_deref());
                 let known_chat_for_submit = chat_id.clone();
                 let mut notify_submitted = || {
                     if let Some(stx) = submitted_tx.take() {
@@ -1729,16 +1735,14 @@ impl Worker {
                         &cancel,
                         &mut notify_submitted,
                     ),
-                    Some(c) => self
-                        .d
-                        .send_in_chat_cancellable(
-                            c,
-                            &text,
-                            &images,
-                            requested_model.as_deref(),
-                            &cancel,
-                            &mut notify_submitted,
-                        ),
+                    Some(c) => self.d.send_in_chat_cancellable(
+                        c,
+                        &text,
+                        &images,
+                        requested_model.as_deref(),
+                        &cancel,
+                        &mut notify_submitted,
+                    ),
                 };
                 if let Some(m) = requested_model.or_else(|| {
                     self.d
@@ -1815,7 +1819,11 @@ impl Worker {
                     _ => false,
                 };
                 if should_remove {
-                    let was_front = self.watch_order.front().map(|c| c == &chat_id).unwrap_or(false);
+                    let was_front = self
+                        .watch_order
+                        .front()
+                        .map(|c| c == &chat_id)
+                        .unwrap_or(false);
                     self.watches.remove(&chat_id);
                     self.watch_order.retain(|c| c != &chat_id);
                     if was_front {
@@ -2147,7 +2155,10 @@ impl Worker {
             }
         }
 
-        let displayed = entries.iter().find(|e| e.selected).map(|e| e.chat_id.as_str());
+        let displayed = entries
+            .iter()
+            .find(|e| e.selected)
+            .map(|e| e.chat_id.as_str());
         let on_target = if displayed == Some(target_cid.as_str()) {
             true
         } else {
@@ -2240,13 +2251,7 @@ impl Worker {
                 self.emit_status();
             }
         }
-        let h = hash_obs(
-            running,
-            user_seen,
-            limit_shown,
-            chat_title.as_deref(),
-            &row,
-        );
+        let h = hash_obs(running, user_seen, limit_shown, chat_title.as_deref(), &row);
         let w = self.watches.get_mut(chat_id).unwrap();
         if matches!(sidebar_badge, Some(Badge::Ready)) {
             w.ready_harvested = true;
@@ -2283,9 +2288,8 @@ mod tests {
     #[test]
     fn failed_send_under_exhausted_quota_reports_the_quota_failure() {
         let ui_error = "输入框内容没有更新";
-        let msg = |err, banner, upgrade, quota| {
-            send_failure_message(err, banner, upgrade, quota, None)
-        };
+        let msg =
+            |err, banner, upgrade, quota| send_failure_message(err, banner, upgrade, quota, None);
         assert!(msg(ui_error, false, false, QuotaState::Exhausted).contains("额度已用完"));
         assert!(msg(ui_error, true, false, QuotaState::Ok).contains("额度已用完"));
         assert!(msg("发送按钮不可用", false, true, QuotaState::Ok).contains("升级套餐"));

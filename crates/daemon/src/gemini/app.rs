@@ -31,7 +31,11 @@ struct CGRect {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32) -> i32;
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
@@ -81,8 +85,13 @@ pub fn screen_session_state() -> ScreenSessionState {
 pub fn offscreen_corner() -> (f64, f64) {
     let mut ids = [0u32; 16];
     let mut count: u32 = 0;
-    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0 && count > 0;
-    let displays: &[u32] = if ok { &ids[..count as usize] } else { &[unsafe { CGMainDisplayID() }] };
+    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0
+        && count > 0;
+    let displays: &[u32] = if ok {
+        &ids[..count as usize]
+    } else {
+        &[unsafe { CGMainDisplayID() }]
+    };
     let mut best: Option<(f64, f64)> = None;
     for &d in displays {
         let b = unsafe { CGDisplayBounds(d) };
@@ -92,7 +101,9 @@ pub fn offscreen_corner() -> (f64, f64) {
         let corner = ((b.x + b.w - 1.0).round(), (b.y + b.h - 1.0).round());
         best = match best {
             None => Some(corner),
-            Some(cur) if corner.0 > cur.0 || (corner.0 == cur.0 && corner.1 > cur.1) => Some(corner),
+            Some(cur) if corner.0 > cur.0 || (corner.0 == cur.0 && corner.1 > cur.1) => {
+                Some(corner)
+            }
             Some(cur) => Some(cur),
         };
     }
@@ -182,7 +193,9 @@ fn maybe_save_physical_window_pos(
     vbounds: Option<super::virtual_display::DisplayRect>,
     corner: (f64, f64),
 ) {
-    let on_vdisp = vbounds.map(|b| b.contains_point(cur.0, cur.1)).unwrap_or(false);
+    let on_vdisp = vbounds
+        .map(|b| b.contains_point(cur.0, cur.1))
+        .unwrap_or(false);
     if on_vdisp || is_near_corner(cur, corner) {
         return;
     }
@@ -197,8 +210,7 @@ fn maybe_save_physical_window_pos(
 
 static PARK_LOCK: Mutex<()> = Mutex::new(());
 type SavedPosSlot = Arc<Mutex<Option<(f64, f64)>>>;
-static BACKGROUND_PARK_CTX: Mutex<Option<(VirtualDisplayHandle, SavedPosSlot)>> =
-    Mutex::new(None);
+static BACKGROUND_PARK_CTX: Mutex<Option<(VirtualDisplayHandle, SavedPosSlot)>> = Mutex::new(None);
 
 pub fn set_background_park_context(vdisp: VirtualDisplayHandle, saved_pos: SavedPosSlot) {
     *BACKGROUND_PARK_CTX.lock() = Some((vdisp, saved_pos));
@@ -337,9 +349,7 @@ pub fn is_on_virtual_display(vdisp: &VirtualDisplayHandle) -> bool {
         .filter(|w| w.ordered_in && w.w >= 200.0 && w.h >= 200.0)
         .collect();
     if !visible_sls.is_empty() {
-        return visible_sls
-            .iter()
-            .all(|w| bounds.contains_point(w.x, w.y));
+        return visible_sls.iter().all(|w| bounds.contains_point(w.x, w.y));
     }
 
     let app_el = El::app(p);
@@ -391,7 +401,9 @@ pub fn restore_to_primary_display(
     let cur = w.point_attr("AXPosition");
     let is_parked = |pt: (f64, f64)| {
         is_near_corner(pt, corner)
-            || vbounds.map(|b| b.contains_point(pt.0, pt.1)).unwrap_or(false)
+            || vbounds
+                .map(|b| b.contains_point(pt.0, pt.1))
+                .unwrap_or(false)
     };
     let target = saved_pos.lock().take().filter(|pos| !is_parked(*pos));
     if let Some((x, y)) = target {
@@ -465,7 +477,12 @@ fn load_front_target() -> Option<FocusTarget> {
     unpack_focus_target(LAST_NON_GEMINI_FRONT_TARGET.load(Ordering::Acquire))
 }
 
-fn is_eligible_front_pid(candidate_pid: i32, gemini_pid: Option<i32>, own_pid: i32, own_panel_visible: bool) -> bool {
+fn is_eligible_front_pid(
+    candidate_pid: i32,
+    gemini_pid: Option<i32>,
+    own_pid: i32,
+    own_panel_visible: bool,
+) -> bool {
     candidate_pid > 0
         && Some(candidate_pid) != gemini_pid
         && (candidate_pid != own_pid || own_panel_visible)
@@ -698,7 +715,8 @@ fn resolve_restore_target_pid(
     own_panel_visible: bool,
     is_alive: impl Fn(i32) -> bool,
 ) -> Option<i32> {
-    let ok = |p: i32| is_eligible_front_pid(p, gemini_pid, own_pid, own_panel_visible) && is_alive(p);
+    let ok =
+        |p: i32| is_eligible_front_pid(p, gemini_pid, own_pid, own_panel_visible) && is_alive(p);
     preferred_pid
         .filter(|&p| ok(p))
         .or_else(|| ok(cached_pid).then_some(cached_pid))
@@ -744,8 +762,9 @@ pub fn record_frontmost_non_gemini_target() -> Option<FocusTarget> {
         store_front_target(target.pid, target.wid);
         return Some(target);
     }
-    load_front_target()
-        .filter(|t| alive(t.pid) && is_eligible_front_pid(t.pid, gemini_pid, own_pid, panel_visible))
+    load_front_target().filter(|t| {
+        alive(t.pid) && is_eligible_front_pid(t.pid, gemini_pid, own_pid, panel_visible)
+    })
 }
 
 pub fn record_frontmost_non_gemini() -> Option<i32> {
@@ -983,25 +1002,37 @@ pub fn app_path() -> Option<PathBuf> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(PathBuf::from)
-        .find(|p| p.extension().map(|e| e == "app").unwrap_or(false) && p.join("Contents/Info.plist").exists())
+        .find(|p| {
+            p.extension().map(|e| e == "app").unwrap_or(false)
+                && p.join("Contents/Info.plist").exists()
+        })
 }
 
 pub fn version(app: &Path) -> Option<String> {
     let v = plist::Value::from_file(app.join("Contents/Info.plist")).ok()?;
-    v.as_dictionary()?.get("CFBundleShortVersionString")?.as_string().map(str::to_string)
+    v.as_dictionary()?
+        .get("CFBundleShortVersionString")?
+        .as_string()
+        .map(str::to_string)
 }
 
 fn executable(app: &Path) -> PathBuf {
     let name = plist::Value::from_file(app.join("Contents/Info.plist"))
         .ok()
-        .and_then(|v| v.as_dictionary()?.get("CFBundleExecutable")?.as_string().map(str::to_string))
+        .and_then(|v| {
+            v.as_dictionary()?
+                .get("CFBundleExecutable")?
+                .as_string()
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "Gemini".into());
     app.join("Contents/MacOS").join(name)
 }
 
 fn pid_path(pid: i32) -> Option<String> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
+    let n =
+        unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
     if n <= 0 {
         return None;
     }
@@ -1016,12 +1047,19 @@ fn alive(pid: i32) -> bool {
 fn scan(exe: &Path) -> Option<i32> {
     let want = exe.to_string_lossy();
     let mut pids = vec![0i32; 8192];
-    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr() as *mut libc::c_void, (pids.len() * 4) as i32) };
+    let n = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr() as *mut libc::c_void,
+            (pids.len() * 4) as i32,
+        )
+    };
     if n <= 0 {
         return None;
     }
     pids.truncate(n as usize);
-    pids.into_iter().filter(|p| *p > 0).find(|p| pid_path(*p).as_deref() == Some(&*want))
+    pids.into_iter()
+        .filter(|p| *p > 0)
+        .find(|p| pid_path(*p).as_deref() == Some(&*want))
 }
 
 /// PID of the running Gemini main process.
@@ -1029,7 +1067,11 @@ pub fn pid() -> Option<i32> {
     let app = app_path()?;
     let exe = executable(&app);
     let last = LAST_PID.load(Ordering::Relaxed);
-    if alive(last) && pid_path(last).map(|p| Path::new(&p) == exe).unwrap_or(false) {
+    if alive(last)
+        && pid_path(last)
+            .map(|p| Path::new(&p) == exe)
+            .unwrap_or(false)
+    {
         return Some(last);
     }
     let found = scan(&exe);
@@ -1046,12 +1088,17 @@ fn running_app() -> Option<objc2::rc::Retained<NSRunningApplication>> {
 }
 
 pub fn is_hidden() -> bool {
-    pid().and_then(|p| El::app(p).bool_attr("AXHidden")).unwrap_or(false)
+    pid()
+        .and_then(|p| El::app(p).bool_attr("AXHidden"))
+        .unwrap_or(false)
 }
 
 pub fn hide() -> bool {
     match pid() {
-        Some(p) => El::app(p).set_bool("AXHidden", true).is_ok() || running_app().map(|a| a.hide()).unwrap_or(false),
+        Some(p) => {
+            El::app(p).set_bool("AXHidden", true).is_ok()
+                || running_app().map(|a| a.hide()).unwrap_or(false)
+        }
         None => false,
     }
 }

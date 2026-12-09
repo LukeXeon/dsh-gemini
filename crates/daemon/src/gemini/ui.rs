@@ -98,7 +98,10 @@ impl Selectors {
             menu_settings: t("MENU_SETTINGS", "Settings…"),
             settings_window_title: t("OMNICHAT_WINDOW_SETTINGS_TITLE", "Settings"),
             settings_usage_limits: t("SETTINGS_STATE_USAGE_LIMITS", "Usage limits"),
-            upgrade_usage_settings_help: t("M10N_UPGRADE_BUTTON_USAGE_SETTINGS_HELP", "Opens usage settings"),
+            upgrade_usage_settings_help: t(
+                "M10N_UPGRADE_BUTTON_USAGE_SETTINGS_HELP",
+                "Opens usage settings",
+            ),
             usage_reload: t("USAGE_LIMITS_RELOAD", "Reload"),
             usage_retry: t("USAGE_LIMITS_RETRY", "Retry"),
             usage_error: t("USAGE_LIMITS_ERROR", "Unable to load usage information."),
@@ -109,7 +112,8 @@ impl Selectors {
             usage_percent_used: s.pattern("USAGE_LIMITS_PERCENT_USED", "%d%% used"),
             usage_resets_at: s.pattern("USAGE_LIMITS_RESETS_AT", "Resets at %@"),
             usage_resets_datetime: s.pattern("USAGE_LIMITS_RESETS_DATETIME", "Resets %1$@ at %2$@"),
-            usage_credits_remaining: s.pattern("USAGE_LIMITS_CREDITS_REMAINING", "%lld credits remaining"),
+            usage_credits_remaining: s
+                .pattern("USAGE_LIMITS_CREDITS_REMAINING", "%lld credits remaining"),
             tier_labels: {
                 let mut v = all(&[
                     ("SIDEBAR_TIER_PLUS_LABEL", "Plus"),
@@ -126,8 +130,14 @@ impl Selectors {
             },
             input_help: all(&[
                 ("CHAT_INPUT_HELP", "Enter your prompt for Gemini"),
-                ("CHAT_INPUT_HELP_WITH_MENTIONS", "Enter your prompt for Gemini"),
-                ("CHAT_INPUT_HELP_WITH_INPUT_REDESIGN_MENTIONS", "Enter your prompt for Gemini"),
+                (
+                    "CHAT_INPUT_HELP_WITH_MENTIONS",
+                    "Enter your prompt for Gemini",
+                ),
+                (
+                    "CHAT_INPUT_HELP_WITH_INPUT_REDESIGN_MENTIONS",
+                    "Enter your prompt for Gemini",
+                ),
             ]),
             collapsed_values: all(&[
                 ("THINKING_BUBBLE_COLLAPSED", "Collapsed"),
@@ -143,22 +153,41 @@ impl Selectors {
                 ("TASK_PANE_NEEDS_INPUT", "Needs input"),
                 ("AGENT_DYNAMIC_ISLAND_THINKING_IT_THROUGH", "Thinking"),
             ]),
-            waiting_input: t("PROCESSING_TIMELINE_WAITING_FOR_INPUT_INLINE", "Waiting for input"),
+            waiting_input: t(
+                "PROCESSING_TIMELINE_WAITING_FOR_INPUT_INLINE",
+                "Waiting for input",
+            ),
             stopped: t("CHAT_BUBBLE_STOPPED_RESPONSE", "You stopped this response"),
             details_labels: {
-                let mut v = vec!["Details".to_string(), t("PROCESSING_TIMELINE_DETAILS_BUTTON", "Details")];
+                let mut v = vec![
+                    "Details".to_string(),
+                    t("PROCESSING_TIMELINE_DETAILS_BUTTON", "Details"),
+                ];
                 v.dedup();
                 v
             },
             disclaimers: all(&[
-                ("GENERAL_DISCLAIMER_MESSAGE_VIEW_MESSAGE_O18_DEFAULT", "Gemini is AI and can make mistakes."),
-                ("GENERAL_DISCLAIMER_MESSAGE_VIEW_MESSAGE_U18_DEFAULT", "Gemini is AI and can make mistakes."),
-                ("FACTUALITY_DISCLAIMER_NON_EEA_O18_WITHOUT_LINK_V3", "Gemini is AI and can make mistakes."),
-                ("FACTUALITY_DISCLAIMER_NON_EEA_U18_WITHOUT_LINK_V3", "Gemini is AI and can make mistakes."),
+                (
+                    "GENERAL_DISCLAIMER_MESSAGE_VIEW_MESSAGE_O18_DEFAULT",
+                    "Gemini is AI and can make mistakes.",
+                ),
+                (
+                    "GENERAL_DISCLAIMER_MESSAGE_VIEW_MESSAGE_U18_DEFAULT",
+                    "Gemini is AI and can make mistakes.",
+                ),
+                (
+                    "FACTUALITY_DISCLAIMER_NON_EEA_O18_WITHOUT_LINK_V3",
+                    "Gemini is AI and can make mistakes.",
+                ),
+                (
+                    "FACTUALITY_DISCLAIMER_NON_EEA_U18_WITHOUT_LINK_V3",
+                    "Gemini is AI and can make mistakes.",
+                ),
             ]),
-            quota_exhausted: all(&[
-                ("RemyQuotaExhaustedBannerTitle", "You've reached your current usage limit"),
-            ]),
+            quota_exhausted: all(&[(
+                "RemyQuotaExhaustedBannerTitle",
+                "You've reached your current usage limit",
+            )]),
             upgrade_banner: all(&[(
                 "CHAT_FOOTER_REMY_UPGRADE_BANNER_HEADLINE",
                 "Upgrade to assign tasks to Gemini",
@@ -192,11 +221,17 @@ impl Selectors {
     }
 
     pub fn is_input(&self, n: &Node) -> bool {
-        n.role == "AXTextArea" && self.input_help.iter().any(|h| n.help.starts_with(h.as_str()))
+        n.role == "AXTextArea"
+            && self
+                .input_help
+                .iter()
+                .any(|h| n.help.starts_with(h.as_str()))
     }
 
     pub fn model_name(&self, desc: &str) -> Option<String> {
-        self.model_choose.captures(desc).map(|c| c[1].trim().to_string())
+        self.model_choose
+            .captures(desc)
+            .map(|c| c[1].trim().to_string())
     }
 
     /// True if `name` is Gemini's Ask-mode "Auto" router label rather than a concrete Task Mode model.
@@ -328,7 +363,9 @@ pub fn parse_sidebar(sel: &Selectors, window: &Tree) -> Vec<SidebarEntry> {
             if n.role != "AXButton" {
                 return;
             }
-            let Some(id) = n.id.strip_prefix(ids::SIDEBAR_ROW_PREFIX) else { return };
+            let Some(id) = n.id.strip_prefix(ids::SIDEBAR_ROW_PREFIX) else {
+                return;
+            };
             let (title, badge_text) = match sel.sidebar_badge.captures(&n.desc) {
                 Some(c) => (c[1].to_string(), Some(c[2].to_string())),
                 None => (n.desc.clone(), None),
@@ -344,7 +381,13 @@ pub fn parse_sidebar(sel: &Selectors, window: &Tree) -> Vec<SidebarEntry> {
                     Badge::Other(b.clone())
                 }
             });
-            out.push(SidebarEntry { chat_id: id.to_string(), title, badge, badge_text, selected: n.selected });
+            out.push(SidebarEntry {
+                chat_id: id.to_string(),
+                title,
+                badge,
+                badge_text,
+                selected: n.selected,
+            });
         },
         0,
     );
@@ -400,7 +443,12 @@ fn hosting_children(row: &Tree) -> Vec<&Tree> {
     // AXRow > AXCell > AXGroup(HostingView) > children
     let mut cur = row;
     for _ in 0..3 {
-        if cur.kids.len() == 1 && (cur.node.role == "AXRow" || cur.node.role == "AXCell" || cur.node.subrole == "AXHostingView" || cur.node.role == "AXGroup") {
+        if cur.kids.len() == 1
+            && (cur.node.role == "AXRow"
+                || cur.node.role == "AXCell"
+                || cur.node.subrole == "AXHostingView"
+                || cur.node.role == "AXGroup")
+        {
             let k = &cur.kids[0];
             if k.node.role == "AXCell" || k.node.subrole == "AXHostingView" {
                 cur = k;
@@ -416,12 +464,18 @@ fn hosting_children(row: &Tree) -> Vec<&Tree> {
 }
 
 fn is_action_bar(t: &Tree) -> bool {
-    t.kids.iter().any(|k| k.node.role == "AXButton" && k.node.id.starts_with("thumb-"))
+    t.kids
+        .iter()
+        .any(|k| k.node.role == "AXButton" && k.node.id.starts_with("thumb-"))
 }
 
 pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
     let buttons: Vec<CardButton> = group
-        .all(&|n| n.role == "AXButton" && n.id.starts_with(ids::CARD_BUTTON_PREFIX) && !n.id.starts_with("tab_stop_item_row"))
+        .all(&|n| {
+            n.role == "AXButton"
+                && n.id.starts_with(ids::CARD_BUTTON_PREFIX)
+                && !n.id.starts_with("tab_stop_item_row")
+        })
         .into_iter()
         .map(|b| CardButton {
             label: if !b.node.title.trim().is_empty() {
@@ -429,7 +483,10 @@ pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
             } else if !b.node.desc.trim().is_empty() {
                 b.node.desc.trim().to_string()
             } else {
-                b.node.id.trim_start_matches(ids::CARD_BUTTON_PREFIX).to_string()
+                b.node
+                    .id
+                    .trim_start_matches(ids::CARD_BUTTON_PREFIX)
+                    .to_string()
             },
             id: b.node.id.clone(),
         })
@@ -447,7 +504,10 @@ pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
         .into_iter()
         .map(|t| t.node.value.clone())
         .collect();
-    let details = match texts.iter().position(|t| sel.details_labels.iter().any(|l| l == t)) {
+    let details = match texts
+        .iter()
+        .position(|t| sel.details_labels.iter().any(|l| l == t))
+    {
         Some(i) => texts[i + 1..].join("\n"),
         None => texts.iter().skip(1).cloned().collect::<Vec<_>>().join("\n"),
     };
@@ -455,8 +515,16 @@ pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
         .run_tool_title
         .iter()
         .find_map(|r| r.captures(&title))
-        .map(|c| c[1].trim_matches(|ch| ch == '“' || ch == '”' || ch == '"').to_string());
-    Some(Card { title, tool_display, details, buttons })
+        .map(|c| {
+            c[1].trim_matches(|ch| ch == '“' || ch == '”' || ch == '"')
+                .to_string()
+        });
+    Some(Card {
+        title,
+        tool_display,
+        details,
+        buttons,
+    })
 }
 
 fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
@@ -533,11 +601,18 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
 fn is_usage_limit_row(sel: &Selectors, kids: &[&Tree]) -> bool {
     kids.iter().any(|k| {
         let n = &k.node;
-        let text = if n.value.is_empty() { n.desc.trim() } else { n.value.trim() };
+        let text = if n.value.is_empty() {
+            n.desc.trim()
+        } else {
+            n.value.trim()
+        };
         n.role == "AXStaticText"
             && (sel.quota_exhausted.iter().any(|q| text == q.as_str())
                 || (text.chars().count() <= 120
-                    && sel.usage_limit_notice.iter().any(|q| text.starts_with(q.as_str()))))
+                    && sel
+                        .usage_limit_notice
+                        .iter()
+                        .any(|q| text.starts_with(q.as_str()))))
     })
 }
 
@@ -550,7 +625,10 @@ pub fn parse_rows(sel: &Selectors, rows: &[Tree]) -> Vec<Row> {
             continue;
         }
         // Disclaimer / footer rows.
-        if kids.len() == 1 && kids[0].node.role == "AXGroup" && sel.disclaimers.iter().any(|d| *d == kids[0].node.desc) {
+        if kids.len() == 1
+            && kids[0].node.role == "AXGroup"
+            && sel.disclaimers.iter().any(|d| *d == kids[0].node.desc)
+        {
             continue;
         }
         if is_usage_limit_row(sel, &kids) {
@@ -561,9 +639,7 @@ pub fn parse_rows(sel: &Selectors, rows: &[Tree]) -> Vec<Row> {
         let is_user = if lone_heading {
             let d = &kids[0].node.desc;
             let trimmed = d.trim_start();
-            if trimmed.starts_with("[DSH ")
-                || kids[0].node.id.starts_with("userMessage")
-            {
+            if trimmed.starts_with("[DSH ") || kids[0].node.id.starts_with("userMessage") {
                 true
             } else if sel.processing_headers.iter().any(|h| h == d) {
                 false
@@ -664,12 +740,24 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
                 p.login_needed = true;
             }
             if !sel.is_input(n) {
-                let text = if n.value.is_empty() { &n.desc } else { &n.value };
+                let text = if n.value.is_empty() {
+                    &n.desc
+                } else {
+                    &n.value
+                };
                 if !text.is_empty() {
-                    if sel.quota_exhausted.iter().any(|q| text.starts_with(q.as_str())) {
+                    if sel
+                        .quota_exhausted
+                        .iter()
+                        .any(|q| text.starts_with(q.as_str()))
+                    {
                         p.quota_exhausted = true;
                     }
-                    if sel.upgrade_banner.iter().any(|q| text.starts_with(q.as_str())) {
+                    if sel
+                        .upgrade_banner
+                        .iter()
+                        .any(|q| text.starts_with(q.as_str()))
+                    {
                         p.upgrade_banner = true;
                     }
                     if sel.quota_low.iter().any(|q| text.starts_with(q.as_str())) {
@@ -813,7 +901,8 @@ fn normalize_reset_text(raw: &str) -> String {
 }
 
 pub fn parse_usage_limits_lines(sel: &Selectors, lines: &[String]) -> QuotaDetails {
-    let fallback_pct = Regex::new(r"(?i)^(?:已使用\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*used)$").unwrap();
+    let fallback_pct =
+        Regex::new(r"(?i)^(?:已使用\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*used)$").unwrap();
     let mut details = QuotaDetails {
         synced_at_ms: now_ms(),
         ..Default::default()
@@ -914,7 +1003,13 @@ pub fn parse_usage_limits_lines(sel: &Selectors, lines: &[String]) -> QuotaDetai
     for (idx, p) in partials.into_iter().enumerate() {
         let Some(pct) = p.percent_used else { continue };
         let raw_title = p.title.unwrap_or_default();
-        let kind = classify_pool_kind(&raw_title, p.is_datetime_reset, idx, has_five_hour, has_weekly);
+        let kind = classify_pool_kind(
+            &raw_title,
+            p.is_datetime_reset,
+            idx,
+            has_five_hour,
+            has_weekly,
+        );
         match kind {
             QuotaPoolKind::FiveHour => has_five_hour = true,
             QuotaPoolKind::Weekly => has_weekly = true,
@@ -958,7 +1053,12 @@ mod tests {
         assert_eq!(s.menu_next_model, "下一个模型");
         assert_eq!(s.settings_usage_limits, "用量限额");
         assert_eq!(s.model_name("Neon，选择模型").as_deref(), Some("Neon"));
-        let grab = |t: &str| s.run_tool_title.iter().find_map(|r| r.captures(t)).map(|c| c[1].to_string());
+        let grab = |t: &str| {
+            s.run_tool_title
+                .iter()
+                .find_map(|r| r.captures(t))
+                .map(|c| c[1].to_string())
+        };
         assert_eq!(grab("要运行“Edit”吗？").as_deref(), Some("Edit"));
         assert_eq!(grab("Run edit?").as_deref(), Some("edit"));
         assert!(s.processing_headers.iter().any(|h| h == "正在深入思考"));
@@ -989,7 +1089,10 @@ mod tests {
             assert_eq!(q.pools[1].kind, QuotaPoolKind::Weekly);
             assert_eq!(q.pools[1].percent_used, 42);
             assert_eq!(q.pools[1].percent_remaining, 58);
-            assert_eq!(q.pools[1].reset_text.as_deref(), Some("重置时间：12月15日 20:02"));
+            assert_eq!(
+                q.pools[1].reset_text.as_deref(),
+                Some("重置时间：12月15日 20:02")
+            );
             assert_eq!(q.credits_remaining, Some(320));
             assert_eq!(q.source_updated_text.as_deref(), Some("更新时间：刚刚"));
         }
@@ -1098,20 +1201,46 @@ mod tests {
                 el: el.clone(),
                 kids,
             };
-            let cell = Tree { node: Node { role: "AXCell".into(), ..Default::default() }, el: el.clone(), kids: vec![host] };
-            Tree { node: Node { role: "AXRow".into(), ..Default::default() }, el: el.clone(), kids: vec![cell] }
+            let cell = Tree {
+                node: Node {
+                    role: "AXCell".into(),
+                    ..Default::default()
+                },
+                el: el.clone(),
+                kids: vec![host],
+            };
+            Tree {
+                node: Node {
+                    role: "AXRow".into(),
+                    ..Default::default()
+                },
+                el: el.clone(),
+                kids: vec![cell],
+            }
         };
         let disclaimer = s.disclaimers.first().cloned().unwrap_or_default();
         let rows = vec![
             row(vec![leaf("AXHeading", "", "[DSH sid=s turn=t] 你好")]),
-            row(vec![leaf("AXStaticText", "已达到用量上限。改用 Flash-Lite 继续。（1173）", "")]),
+            row(vec![leaf(
+                "AXStaticText",
+                "已达到用量上限。改用 Flash-Lite 继续。（1173）",
+                "",
+            )]),
             row(vec![
                 leaf("AXGroup", &disclaimer, &disclaimer),
                 leaf("AXStaticText", "已达到当前用量限额", ""),
-                leaf("AXStaticText", "任务功能将在 12月9日20:02 再次使用。你也可以升级来获享更高用量限额。", ""),
+                leaf(
+                    "AXStaticText",
+                    "任务功能将在 12月9日20:02 再次使用。你也可以升级来获享更高用量限额。",
+                    "",
+                ),
                 leaf("AXButton", "", "查看用量"),
             ]),
-            row(vec![leaf("AXStaticText", "", "已达到当前用量限额的原因是这一轮调用了太多工具。")]),
+            row(vec![leaf(
+                "AXStaticText",
+                "",
+                "已达到当前用量限额的原因是这一轮调用了太多工具。",
+            )]),
         ];
         let parsed = parse_rows(&s, &rows);
         assert_eq!(parsed.len(), 4);

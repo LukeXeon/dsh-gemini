@@ -9,7 +9,7 @@ rust-version.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-dsh-gemini-xpc = { path = "../../crates/dsh-gemini-xpc" }
+dsh-gemini-xpc = { path = "../xpc" }
 napi = { version = "2", default-features = false, features = ["napi8", "async", "tokio_rt"] }
 napi-derive = "2"
 parking_lot = "0.12"

@@ -36,7 +36,11 @@ fn sleep_ms(ms: u64) {
 }
 
 /// Poll `f` every `step` until it returns Some or `timeout` elapses.
-pub fn wait_for<T>(timeout: Duration, step: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+pub fn wait_for<T>(
+    timeout: Duration,
+    step: Duration,
+    mut f: impl FnMut() -> Option<T>,
+) -> Option<T> {
     let start = Instant::now();
     loop {
         if let Some(v) = f() {
@@ -76,7 +80,13 @@ fn composer_text_matches(cur: &str, want_norm: &str) -> bool {
 }
 
 fn image_uti(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
         "jpg" | "jpeg" => "public.jpeg",
         "gif" => "com.compuserve.gif",
         "webp" => "org.webmproject.webp",
@@ -100,7 +110,9 @@ impl Driver {
     }
 
     pub fn sel(&self) -> Result<&Selectors> {
-        self.sel.as_ref().ok_or_else(|| anyhow!("尚未识别 Gemini 的界面语言"))
+        self.sel
+            .as_ref()
+            .ok_or_else(|| anyhow!("尚未识别 Gemini 的界面语言"))
     }
 
     /// (Re)attach to the running Gemini process. Returns false when it isn't running.
@@ -124,7 +136,9 @@ impl Driver {
     }
 
     pub fn app_el(&self) -> Result<&El> {
-        self.app_el.as_ref().ok_or_else(|| anyhow!("Gemini 没有运行"))
+        self.app_el
+            .as_ref()
+            .ok_or_else(|| anyhow!("Gemini 没有运行"))
     }
 
     fn is_settings_win_node(&self, n: &super::ax::Node) -> bool {
@@ -190,10 +204,16 @@ impl Driver {
     pub fn load_selectors(&mut self) -> Result<()> {
         let app_path = self.app_path.clone().context("没有找到 Gemini.app")?;
         let menu_titles = self.menu_item_titles();
-        let mut strings = GeminiStrings::detect(&app_path).context("无法读取 Gemini 的本地化字符串")?;
-        let ok = strings.get("MENU_NEXT_MODEL").map(|t| menu_titles.iter().any(|m| m == t)).unwrap_or(false);
+        let mut strings =
+            GeminiStrings::detect(&app_path).context("无法读取 Gemini 的本地化字符串")?;
+        let ok = strings
+            .get("MENU_NEXT_MODEL")
+            .map(|t| menu_titles.iter().any(|m| m == t))
+            .unwrap_or(false);
         if !ok && !menu_titles.is_empty() {
-            if let Some(s) = GeminiStrings::detect_by_observation(&app_path, "MENU_NEXT_MODEL", &menu_titles) {
+            if let Some(s) =
+                GeminiStrings::detect_by_observation(&app_path, "MENU_NEXT_MODEL", &menu_titles)
+            {
                 strings = s;
             }
         }
@@ -204,8 +224,12 @@ impl Driver {
 
     fn menu_items(&self) -> Vec<(String, El)> {
         let mut out = Vec::new();
-        let Some(app) = self.app_el.as_ref() else { return out };
-        let Some(bar) = app.el_attr("AXMenuBar") else { return out };
+        let Some(app) = self.app_el.as_ref() else {
+            return out;
+        };
+        let Some(bar) = app.el_attr("AXMenuBar") else {
+            return out;
+        };
         for top in bar.children() {
             for menu in top.children() {
                 for item in menu.children() {
@@ -231,19 +255,24 @@ impl Driver {
             .find(|(t, _)| t == title)
             .map(|(_, e)| e)
             .ok_or_else(|| anyhow!("找不到菜单项“{title}”"))?;
-        item.press().map_err(|e| anyhow!("点击菜单项“{title}”失败（AX 错误 {e}）"))
+        item.press()
+            .map_err(|e| anyhow!("点击菜单项“{title}”失败（AX 错误 {e}）"))
     }
 
     /// Snapshot of the main window without transcript/sidebar rows.
     pub fn pane_tree(&self) -> Option<Tree> {
         let w = self.main_window()?;
         let mut budget = 900;
-        Some(w.tree(30, &mut budget, &|n| n.role == "AXRow" || n.role == "AXOutline"))
+        Some(w.tree(30, &mut budget, &|n| {
+            n.role == "AXRow" || n.role == "AXOutline"
+        }))
     }
 
     pub fn pane(&self) -> Result<ChatPane> {
         let sel = self.sel()?;
-        let t = self.pane_tree().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
+        let t = self
+            .pane_tree()
+            .ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
         Ok(ui::parse_pane(sel, &t))
     }
 
@@ -252,11 +281,9 @@ impl Driver {
     fn sidebar_outline_tree(&self) -> Option<(El, El, Tree)> {
         let w = self.main_window()?;
         let mut budget = 800;
-        let shallow = w.tree(
-            10,
-            &mut budget,
-            &|n| n.role == "AXOutline" || n.role == "AXTable" || n.role == "AXRow",
-        );
+        let shallow = w.tree(10, &mut budget, &|n| {
+            n.role == "AXOutline" || n.role == "AXTable" || n.role == "AXRow"
+        });
         let outline = shallow.find(&|n| n.role == "AXOutline")?.el.clone();
         let mut full_budget = 4800;
         let full = outline.tree(8, &mut full_budget, &|_| false);
@@ -288,11 +315,17 @@ impl Driver {
     }
 
     pub fn selected_chat(&self) -> Option<String> {
-        self.sidebar().into_iter().find(|e| e.selected).map(|e| e.chat_id)
+        self.sidebar()
+            .into_iter()
+            .find(|e| e.selected)
+            .map(|e| e.chat_id)
     }
 
     fn selected_chat_fresh(&self) -> Option<String> {
-        self.sidebar_fresh().into_iter().find(|e| e.selected).map(|e| e.chat_id)
+        self.sidebar_fresh()
+            .into_iter()
+            .find(|e| e.selected)
+            .map(|e| e.chat_id)
     }
 
     pub fn transcript_from(&self, pane: &ChatPane, n: usize) -> Result<Vec<Row>> {
@@ -301,8 +334,14 @@ impl Driver {
     }
 
     fn transcript_trees_from(&self, pane: &ChatPane, n: usize) -> Vec<Tree> {
-        let Some(table) = pane.transcript_table.as_ref() else { return vec![] };
-        let rows: Vec<El> = table.children().into_iter().filter(|r| r.str_attr("AXRole").as_deref() == Some("AXRow")).collect();
+        let Some(table) = pane.transcript_table.as_ref() else {
+            return vec![];
+        };
+        let rows: Vec<El> = table
+            .children()
+            .into_iter()
+            .filter(|r| r.str_attr("AXRole").as_deref() == Some("AXRow"))
+            .collect();
         let start = rows.len().saturating_sub(n);
         let mut trees = Vec::new();
         for r in &rows[start..] {
@@ -317,10 +356,15 @@ impl Driver {
         let sel = self.sel()?;
         let prev_selected = self.selected_chat();
         // Prefer the sidebar button (works while hidden); fall back to the File menu.
-        let pane = self.pane_tree().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
+        let pane = self
+            .pane_tree()
+            .ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
         let btn = pane.find(&|n| n.role == "AXButton" && sel.new_chat.contains(&n.desc));
         match btn {
-            Some(b) => b.el.press().map_err(|e| anyhow!("点击“发起新对话”失败（AX 错误 {e}）"))?,
+            Some(b) => {
+                b.el.press()
+                    .map_err(|e| anyhow!("点击“发起新对话”失败（AX 错误 {e}）"))?
+            }
             None => self.press_menu(&sel.menu_new_chat)?,
         }
         // Wait until the window actually transitions out of any previously active/streaming chat
@@ -337,13 +381,20 @@ impl Driver {
     pub fn ensure_task_mode(&self) -> Result<()> {
         let _focus = app::FocusPreserver::capture_guarded();
         let pane = self.pane()?;
-        let (btn, selected) = pane.mode_task.ok_or_else(|| anyhow!("找不到“任务”模式按钮，当前账号可能无法使用任务模式"))?;
+        let (btn, selected) = pane
+            .mode_task
+            .ok_or_else(|| anyhow!("找不到“任务”模式按钮，当前账号可能无法使用任务模式"))?;
         if selected {
             return Ok(());
         }
-        btn.press().map_err(|e| anyhow!("切换到任务模式失败（AX 错误 {e}）"))?;
+        btn.press()
+            .map_err(|e| anyhow!("切换到任务模式失败（AX 错误 {e}）"))?;
         wait_for(Duration::from_secs(3), Duration::from_millis(100), || {
-            self.pane().ok().and_then(|p| p.mode_task).filter(|(_, s)| *s).map(|_| ())
+            self.pane()
+                .ok()
+                .and_then(|p| p.mode_task)
+                .filter(|(_, s)| *s)
+                .map(|_| ())
         })
         .ok_or_else(|| anyhow!("切换到任务模式后没有生效"))
     }
@@ -372,7 +423,9 @@ impl Driver {
     pub fn select_model(&self, want: &str) -> Result<String> {
         let _focus = app::FocusPreserver::capture_guarded();
         let sel = self.sel()?;
-        let mut cur = self.current_model().ok_or_else(|| anyhow!("找不到模型选择器"))?;
+        let mut cur = self
+            .current_model()
+            .ok_or_else(|| anyhow!("找不到模型选择器"))?;
         if cur == want {
             return Ok(cur);
         }
@@ -380,9 +433,11 @@ impl Driver {
         for _ in 0..MAX_MODEL_CYCLE_STEPS {
             self.press_menu(&sel.menu_next_model)?;
             let prev = cur.clone();
-            cur = wait_for(Duration::from_millis(1500), Duration::from_millis(80), || {
-                self.current_model().filter(|m| *m != prev)
-            })
+            cur = wait_for(
+                Duration::from_millis(1500),
+                Duration::from_millis(80),
+                || self.current_model().filter(|m| *m != prev),
+            )
             .unwrap_or_else(|| prev.clone());
             if cur == want {
                 return Ok(cur);
@@ -399,15 +454,19 @@ impl Driver {
     pub fn list_models(&self) -> Result<Vec<String>> {
         let _focus = app::FocusPreserver::capture_guarded();
         let sel = self.sel()?;
-        let first = self.current_model().ok_or_else(|| anyhow!("找不到模型选择器"))?;
+        let first = self
+            .current_model()
+            .ok_or_else(|| anyhow!("找不到模型选择器"))?;
         let mut raw = vec![first.clone()];
         let mut cur = first.clone();
         for _ in 0..MAX_MODEL_CYCLE_STEPS {
             self.press_menu(&sel.menu_next_model)?;
             let prev = cur.clone();
-            cur = match wait_for(Duration::from_millis(1500), Duration::from_millis(80), || {
-                self.current_model().filter(|m| *m != prev)
-            }) {
+            cur = match wait_for(
+                Duration::from_millis(1500),
+                Duration::from_millis(80),
+                || self.current_model().filter(|m| *m != prev),
+            ) {
                 Some(m) => m,
                 None => break,
             };
@@ -441,7 +500,10 @@ impl Driver {
             for menu in top.children() {
                 for item in menu.children() {
                     let cmd = item.str_attr("AXMenuItemCmdChar").unwrap_or_default();
-                    let mods = item.num_attr("AXMenuItemCmdModifiers").map(|n| n as i64).unwrap_or(-1);
+                    let mods = item
+                        .num_attr("AXMenuItemCmdModifiers")
+                        .map(|n| n as i64)
+                        .unwrap_or(-1);
                     if cmd.eq_ignore_ascii_case("v") && mods == 0 {
                         return Some(item);
                     }
@@ -539,8 +601,9 @@ impl Driver {
         if pb.changeCount() == expected_change_count {
             pb.clearContents();
             if !backup.is_empty() {
-                let mut restored: Vec<objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
-                    Vec::with_capacity(backup.len());
+                let mut restored: Vec<
+                    objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>,
+                > = Vec::with_capacity(backup.len());
                 for entries in backup {
                     if entries.is_empty() {
                         continue;
@@ -590,18 +653,26 @@ impl Driver {
         }
         let focus = app::FocusPreserver::capture_guarded();
         // Allow up to 600ms for SwiftUI to unmount `stop_button` after switching from another active session.
-        let pane = wait_for(Duration::from_millis(600), Duration::from_millis(80), || {
-            if cancel.load(Ordering::Acquire) {
-                return self.pane().ok();
-            }
-            self.pane().ok().filter(|p| p.stop.is_none() && p.input.is_some())
-        })
+        let pane = wait_for(
+            Duration::from_millis(600),
+            Duration::from_millis(80),
+            || {
+                if cancel.load(Ordering::Acquire) {
+                    return self.pane().ok();
+                }
+                self.pane()
+                    .ok()
+                    .filter(|p| p.stop.is_none() && p.input.is_some())
+            },
+        )
         .or_else(|| self.pane().ok())
         .ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
         if cancel.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let input = pane.input.ok_or_else(|| anyhow!("找不到 Gemini 的输入框"))?;
+        let input = pane
+            .input
+            .ok_or_else(|| anyhow!("找不到 Gemini 的输入框"))?;
         if pane.stop.is_some() {
             bail!("Gemini 正在回答当前会话的上一条消息，无法发送");
         }
@@ -618,7 +689,9 @@ impl Driver {
         if input.set_str("AXValue", text).is_err() {
             let _ = input.set_bool("AXFocused", true);
             focus.restore_settled(Duration::from_millis(75));
-            input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
+            input
+                .set_str("AXValue", text)
+                .map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
         }
         if cancel.load(Ordering::Acquire) {
             let _ = input.set_str("AXValue", "");
@@ -630,7 +703,13 @@ impl Driver {
             composer_text_matches(&cur, &want).then_some(())
         };
         // Give SwiftUI's text binding up to 650ms to digest large DSH prompts before falling back to `AXFocused`.
-        if wait_for(Duration::from_millis(650), Duration::from_millis(50), matches_want).is_none() {
+        if wait_for(
+            Duration::from_millis(650),
+            Duration::from_millis(50),
+            matches_want,
+        )
+        .is_none()
+        {
             if cancel.load(Ordering::Acquire) {
                 let _ = input.set_str("AXValue", "");
                 return Ok(false);
@@ -651,21 +730,30 @@ impl Driver {
             let _ = input.set_str("AXValue", "");
             return Ok(false);
         }
-        let send_wait = if images.is_empty() { Duration::from_secs(4) } else { Duration::from_secs(15) };
+        let send_wait = if images.is_empty() {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(15)
+        };
         let mut cancelled_before_press = false;
         let send = wait_for(send_wait, Duration::from_millis(80), || {
             if cancel.load(Ordering::Acquire) {
                 cancelled_before_press = true;
                 return None;
             }
-            self.pane().ok()?.send.filter(|(_, enabled)| *enabled).map(|(e, _)| e)
+            self.pane()
+                .ok()?
+                .send
+                .filter(|(_, enabled)| *enabled)
+                .map(|(e, _)| e)
         });
         if cancelled_before_press || cancel.load(Ordering::Acquire) {
             let _ = input.set_str("AXValue", "");
             return Ok(false);
         }
         let send = send.ok_or_else(|| anyhow!("发送按钮不可用"))?;
-        send.press().map_err(|e| anyhow!("点击发送失败（AX 错误 {e}）"))?;
+        send.press()
+            .map_err(|e| anyhow!("点击发送失败（AX 错误 {e}）"))?;
         focus.restore_if_stolen();
         on_submitted();
 
@@ -679,7 +767,9 @@ impl Driver {
                         let _ = stop_btn.press();
                         return Ok(true);
                     }
-                    if p.input_value.trim().is_empty() && post_start.elapsed() >= Duration::from_millis(900) {
+                    if p.input_value.trim().is_empty()
+                        && post_start.elapsed() >= Duration::from_millis(900)
+                    {
                         return Ok(true);
                     }
                 } else if p.stop.is_some() || p.input_value.trim().is_empty() {
@@ -710,7 +800,11 @@ impl Driver {
                 stopped: true,
             });
         }
-        let before: HashSet<String> = self.sidebar_fresh().into_iter().map(|e| e.chat_id).collect();
+        let before: HashSet<String> = self
+            .sidebar_fresh()
+            .into_iter()
+            .map(|e| e.chat_id)
+            .collect();
         self.press_new_chat()?;
         self.invalidate_sidebar_cache();
         if cancel.load(Ordering::Acquire) {
@@ -820,9 +914,11 @@ impl Driver {
             let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
             if let Some(btn) = full.by_id(&id) {
                 if btn.el.press().is_ok() {
-                    switched = wait_for(Duration::from_millis(260), Duration::from_millis(45), || {
-                        (self.selected_chat_fresh().as_deref() == Some(chat_id)).then_some(())
-                    })
+                    switched = wait_for(
+                        Duration::from_millis(260),
+                        Duration::from_millis(45),
+                        || (self.selected_chat_fresh().as_deref() == Some(chat_id)).then_some(()),
+                    )
                     .is_some();
                 }
                 if !switched {
@@ -843,9 +939,11 @@ impl Driver {
                         cur = p.parent();
                     }
                     let _ = btn.el.press();
-                    switched = wait_for(Duration::from_millis(320), Duration::from_millis(50), || {
-                        (self.selected_chat_fresh().as_deref() == Some(chat_id)).then_some(())
-                    })
+                    switched = wait_for(
+                        Duration::from_millis(320),
+                        Duration::from_millis(50),
+                        || (self.selected_chat_fresh().as_deref() == Some(chat_id)).then_some(()),
+                    )
                     .is_some();
                 }
             }
@@ -933,7 +1031,9 @@ impl Driver {
         self.open_chat(chat_id)?;
         let pane = self.pane()?;
         match pane.stop {
-            Some(b) => b.press().map_err(|e| anyhow!("点击停止失败（AX 错误 {e}）")),
+            Some(b) => b
+                .press()
+                .map_err(|e| anyhow!("点击停止失败（AX 错误 {e}）")),
             None => Ok(()),
         }
     }
@@ -956,7 +1056,10 @@ impl Driver {
                 if let Some(card) = ui::parse_card(sel, g) {
                     if card_key.is_empty() || card.key() == card_key {
                         let b = g.by_id(button_id).unwrap();
-                        return b.el.press().map_err(|e| anyhow!("点击确认卡按钮失败（AX 错误 {e}）"));
+                        return b
+                            .el
+                            .press()
+                            .map_err(|e| anyhow!("点击确认卡按钮失败（AX 错误 {e}）"));
                     }
                 }
             }
@@ -1005,7 +1108,8 @@ impl Driver {
             let mut row_budget = 60;
             let row_tree = row.tree(4, &mut row_budget, &|_| false);
             for extra in row_tree.all(&|n| {
-                n.id != id && (n.role == "AXMenuButton" || (n.role == "AXButton" && !n.id.is_empty()))
+                n.id != id
+                    && (n.role == "AXMenuButton" || (n.role == "AXButton" && !n.id.is_empty()))
             }) {
                 chain.push(extra.el.clone());
             }
@@ -1013,8 +1117,17 @@ impl Driver {
         let _ = btn.perform("AXScrollToVisible");
 
         let is_delete_title = |title: &str| -> bool {
-            let clean = title.trim().trim_end_matches('…').trim_end_matches("...").trim();
-            let want = sel.menu_delete.trim().trim_end_matches('…').trim_end_matches("...").trim();
+            let clean = title
+                .trim()
+                .trim_end_matches('…')
+                .trim_end_matches("...")
+                .trim();
+            let want = sel
+                .menu_delete
+                .trim()
+                .trim_end_matches('…')
+                .trim_end_matches("...")
+                .trim();
             !clean.is_empty()
                 && (clean == want || clean.eq_ignore_ascii_case("delete") || clean == "删除")
         };
@@ -1035,7 +1148,9 @@ impl Driver {
                     if role == "AXMenu" {
                         let mut b = 80;
                         let mt = child.tree(3, &mut b, &|_| false);
-                        if let Some(m) = mt.find(&|n| n.role == "AXMenuItem" && is_delete_title(&n.title)) {
+                        if let Some(m) =
+                            mt.find(&|n| n.role == "AXMenuItem" && is_delete_title(&n.title))
+                        {
                             return Some(m.el.clone());
                         }
                     }
@@ -1178,12 +1293,13 @@ impl Driver {
             // Check AXSheet attached to main window first.
             if let Some(w) = self.main_window() {
                 let mut budget = 400;
-                let t = w.tree(8, &mut budget, &|n| n.role == "AXRow" || n.role == "AXOutline" || n.role == "AXScrollArea");
+                let t = w.tree(8, &mut budget, &|n| {
+                    n.role == "AXRow" || n.role == "AXOutline" || n.role == "AXScrollArea"
+                });
                 if let Some(sheet) = t.find(&|n| n.role == "AXSheet") {
-                    if let Some(b) = sheet
-                        .by_id(ids::SHEET_CONFIRM)
-                        .or_else(|| sheet.find(&|n| n.role == "AXButton" && is_delete_title(&n.title)))
-                    {
+                    if let Some(b) = sheet.by_id(ids::SHEET_CONFIRM).or_else(|| {
+                        sheet.find(&|n| n.role == "AXButton" && is_delete_title(&n.title))
+                    }) {
                         return Some(b.el.clone());
                     }
                 }
@@ -1206,7 +1322,9 @@ impl Driver {
             None
         })
         .ok_or_else(|| anyhow!("没有出现删除确认框"))?;
-        confirm.press().map_err(|e| anyhow!("确认删除失败（AX 错误 {e}）"))?;
+        confirm
+            .press()
+            .map_err(|e| anyhow!("确认删除失败（AX 错误 {e}）"))?;
         self.invalidate_sidebar_cache();
         focus.restore_if_stolen();
         wait_for(Duration::from_secs(4), Duration::from_millis(150), || {
@@ -1256,7 +1374,10 @@ impl Driver {
                     if by_title.is_none() {
                         let t = item.str_attr("AXTitle").unwrap_or_default();
                         if t == want_title
-                            || matches!(t.as_str(), "Settings…" | "Settings..." | "设置…" | "设置...")
+                            || matches!(
+                                t.as_str(),
+                                "Settings…" | "Settings..." | "设置…" | "设置..."
+                            )
                         {
                             by_title = Some(item);
                         }
@@ -1327,14 +1448,18 @@ impl Driver {
                 }
             }
             if triggered {
-                let appeared = wait_for(Duration::from_millis(450), Duration::from_millis(10), || {
-                    let win = self.settings_window()?;
-                    if park_offscreen {
-                        app::park_auxiliary_window(&win, vdisp);
-                        focus.restore_if_stolen();
-                    }
-                    Some(win)
-                });
+                let appeared = wait_for(
+                    Duration::from_millis(450),
+                    Duration::from_millis(10),
+                    || {
+                        let win = self.settings_window()?;
+                        if park_offscreen {
+                            app::park_auxiliary_window(&win, vdisp);
+                            focus.restore_if_stolen();
+                        }
+                        Some(win)
+                    },
+                );
                 if appeared.is_none() {
                     triggered = false;
                 }
@@ -1349,14 +1474,18 @@ impl Driver {
             }
         }
 
-        let sw = wait_for(Duration::from_millis(2800), Duration::from_millis(10), || {
-            let win = self.settings_window()?;
-            if park_offscreen {
-                app::park_auxiliary_window(&win, vdisp);
-                focus.restore_if_stolen();
-            }
-            Some(win)
-        })
+        let sw = wait_for(
+            Duration::from_millis(2800),
+            Duration::from_millis(10),
+            || {
+                let win = self.settings_window()?;
+                if park_offscreen {
+                    app::park_auxiliary_window(&win, vdisp);
+                    focus.restore_if_stolen();
+                }
+                Some(win)
+            },
+        )
         .ok_or_else(|| anyhow!("Gemini 设置窗口未出现"))?;
 
         if !already_open && park_offscreen {
@@ -1428,8 +1557,9 @@ impl Driver {
 
                     if !switched && park_offscreen {
                         let anchor = row_el.as_ref().unwrap_or(&nav.el);
-                        if let Some(((x, y), (w_px, h_px))) =
-                            anchor.point_attr("AXPosition").zip(anchor.size_attr("AXSize"))
+                        if let Some(((x, y), (w_px, h_px))) = anchor
+                            .point_attr("AXPosition")
+                            .zip(anchor.size_attr("AXSize"))
                         {
                             let cx = x + (w_px / 2.0).max(6.0);
                             let cy = y + (h_px / 2.0).max(6.0);
@@ -1486,8 +1616,8 @@ impl Driver {
             // When reusing the persistently parked SettingsWindow (or if cached RPC data is minutes old),
             // press the pure-AX `Reload` button so figures refresh without closing/reopening the window.
             if let Some((ref tree, ref q)) = snapshot {
-                let is_just_now = q.source_updated_text.as_deref()
-                    == Some(sel.usage_updated_just_now.as_str());
+                let is_just_now =
+                    q.source_updated_text.as_deref() == Some(sel.usage_updated_just_now.as_str());
                 let should_reload = (already_open && !is_just_now)
                     || q.source_updated_text
                         .as_deref()

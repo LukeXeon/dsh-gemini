@@ -833,7 +833,7 @@
         <div class="brand-icon">✦</div>
         <div>
           <div class="brand-title">DSH Gemini</div>
-          <div class="brand-sub">Time-Sliced Bridge</div>
+          <div class="brand-sub">XPC 守护进程</div>
         </div>
       </div>
 
@@ -842,7 +842,7 @@
         <span id="sidebarPhase">连接中…</span>
       </div>
 
-      <div class="nav-section-label">Topics</div>
+      <div class="nav-section-label">控制面板</div>
       <nav class="nav">
         <button class="nav-btn active" data-view="quota" type="button">
           <span class="nav-label">额度与用量</span>
@@ -1088,7 +1088,7 @@
               <div class="metric-tile">
                 <div class="metric-label">Gemini 客户端</div>
                 <div class="metric-val" id="rtVersion">--</div>
-                <div class="metric-sub" id="rtLang">界面语言 --</div>
+                <div class="metric-sub" id="rtLang">任务模式 --</div>
               </div>
             </div>
 
@@ -1102,7 +1102,7 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">12 项端到端链路实时健康度</div>
+                <div class="card-title">端到端链路实时健康度</div>
                 <div class="card-sub" id="healthSyncDesc">后台自动持续巡检，无需手动触发自检</div>
               </div>
               <span class="pill neutral" id="healthSummaryPill">--</span>
@@ -1155,7 +1155,7 @@
       models: { title: '模型与路由', sub: '自动同步的任务模式模型目录与默认模型切换' },
       sessions: { title: '会话与任务', sub: '多会话分时轮转监控、确认卡拦截与历史会话清理' },
       mcp: { title: 'MCP 桥接', sub: 'DSH 本地工具挂载清单、配置健康度与调用流水' },
-      runtime: { title: '运行时与状态', sub: '任务调度、虚拟显示器控制与 12 项实时健康度' },
+      runtime: { title: '运行时与状态', sub: '任务调度、虚拟显示器控制与实时健康度' },
     };
 
     const fmtNum = (n) => {
@@ -1205,6 +1205,7 @@
 
     let currentTopic = 'quota';
     let lastStatus = null;
+    let lastTelemetry = null;
     let switchingModel = null;
     let pressingCardKey = null;
     const busyChats = new Map(); // chatId -> 'stopping' | 'deleting'
@@ -1228,6 +1229,7 @@
       if (currentTopic === 'quota') ts = st.quotaDetails?.syncedAtMs;
       else if (currentTopic === 'models') ts = st.modelsSyncedAtMs;
       else if (currentTopic === 'sessions') ts = st.chatsSyncedAtMs;
+      else if (currentTopic === 'mcp') ts = lastTelemetry?.updatedAt;
       else if (currentTopic === 'runtime') ts = st.healthSyncedAtMs;
       const ago = fmtAgo(ts);
       const activeCnt = Number(st.scheduler?.activeSessions || 0);
@@ -1440,7 +1442,7 @@
       setText(document.getElementById('tokTurns'), `已完成 ${tok?.turns || 0} 轮`);
       setText(
         document.getElementById('tokLastIn'),
-        tok?.lastTurn ? `最近一轮: ${fmtNum(tok.lastTurn.totalTokens)}` : '最近一轮: --',
+        tok?.lastTurn ? `最近一轮: ${fmtNum(tok.lastTurn.inputTokens)}` : '最近一轮: --',
       );
 
       document.getElementById('tileTokIn').title = `累计新输入: ${fmtExact(tok?.totalInputTokens)} tokens`;
@@ -1709,13 +1711,28 @@
             : '<div class="empty">暂无工具调用记录</div>',
         );
       } else {
-        const fallbackSub = cfg?.configPath ? `配置文件：${cfg.configPath} · 等待 DSH 启动上报` : '等待 DSH 启动并连接守护进程…';
+        const fallbackSub = cfg?.configPath ? `配置文件：${cfg.configPath} · 等待 DSH 插件协商端口` : '等待 DSH 插件协商端口…';
         setText(endpointEl, fallbackSub);
         endpointEl.title = fallbackSub;
         setText(connPill, '等待 DSH');
         connPill.className = 'pill neutral';
+        setText(document.getElementById('mcpToolsCount'), '0');
+        setText(document.getElementById('mcpLastList'), '等待 DSH 插件协商端口');
+        setText(document.getElementById('mcpTotalCalls'), '0');
+        const failedEl = document.getElementById('mcpFailedCalls');
+        setText(failedEl, '0');
+        failedEl.className = 'metric-val';
+        setText(document.getElementById('mcpSuccessRate'), '尚无调用');
         setText(navBadge, !regOk ? '未注册' : '待启动');
         navBadge.className = `nav-badge ${!regOk ? 'err' : ''}`;
+        setHtml(
+          document.getElementById('mcpToolChips'),
+          '<span class="card-sub">等待 DSH 插件协商端口</span>',
+        );
+        setHtml(
+          document.getElementById('toolCallList'),
+          '<div class="empty">暂无工具调用记录</div>',
+        );
       }
     }
 
@@ -1760,7 +1777,7 @@
       setText(document.getElementById('rtVersion'), st.installed ? (st.version || '已安装') : '未安装');
       setText(
         document.getElementById('rtLang'),
-        `语言 ${st.uiLanguage || '--'} · 任务模式 ${st.taskModeAvailable ? '可用' : '--'}`,
+        `任务模式 ${st.taskModeAvailable ? '可用' : '--'}`,
       );
 
       // Avoid duplicating buttons currently shown in the top blocking banner.
@@ -1809,6 +1826,7 @@
       const st = data.status || {};
       const tel = data.telemetry || {};
       lastStatus = st;
+      lastTelemetry = tel;
 
       const activeSessions = Number(st.scheduler?.activeSessions || 0);
       const baseMeta = PHASE_MAP[st.phase] || { label: st.phase || '未知', tone: 'tone-muted', pulse: false };
@@ -1822,7 +1840,7 @@
       setText(document.getElementById('footEndpoint'), `XPC ${data.xpcService || 'io.dsh.gemini-daemon.xpc'}`);
       setText(
         document.getElementById('footGemini'),
-        st.installed ? `Gemini ${st.version || ''} · ${st.uiLanguage || '--'}` : 'Gemini 未安装',
+        st.installed ? `Gemini ${st.version || ''}`.trim() : 'Gemini 未安装',
       );
 
       updateTopbarSync(st);
@@ -1915,10 +1933,11 @@
       if (stopBtn) {
         const cid = stopBtn.getAttribute('data-stop-chat');
         if (!cid || busyChats.has(cid)) return;
+        const chatLabel = (lastStatus?.chats || []).find((c) => c.id === cid)?.title || cid;
         busyChats.set(cid, 'stopping');
         if (lastStatus) renderSessionsTopic(lastStatus);
         try {
-          await runAction(() => invoke('stop_chat', { chatId: cid }), `已停止会话 ${cid}`);
+          await runAction(() => invoke('stop_chat', { chatId: cid }), `已停止会话「${chatLabel}」`);
         } finally {
           busyChats.delete(cid);
           await poll();
@@ -1929,10 +1948,11 @@
       if (delBtn) {
         const cid = delBtn.getAttribute('data-del-chat');
         if (!cid || busyChats.has(cid)) return;
+        const chatLabel = (lastStatus?.chats || []).find((c) => c.id === cid)?.title || cid;
         busyChats.set(cid, 'deleting');
         if (lastStatus) renderSessionsTopic(lastStatus);
         try {
-          await runAction(() => invoke('delete_chat', { chatId: cid }), `已删除会话 ${cid}`);
+          await runAction(() => invoke('delete_chat', { chatId: cid }), `已删除会话「${chatLabel}」`);
         } finally {
           busyChats.delete(cid);
           await poll();
