@@ -11,15 +11,32 @@ export interface XpcStreamLike {
   close(): void
 }
 
+export interface NativeXpcServerLike {
+  broadcastEvent(payloadJson: string): number
+  subscriberCount(): number
+  selfTestCall(method: string, payloadJson: string): Promise<string>
+  close(): void
+}
+
 export interface XpcTransport {
   readonly serviceName?: string
   request(method: string, payloadJson: string, timeoutMs?: number): Promise<string>
+  registerServerEndpoint?(
+    method: string,
+    payloadJson: string,
+    server: NativeXpcServerLike,
+    timeoutMs?: number,
+  ): Promise<string>
   openStream(method: string, payloadJson: string, timeoutMs?: number): Promise<XpcStreamLike>
   close(): void
 }
 
-interface NativeBindingModule {
+export interface NativeBindingModule {
   defaultXpcServiceName(): string
+  selfTestAnonymousXpc(): Promise<boolean>
+  createXpcServer(
+    onRequest: (method: string, payloadJson: string) => Promise<string>,
+  ): Promise<NativeXpcServerLike>
   NativeXpcClient: new (serviceName?: string) => XpcTransport
 }
 
@@ -58,4 +75,11 @@ export function createNativeXpcTransport(serviceName?: string): XpcTransport {
   }
   const binding = loadNativeXpcBinding()
   return new binding.NativeXpcClient(serviceName)
+}
+
+export async function createNativeXpcServer(
+  onRequest: (method: string, payloadJson: string) => Promise<string>,
+): Promise<NativeXpcServerLike> {
+  const binding = loadNativeXpcBinding()
+  return await binding.createXpcServer(onRequest)
 }

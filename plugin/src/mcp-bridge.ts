@@ -1,6 +1,4 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { randomUUID } from 'node:crypto'
-import type { AddressInfo } from 'node:net'
+import { createNativeXpcServer, type NativeXpcServerLike } from './xpc-binding.js'
 
 export interface McpToolSchema {
   name: string
@@ -40,11 +38,6 @@ const MAX_BLOCKING_WAIT_MS = 15_000
 const MIN_WAIT_AGENT_MS = 10_000
 const BLOCKING_WAIT_TOOLS = new Set(['wait_agent', 'job_output'])
 
-/**
- * Lightweight Streamable HTTP MCP Server embedded directly in the DSH plugin process.
- * Exposes DSH's native `ctx.tools` to Gemini.app so Gemini's task mode executes every
- * tool call through DSH's permission, sandbox, diff tracking, and session logging pipeline.
- */
 export interface McpToolCallRecord {
   toolName: string
   argsSummary: string
@@ -56,9 +49,9 @@ export interface McpToolCallRecord {
 
 export interface McpBridgeStats {
   listening: boolean
-  serverUrl: string
+  transport: 'xpc'
   clientConnected: boolean
-  sseListeners: number
+  connectedShims: number
   listChangedCount: number
   lastToolsListAt: number | null
   toolCount: number
@@ -70,9 +63,16 @@ export interface McpBridgeStats {
 
 const MAX_RECENT_CALLS = 20
 
+/**
+ * Pure native macOS XPC MCP Bridge embedded in the DSH plugin process (`dsh web`).
+ *
+ * Hosts an anonymous XPC server (`NativeXpcServer`) registered with the `DSH Gemini.app`
+ * LaunchAgent Broker. `dsh-gemini-mcp` stdio shims spawned by Gemini.app resolve this
+ * anonymous endpoint from the Broker and communicate peer-to-peer over XPC with zero
+ * local TCP ports or shared bearer tokens.
+ */
 export class McpBridgeServer {
-  private server: Server | null = null
-  private _port = 0
+  private server: NativeXpcServerLike | null = null
   private _clientConnected = false
   private _lastToolsListAt: number | null = null
   private _toolCount = 0
@@ -81,20 +81,11 @@ export class McpBridgeServer {
   private _listChangedCount = 0
   private _bashPromotesToJob: boolean | null = null
   private _recentCalls: McpToolCallRecord[] = []
-  private readonly sseClients = new Set<ServerResponse>()
 
-  constructor(
-    private readonly token: string,
-    private readonly hooks: McpBridgeHooks,
-    private readonly desiredPort = 0,
-  ) {}
+  constructor(private readonly hooks: McpBridgeHooks) {}
 
-  get port(): number {
-    return this._port
-  }
-
-  get serverUrl(): string {
-    return `http://127.0.0.1:${this._port}/mcp`
+  get nativeServer(): NativeXpcServerLike | null {
+    return this.server
   }
 
   get hasClientConnected(): boolean {
@@ -105,9 +96,9 @@ export class McpBridgeServer {
     const currentTools = this.hooks.listTools()
     return {
       listening: this.server !== null,
-      serverUrl: this._port > 0 ? this.serverUrl : '',
+      transport: 'xpc',
       clientConnected: this._clientConnected,
-      sseListeners: this.sseClients.size,
+      connectedShims: this.server ? this.server.subscriberCount() : 0,
       listChangedCount: this._listChangedCount,
       lastToolsListAt: this._lastToolsListAt,
       toolCount: currentTools.length || this._toolCount,
@@ -119,30 +110,17 @@ export class McpBridgeServer {
   }
 
   /**
-   * Broadcasts `notifications/tools/list_changed` across any open Streamable HTTP
-   * SSE notification channels (`GET /mcp`) so connected MCP clients refresh `tools/list`.
+   * Broadcasts `notifications/tools/list_changed` over active peer-to-peer XPC
+   * event streams so connected `dsh-gemini-mcp` shims forward it to Gemini.app.
    */
   notifyToolsListChanged(): number {
     this._listChangedCount++
     const currentTools = this.hooks.listTools()
     this._toolCount = currentTools.length
     this._bashPromotesToJob = detectBashBackgroundPromotion(currentTools)
-    if (this.sseClients.size === 0) return 0
-    const frame = `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`
-    let sent = 0
-    for (const res of [...this.sseClients]) {
-      if (res.writableEnded || res.destroyed) {
-        this.sseClients.delete(res)
-        continue
-      }
-      try {
-        res.write(frame)
-        sent++
-      } catch {
-        this.sseClients.delete(res)
-      }
-    }
-    return sent
+    if (!this.server) return 0
+    const payload = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
+    return this.server.broadcastEvent(payload)
   }
 
   private recordCall(rec: McpToolCallRecord): void {
@@ -154,173 +132,64 @@ export class McpBridgeServer {
 
   async start(): Promise<void> {
     if (this.server) return
-    const srv = createServer((req, res) => {
-      this.handleHttp(req, res).catch(() => {
-        if (!res.writableEnded && !res.destroyed) {
-          try {
-            res.writeHead(500, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ error: 'internal error' }))
-          } catch {
-            // Connection already closed.
-          }
-        }
-      })
+    this.server = await createNativeXpcServer(async (method, payloadJson) => {
+      if (method !== 'mcp_rpc') {
+        throw new Error(`Unsupported XPC MCP method: ${method}`)
+      }
+      return await this.handleJsonRpc(payloadJson)
     })
-    await new Promise<void>((resolve, reject) => {
-      srv.once('error', reject)
-      srv.listen(this.desiredPort, '127.0.0.1', () => {
-        srv.off('error', reject)
-        const addr = srv.address() as AddressInfo
-        this._port = addr.port
-        resolve()
-      })
-    })
-    this.server = srv
   }
 
   async stop(): Promise<void> {
     const srv = this.server
     this.server = null
-    for (const client of this.sseClients) {
-      try {
-        if (!client.writableEnded && !client.destroyed) client.end()
-      } catch {
-        // Ignore socket close races.
-      }
-    }
-    this.sseClients.clear()
     if (!srv) return
-    await new Promise<void>(resolve => srv.close(() => resolve()))
+    try {
+      srv.close()
+    } catch {
+      // Ignore close races.
+    }
   }
 
-  private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  /**
+   * Handles a single MCP JSON-RPC 2.0 request/notification payload and returns
+   * the serialized JSON-RPC response string (or `""` for notifications).
+   */
+  async handleJsonRpc(body: string): Promise<string> {
+    if (Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) {
+      return JSON.stringify({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Payload too large' },
+      })
+    }
+
+    let msg: JsonRpcRequest
     try {
-      const auth = req.headers.authorization ?? ''
-      if (auth !== `Bearer ${this.token}`) {
-        res.writeHead(401, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: 'unauthorized' }))
-        return
-      }
-
-      let pathname: string
-      try {
-        pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
-      } catch {
-        res.writeHead(400, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: 'invalid url' }))
-        return
-      }
-      if (pathname !== '/mcp') {
-        res.writeHead(404)
-        res.end()
-        return
-      }
-
-      if (req.method === 'DELETE') {
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: true }))
-        return
-      }
-
-      // Streamable HTTP server-to-client SSE channel for notifications (e.g. tools/list_changed).
-      // Per MCP 2025-03-26 Streamable HTTP spec, clients opening an SSE stream MUST send
-      // `Accept: text/event-stream`; plain GET probes without it receive 405 Method Not Allowed.
-      if (req.method === 'GET' && (req.headers.accept ?? '').includes('text/event-stream')) {
-        const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
-        this._clientConnected = true
-        res.writeHead(200, {
-          'content-type': 'text/event-stream',
-          'cache-control': 'no-cache',
-          connection: 'keep-alive',
-          'mcp-session-id': sessionHeader,
-        })
-        res.write(': connected\n\n')
-        this.sseClients.add(res)
-        const cleanup = () => {
-          this.sseClients.delete(res)
-        }
-        req.on('close', cleanup)
-        res.on('close', cleanup)
-        return
-      }
-
-      if (req.method !== 'POST') {
-        res.writeHead(405, { allow: 'GET, POST, DELETE' })
-        res.end()
-        return
-      }
-
-      const chunks: Buffer[] = []
-      let totalBytes = 0
-      try {
-        for await (const chunk of req) {
-          const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
-          totalBytes += buf.byteLength
-          if (totalBytes > MAX_BODY_BYTES) {
-            res.writeHead(413, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large' } }))
-            return
-          }
-          chunks.push(buf)
-        }
-      } catch {
-        // Client disconnected mid-request (e.g. Gemini MCP timeout / ECONNRESET / aborted).
-        if (!res.writableEnded && !res.destroyed) {
-          res.end()
-        }
-        return
-      }
-      const body = Buffer.concat(chunks).toString('utf8')
-
-      let msg: JsonRpcRequest
-      try {
-        msg = JSON.parse(body) as JsonRpcRequest
-      } catch {
-        res.writeHead(400, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }))
-        return
-      }
-
-      // Notifications (no id) require HTTP 202 with empty body.
-      if (msg.id === undefined) {
-        res.writeHead(202)
-        res.end()
-        return
-      }
-
-      const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
-      try {
-        const result = await this.dispatch(msg)
-        if (!res.writableEnded && !res.destroyed) {
-          res.writeHead(200, {
-            'content-type': 'application/json',
-            'mcp-session-id': sessionHeader,
-          })
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
-        }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err)
-        if (!res.writableEnded && !res.destroyed) {
-          res.writeHead(200, {
-            'content-type': 'application/json',
-            'mcp-session-id': sessionHeader,
-          })
-          res.end(JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            error: { code: -32603, message },
-          }))
-        }
-      }
+      msg = JSON.parse(body) as JsonRpcRequest
     } catch {
-      if (!res.writableEnded && !res.destroyed) {
-        try {
-          res.writeHead(500, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Internal server error' } }))
-        } catch {
-          // Ignore socket write errors after disconnect.
-        }
-      }
+      return JSON.stringify({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      })
+    }
+
+    // Notifications (no id) expect no JSON-RPC response.
+    if (msg.id === undefined) {
+      return ''
+    }
+
+    try {
+      const result = await this.dispatch(msg)
+      return JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err)
+      return JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32603, message },
+      })
     }
   }
 
@@ -427,7 +296,6 @@ function withParamHint(description: string, schema: Record<string, unknown>): st
   )
   const keys = Object.keys(props).filter(k => k !== '_dsh_sid')
   if (keys.length === 0) return base
-  // List required parameters first so truncated previews still show mandatory keys.
   const ordered = [
     ...keys.filter(k => required.has(k)),
     ...keys.filter(k => !required.has(k)),
@@ -438,10 +306,6 @@ function withParamHint(description: string, schema: Record<string, unknown>): st
   return base ? `${base} Parameters: ${summary}.` : `Parameters: ${summary}.`
 }
 
-/**
- * True when DSH's `bash` tool is backed by `tool-jobs` (`run_in_background` is exposed), meaning
- * an expired `timeoutMs` promotes the command to a background job instead of killing it.
- */
 function detectBashBackgroundPromotion(tools: readonly McpToolSchema[]): boolean {
   const bash = tools.find(t => t.name === 'bash')
   const props = (bash?.inputSchema?.properties && typeof bash.inputSchema.properties === 'object')
@@ -450,7 +314,6 @@ function detectBashBackgroundPromotion(tools: readonly McpToolSchema[]): boolean
   return Boolean(props && 'run_in_background' in props)
 }
 
-/** Advertises `MAX_BLOCKING_WAIT_MS` on the `timeout_ms` parameter of a blocking wait tool. */
 function withBlockingWaitLimit(schema: Record<string, unknown> | undefined | null): Record<string, unknown> | undefined | null {
   const props = (schema?.properties && typeof schema.properties === 'object')
     ? schema.properties as Record<string, unknown>
@@ -472,7 +335,6 @@ function withBlockingWaitLimit(schema: Record<string, unknown> | undefined | nul
   }
 }
 
-/** Advertises `MAX_BLOCKING_WAIT_MS` on foreground `bash.timeoutMs` when expiry promotes to a background job. */
 function withBashPromotionLimit(schema: Record<string, unknown> | undefined | null): Record<string, unknown> | undefined | null {
   const props = (schema?.properties && typeof schema.properties === 'object')
     ? schema.properties as Record<string, unknown>
@@ -494,7 +356,6 @@ function withBashPromotionLimit(schema: Record<string, unknown> | undefined | nu
   }
 }
 
-/** Keeps blocking waits below Gemini's MCP client timeout (see `MAX_BLOCKING_WAIT_MS`). */
 function clampBlockingWait(toolName: string, args: Record<string, unknown>, bashPromotes = false): void {
   if (toolName === 'wait_agent') {
     const raw = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)

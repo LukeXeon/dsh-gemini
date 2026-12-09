@@ -32,7 +32,7 @@ fi
 echo "[dsh-gemini] 2/2 Building DSH plugin..."
 (cd "$ROOT/plugin" && pnpm build)
 
-OLD_DAEMON_PIDS="$(lsof -tiTCP:41936 -sTCP:LISTEN 2>/dev/null || pgrep -f "dsh-gemini-daemon" || true)"
+OLD_DAEMON_PIDS="$(pgrep -f "dsh-gemini-daemon" || true)"
 OLD_DSH_PIDS="$(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true)"
 
 # Detect the working directory of the running `dsh web` process so `pnpm dsh web` restarts cleanly.
@@ -76,15 +76,13 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
         break
       fi
     done
-    d_up="$(lsof -tiTCP:41936 -sTCP:LISTEN 2>/dev/null || true)"
     w_up="$(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true)"
-    m_up="$(lsof -tiTCP:41937 -sTCP:LISTEN 2>/dev/null || true)"
-    if [[ "$alive" -eq 0 && -z "$d_up" && -z "$w_up" && -z "$m_up" ]]; then
+    if [[ "$alive" -eq 0 && -z "$w_up" ]]; then
       break
     fi
     sleep 0.3
   done
-  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS $(lsof -tiTCP:41936 -tiTCP:3080 -tiTCP:41937 -sTCP:LISTEN 2>/dev/null || true); do
+  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS $(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true); do
     if kill -0 "$pid" 2>/dev/null; then
       kill -9 "$pid" 2>/dev/null || true
     fi

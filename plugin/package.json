@@ -33,7 +33,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml",
-      "platforms": ["darwin"]
+      "platforms": [
+        "darwin"
+      ]
     },
     "client": {
       "platform": "web",
@@ -49,10 +51,12 @@
     "build": "node scripts/build-native.mjs && tsc -p tsconfig.json",
     "build:native": "node scripts/build-native.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "oxlint --deny-warnings src test client.js scripts && tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "oxlint": "^1.97.0",
     "typescript": "^5.8.0"
   },
   "dependencies": {
