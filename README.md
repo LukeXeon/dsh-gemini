@@ -31,7 +31,7 @@ flowchart TB
 
   loop <-->|ctx.llm| adapter
   bridge -->|tool-call| loop
-  adapter e1@-->|macOS XPC (napi-rs)| daemon
+  adapter e1@-->|macOS XPC + napi-rs| daemon
   daemon -.->|停放窗口| vd
   daemon -.->|dsh 条目| cfg
   daemon e2@-->|Accessibility API| gemini

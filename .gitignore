@@ -1,9 +1,7 @@
 /target/
-daemon/target/
-plugin/node_modules/
+node_modules/
 plugin/dist/
-plugin/native/*.node
-.DS_Store
+*.node
 *.log
+.DS_Store
 .idea/
-.buildcache/

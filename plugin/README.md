@@ -17,10 +17,9 @@
 
 ## 凭据与本地文件
 
-由于 `DSH Gemini.app`（独立原生进程）与本插件需要跨进程共享本地认证令牌，认证密钥默认以 `0600` 权限存放在本机目录：
+本插件与 `DSH Gemini.app` 通过 macOS 原生 XPC（`io.dsh.gemini-daemon.xpc`）通信，由内核按同 UID 鉴权，无需本地共享 HTTP 令牌；本地文件仅用于 MCP 桥接与配置：
 
-- `~/.dsh-gemini/daemon.token`：守护进程 HTTP/SSE 认证令牌。
-- `~/.dsh-gemini/mcp.token`：本地 MCP 桥接认证令牌（未在配置中指定时自动生成）。
+- `~/.dsh-gemini/mcp.token`：本地 MCP 桥接认证令牌（`0600` 权限，未在配置中指定时自动生成）。
 - `~/.gemini/config/mcp_config.json`：仅维护独立的 `dsh` MCP 服务条目，不修改其他配置。
 
 ## 已知限制
