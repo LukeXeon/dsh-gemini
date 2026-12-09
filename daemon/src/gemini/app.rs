@@ -320,6 +320,9 @@ pub fn park_auxiliary_window(win: &El, vdisp: Option<&VirtualDisplayHandle>) {
 
 /// Returns true if Gemini's main window (and every auxiliary standard window) is currently
 /// positioned inside the virtual display.
+///
+/// Uses SkyLight read-only WindowServer inspection first (zero AX IPC to Gemini's main thread),
+/// falling back to AX window queries only if WindowServer reports no visible layer-0 windows.
 pub fn is_on_virtual_display(vdisp: &VirtualDisplayHandle) -> bool {
     let Some(bounds) = vdisp.bounds() else {
         return false;
@@ -327,6 +330,18 @@ pub fn is_on_virtual_display(vdisp: &VirtualDisplayHandle) -> bool {
     let Some(p) = pid() else {
         return false;
     };
+
+    // Fast path: pure WindowServer read-only bounds & visibility check (zero AX IPC).
+    let visible_sls: Vec<_> = super::skylight::process_layer0_windows(p)
+        .into_iter()
+        .filter(|w| w.ordered_in && w.w >= 200.0 && w.h >= 200.0)
+        .collect();
+    if !visible_sls.is_empty() {
+        return visible_sls
+            .iter()
+            .all(|w| bounds.contains_point(w.x, w.y));
+    }
+
     let app_el = El::app(p);
     let Some(main_w) = primary_window_for_app(&app_el) else {
         return false;
@@ -512,6 +527,15 @@ define_class!(
                 store_front_target(activated_pid, preserved_wid);
             }
         }
+
+        #[unsafe(method(workspaceActiveSpaceDidChange:))]
+        fn workspace_active_space_did_change(&self, _notification: Option<&AnyObject>) {
+            if is_background_guard_active() && !is_menu_interaction_in_flight() {
+                let _ = restore_focus_if_gemini_active(None);
+            } else {
+                let _ = record_frontmost_non_gemini_target();
+            }
+        }
     }
 );
 
@@ -521,16 +545,48 @@ impl WorkspaceFocusObserver {
     }
 }
 
-/// Install a persistent main-thread `NSWorkspaceDidActivateApplicationNotification` observer so
-/// `LAST_NON_GEMINI_FRONT_PID` updates with zero lag whenever the user switches apps, and any
-/// accidental foreground activation of `Gemini.app` (even during cold launch before `AXObserver`
-/// attaches) is immediately bounced back to the user's active app.
+/// Low-latency WindowServer notification handler (`SLSRegisterConnectionNotifyProc`) firing
+/// directly on SkyLight's event thread for frontmost-app (`1508`) and Space-change (`1401`)
+/// events without waiting for the AppKit main run loop.
+fn on_window_server_notify(event: u32) {
+    if event != super::skylight::K_CGS_EVENT_FRONTMOST_APP_CHANGED
+        && event != super::skylight::K_CGS_EVENT_SPACE_CHANGED
+    {
+        return;
+    }
+    let Some(front_pid) = super::skylight::frontmost_pid() else {
+        return;
+    };
+    let gemini_pid = pid();
+    if Some(front_pid) == gemini_pid {
+        if is_background_guard_active() && !is_menu_interaction_in_flight() {
+            let _ = force_restore_focus(None);
+        }
+    } else if is_eligible_front_pid(
+        front_pid,
+        gemini_pid,
+        std::process::id() as i32,
+        is_own_panel_visible(),
+    ) {
+        let preserved_wid = load_front_target()
+            .filter(|t| t.pid == front_pid)
+            .and_then(|t| t.wid);
+        store_front_target(front_pid, preserved_wid);
+    }
+}
+
+/// Install a persistent main-thread `NSWorkspaceDidActivateApplicationNotification` +
+/// `NSWorkspaceActiveSpaceDidChangeNotification` observer alongside a SkyLight WindowServer
+/// notification hook so `LAST_NON_GEMINI_FRONT_TARGET` updates with zero lag whenever the user
+/// switches apps or Spaces, and any accidental foreground activation of `Gemini.app` (even during
+/// cold launch before `AXObserver` attaches) is immediately bounced back to the user's active window.
 pub fn install_workspace_focus_tracker() {
     let Some(mtm) = MainThreadMarker::new() else {
         log::warn!("install_workspace_focus_tracker must be called on the macOS main thread");
         return;
     };
     let _ = record_frontmost_non_gemini();
+    let _ = super::skylight::register_window_server_observer(on_window_server_notify);
     WORKSPACE_FOCUS_OBSERVER.with(|slot| {
         if slot.borrow().is_some() {
             return;
@@ -539,13 +595,21 @@ pub fn install_workspace_focus_tracker() {
         let ws = NSWorkspace::sharedWorkspace();
         let nc: Option<Retained<AnyObject>> = unsafe { msg_send![&ws, notificationCenter] };
         if let Some(nc) = nc {
-            let name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
+            let activate_name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
+            let space_name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
             unsafe {
                 let _: () = msg_send![
                     &nc,
                     addObserver: &*obs,
                     selector: sel!(workspaceDidActivateApp:),
-                    name: Some(&*name),
+                    name: Some(&*activate_name),
+                    object: Option::<&AnyObject>::None
+                ];
+                let _: () = msg_send![
+                    &nc,
+                    addObserver: &*obs,
+                    selector: sel!(workspaceActiveSpaceDidChange:),
+                    name: Some(&*space_name),
                     object: Option::<&AnyObject>::None
                 ];
             }
@@ -614,6 +678,14 @@ pub fn record_frontmost_non_gemini_target() -> Option<FocusTarget> {
     let gemini_pid = pid();
     let own_pid = std::process::id() as i32;
     let panel_visible = is_own_panel_visible();
+    let sls_front = super::skylight::frontmost_pid();
+    // If WindowServer already confirms Gemini is frontmost, skip the AX round-trip and return
+    // the last recorded eligible non-Gemini target immediately.
+    if sls_front.is_some() && sls_front == gemini_pid {
+        return load_front_target().filter(|t| {
+            alive(t.pid) && is_eligible_front_pid(t.pid, gemini_pid, own_pid, panel_visible)
+        });
+    }
     // Query WindowServer/HIServices directly first so Accessory apps (Spotlight, Raycast) and
     // sub-millisecond app switches not yet pumped by main-thread NSWorkspace are captured accurately,
     // along with the exact focused `CGWindowID` for SkyLight single-window restoration.
@@ -621,9 +693,12 @@ pub fn record_frontmost_non_gemini_target() -> Option<FocusTarget> {
         .filter(|(fp, _)| is_eligible_front_pid(*fp, gemini_pid, own_pid, panel_visible))
         .map(|(fp, wid)| FocusTarget { pid: fp, wid })
         .or_else(|| {
-            NSWorkspace::sharedWorkspace()
-                .frontmostApplication()
-                .map(|a| a.processIdentifier())
+            sls_front
+                .or_else(|| {
+                    NSWorkspace::sharedWorkspace()
+                        .frontmostApplication()
+                        .map(|a| a.processIdentifier())
+                })
                 .filter(|&fp| is_eligible_front_pid(fp, gemini_pid, own_pid, panel_visible))
                 .map(|fp| {
                     let wid = load_front_target()
@@ -648,14 +723,19 @@ pub fn is_gemini_frontmost() -> bool {
     let Some(gpid) = pid() else {
         return false;
     };
-    // 1. Live Mach IPC queries against HIServices / Gemini's AXApplication (zero main-thread lag).
+    // 1. Direct WindowServer PSN query (`_SLPSGetFrontProcess` + `GetProcessPID`): never blocks
+    //    on Gemini's main thread and never lags behind AppKit caches.
+    if let Some(fp) = super::skylight::frontmost_pid() {
+        return fp == gpid;
+    }
+    // 2. Fallback to live Mach IPC queries against HIServices / Gemini's AXApplication.
     if super::ax::system_focused_pid() == Some(gpid) {
         return true;
     }
     if El::app(gpid).bool_attr("AXFrontmost") == Some(true) {
         return true;
     }
-    // 2. Fallback to AppKit flags when AX is not yet trusted.
+    // 3. Fallback to AppKit flags when AX is not yet trusted.
     if running_app().map(|a| a.isActive()).unwrap_or(false) {
         return true;
     }

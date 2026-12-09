@@ -403,11 +403,32 @@ impl El {
         self.els_attr("AXChildren")
     }
 
+    /// Wrap an already-owned (+1) `AXUIElementRef`, clamping its IPC timeout.
+    unsafe fn from_owned(e: AXUIElementRef) -> El {
+        AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS);
+        El(e)
+    }
+
     pub fn windows(&self) -> Vec<El> {
-        let Some(v) = self.copy_attr_with_retry("AXWindows", 2) else {
-            return vec![];
-        };
-        els_from_array(&v)
+        if let Some(v) = self.copy_attr_with_retry("AXWindows", 2) {
+            let wins = els_from_array(&v);
+            if !wins.is_empty() {
+                return wins;
+            }
+        }
+        // Cross-Space / full-screen fallback: macOS's `AXWindows` only returns windows on the
+        // currently active Space. Recover off-Space windows via `_AXUIElementCreateWithRemoteToken`.
+        let mut pid: libc::pid_t = 0;
+        if unsafe { AXUIElementGetPid(self.0, &mut pid) } == kAXErrorSuccess && pid > 0 {
+            let remote = super::skylight::discover_remote_ax_windows(pid);
+            if !remote.is_empty() {
+                return remote
+                    .into_iter()
+                    .map(|raw| unsafe { El::from_owned(raw) })
+                    .collect();
+            }
+        }
+        vec![]
     }
 
     pub fn parent(&self) -> Option<El> {
