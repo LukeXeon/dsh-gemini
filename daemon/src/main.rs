@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
+use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
 use serde_json::json;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -56,8 +57,28 @@ fn acquire_instance_lock() -> anyhow::Result<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
+/// Configure the menu-bar control panel so it floats over full-screen Spaces without kicking
+/// the user back to Desktop and applies a subtle SkyLight compositor blur radius.
+fn configure_control_panel_window(win: &tauri::WebviewWindow) {
+    if let Ok(raw) = win.ns_window() {
+        let ptr = raw as *const NSWindow;
+        if !ptr.is_null() {
+            let ns_win = unsafe { &*ptr };
+            ns_win.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+            let wid = ns_win.windowNumber();
+            if wid > 0 {
+                let _ = gemini::skylight::set_window_background_blur_radius(wid as u32, 24);
+            }
+        }
+    }
+}
+
 fn show_control_panel(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        configure_control_panel_window(&win);
         gemini::app::set_own_panel_visible(true);
         let _ = win.unminimize();
         let _ = win.show();
@@ -189,6 +210,7 @@ fn main() {
     // Creating VirtualDisplayOwner right here on the main thread before Tauri takes over the
     // NSApplication run loop guarantees topology callbacks and clean teardown on exit.
     let mtm = MainThreadMarker::new().expect("dsh-gemini-daemon must start on the macOS main thread");
+    gemini::power::disable_app_nap();
     gemini::app::set_background_guard_active(keep_hidden);
     gemini::app::install_workspace_focus_tracker();
     let vdisp_owner = if keep_hidden && use_virtual_display {
@@ -278,6 +300,7 @@ fn main() {
                             while let Some(ev) = events.recv().await {
                                 if let crate::gemini::worker::Event::Status(ref st) = ev {
                                     let st = st.as_ref();
+                                    gemini::power::set_active_sessions(st.scheduler.active_sessions);
                                     let is_blocking = matches!(
                                         st.phase,
                                         DriverPhase::NeedsAccessibility
@@ -364,6 +387,9 @@ fn main() {
                 })
                 .build(app)?;
 
+            if let Some(win) = app.get_webview_window("main") {
+                configure_control_panel_window(&win);
+            }
             if !background_launch {
                 show_control_panel(app.handle());
             }
@@ -387,6 +413,7 @@ fn main() {
         }
         RunEvent::Exit => {
             log::info!("shutting down DSH Gemini daemon...");
+            gemini::power::release_all();
             shutdown_gemini.shutdown(false);
             VIRTUAL_DISPLAY_OWNER.with(|slot| {
                 drop(slot.borrow_mut().take());

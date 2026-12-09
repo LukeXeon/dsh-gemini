@@ -536,6 +536,11 @@ define_class!(
                 let _ = record_frontmost_non_gemini_target();
             }
         }
+
+        #[unsafe(method(workspaceDidWake:))]
+        fn workspace_did_wake(&self, _notification: Option<&AnyObject>) {
+            on_display_topology_or_wake();
+        }
     }
 );
 
@@ -543,6 +548,18 @@ impl WorkspaceFocusObserver {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![mtm.alloc::<Self>(), init] }
     }
+}
+
+/// Re-assert cursor-safe virtual display topology and Gemini window parking after a display
+/// hot-plug/reconfiguration or system/screen wake event.
+pub fn on_display_topology_or_wake() {
+    if !is_background_guard_active() || is_menu_interaction_in_flight() {
+        return;
+    }
+    if let Some((vd, _)) = BACKGROUND_PARK_CTX.lock().clone() {
+        vd.ensure_cursor_safe();
+    }
+    let _ = enforce_background_isolation_target(None);
 }
 
 /// Low-latency WindowServer notification handler (`SLSRegisterConnectionNotifyProc`) firing
@@ -597,6 +614,8 @@ pub fn install_workspace_focus_tracker() {
         if let Some(nc) = nc {
             let activate_name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
             let space_name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
+            let wake_name = NSString::from_str("NSWorkspaceDidWakeNotification");
+            let screens_wake_name = NSString::from_str("NSWorkspaceScreensDidWakeNotification");
             unsafe {
                 let _: () = msg_send![
                     &nc,
@@ -610,6 +629,20 @@ pub fn install_workspace_focus_tracker() {
                     addObserver: &*obs,
                     selector: sel!(workspaceActiveSpaceDidChange:),
                     name: Some(&*space_name),
+                    object: Option::<&AnyObject>::None
+                ];
+                let _: () = msg_send![
+                    &nc,
+                    addObserver: &*obs,
+                    selector: sel!(workspaceDidWake:),
+                    name: Some(&*wake_name),
+                    object: Option::<&AnyObject>::None
+                ];
+                let _: () = msg_send![
+                    &nc,
+                    addObserver: &*obs,
+                    selector: sel!(workspaceDidWake:),
+                    name: Some(&*screens_wake_name),
                     object: Option::<&AnyObject>::None
                 ];
             }

@@ -68,6 +68,7 @@ type SlsWindowIsOrderedInFn = unsafe extern "C" fn(i32, u32, *mut bool) -> i32;
 type SlsNotifyCallbackFn = unsafe extern "C" fn(u32, *mut c_void, usize, *mut c_void, i32);
 type SlsRegisterConnectionNotifyProcFn =
     unsafe extern "C" fn(i32, SlsNotifyCallbackFn, u32, *mut c_void) -> i32;
+type SlsSetWindowBackgroundBlurRadiusFn = unsafe extern "C" fn(i32, u32, i32) -> i32;
 type AxUiElementGetWindowFn = unsafe extern "C" fn(AXUIElementRef, *mut u32) -> i32;
 type AxUiElementCreateWithRemoteTokenFn = unsafe extern "C" fn(CFDataRef) -> AXUIElementRef;
 
@@ -124,6 +125,7 @@ struct PrivateSymbols {
     get_window_bounds: Option<SlsGetWindowBoundsFn>,
     window_is_ordered_in: Option<SlsWindowIsOrderedInFn>,
     register_connection_notify_proc: Option<SlsRegisterConnectionNotifyProcFn>,
+    set_window_background_blur_radius: Option<SlsSetWindowBackgroundBlurRadiusFn>,
     ax_ui_element_get_window: Option<AxUiElementGetWindowFn>,
     ax_ui_element_create_with_remote_token: Option<AxUiElementCreateWithRemoteTokenFn>,
 }
@@ -161,6 +163,7 @@ fn symbols() -> &'static PrivateSymbols {
             get_window_bounds: load_sym(sl, c"SLSGetWindowBounds"),
             window_is_ordered_in: load_sym(sl, c"SLSWindowIsOrderedIn"),
             register_connection_notify_proc: load_sym(sl, c"SLSRegisterConnectionNotifyProc"),
+            set_window_background_blur_radius: load_sym(sl, c"SLSSetWindowBackgroundBlurRadius"),
             ax_ui_element_get_window: load_sym(hi, c"_AXUIElementGetWindow"),
             ax_ui_element_create_with_remote_token: load_sym(
                 hi,
@@ -474,6 +477,26 @@ pub fn register_window_server_observer(on_event: fn(u32)) -> bool {
     }
 }
 
+/// Apply a custom SkyLight compositor blur radius to a window owned by this process
+/// (e.g. the menu-bar control panel). Silently returns `false` if unavailable.
+pub fn set_window_background_blur_radius(wid: u32, radius: i32) -> bool {
+    if wid == 0 || radius < 0 {
+        return false;
+    }
+    let syms = symbols();
+    let (Some(main_cid), Some(set_blur)) = (
+        syms.main_connection_id,
+        syms.set_window_background_blur_radius,
+    ) else {
+        return false;
+    };
+    let cid = unsafe { main_cid() };
+    if cid == 0 {
+        return false;
+    }
+    unsafe { set_blur(cid, wid, radius) == 0 }
+}
+
 /// Build the 0xf8-byte SkyLight event record used by `SLPSPostEventRecordTo` to instruct
 /// WindowServer to make a specific `CGWindowID` the key window (`phase` = `0x01` then `0x02`).
 pub(crate) fn build_make_key_event_record(wid: u32, phase: u8) -> [u8; 0xf8] {
@@ -639,6 +662,7 @@ mod tests {
         assert!(syms.get_window_bounds.is_some());
         assert!(syms.window_is_ordered_in.is_some());
         assert!(syms.register_connection_notify_proc.is_some());
+        assert!(syms.set_window_background_blur_radius.is_some());
         assert!(syms.ax_ui_element_get_window.is_some());
         assert!(syms.ax_ui_element_create_with_remote_token.is_some());
     }

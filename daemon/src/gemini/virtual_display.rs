@@ -5,8 +5,9 @@
 //! accidentally drift into it), and provides thread-safe bounds queries + cursor-free input
 //! helpers for background Gemini.app automation.
 
+use std::ffi::c_void;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +51,10 @@ impl DisplayRect {
     }
 }
 
+const K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
+
+type DisplayReconfigCallback = unsafe extern "C" fn(u32, u32, *mut c_void);
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGGetActiveDisplayList(
@@ -57,6 +62,32 @@ extern "C" {
         active_displays: *mut u32,
         display_count: *mut u32,
     ) -> i32;
+    fn CGDisplayRegisterReconfigurationCallback(
+        callback: DisplayReconfigCallback,
+        user_info: *mut c_void,
+    ) -> i32;
+    fn CGDisplayRemoveReconfigurationCallback(
+        callback: DisplayReconfigCallback,
+        user_info: *mut c_void,
+    ) -> i32;
+}
+
+static REARRANGING_DISPLAY: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn on_display_reconfigured(
+    _display: u32,
+    flags: u32,
+    user_info: *mut c_void,
+) {
+    if (flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0 || user_info.is_null() {
+        return;
+    }
+    if REARRANGING_DISPLAY.load(Ordering::Acquire) {
+        return;
+    }
+    let handle = &*(user_info as *const VirtualDisplayHandle);
+    handle.ensure_cursor_safe();
+    super::app::on_display_topology_or_wake();
 }
 
 /// Thread-safe handle shared with the worker/driver threads.
@@ -110,7 +141,10 @@ impl VirtualDisplayHandle {
             .into_iter()
             .any(|pb| vb.intersects(pb));
         if overlapping {
-            if let Err(e) = arrange_cursor_safe(id) {
+            REARRANGING_DISPLAY.store(true, Ordering::Release);
+            let res = arrange_cursor_safe(id);
+            REARRANGING_DISPLAY.store(false, Ordering::Release);
+            if let Err(e) = res {
                 log::debug!("virtual display re-arrangement skipped: {e}");
             }
         }
@@ -169,11 +203,12 @@ impl VirtualDisplayHandle {
 }
 
 /// Main-thread owner of the `VirtualDisplay` + `DisplayHost`.
-/// Dropping this cleanly removes the virtual display from macOS.
+/// Dropping this cleanly removes the virtual display and its CoreGraphics topology callback.
 pub struct VirtualDisplayOwner {
     _display: VirtualDisplay,
     _host: DisplayHost,
     handle: VirtualDisplayHandle,
+    reconfig_ctx: *mut VirtualDisplayHandle,
 }
 
 impl VirtualDisplayOwner {
@@ -193,7 +228,10 @@ impl VirtualDisplayOwner {
             .map_err(|e| format!("创建虚拟显示器失败：{e}"))?;
         let id = display.id();
 
-        if let Err(e) = arrange_cursor_safe(id) {
+        REARRANGING_DISPLAY.store(true, Ordering::Release);
+        let arrange_res = arrange_cursor_safe(id);
+        REARRANGING_DISPLAY.store(false, Ordering::Release);
+        if let Err(e) = arrange_res {
             log::warn!("virtual display cursor-safe arrangement failed (continuing): {e}");
         }
 
@@ -209,10 +247,26 @@ impl VirtualDisplayOwner {
         let handle = VirtualDisplayHandle {
             display_id: Arc::new(AtomicU32::new(id)),
         };
+        let reconfig_ctx = Box::into_raw(Box::new(handle.clone()));
+        let rc = unsafe {
+            CGDisplayRegisterReconfigurationCallback(
+                on_display_reconfigured,
+                reconfig_ctx as *mut c_void,
+            )
+        };
+        let reconfig_ctx = if rc == 0 {
+            reconfig_ctx
+        } else {
+            log::warn!("CGDisplayRegisterReconfigurationCallback failed (rc={rc})");
+            unsafe { drop(Box::from_raw(reconfig_ctx)) };
+            std::ptr::null_mut()
+        };
+
         Ok(Self {
             _display: display,
             _host: host,
             handle,
+            reconfig_ctx,
         })
     }
 
@@ -223,6 +277,16 @@ impl VirtualDisplayOwner {
 
 impl Drop for VirtualDisplayOwner {
     fn drop(&mut self) {
+        if !self.reconfig_ctx.is_null() {
+            unsafe {
+                let _ = CGDisplayRemoveReconfigurationCallback(
+                    on_display_reconfigured,
+                    self.reconfig_ctx as *mut c_void,
+                );
+                drop(Box::from_raw(self.reconfig_ctx));
+            }
+            self.reconfig_ctx = std::ptr::null_mut();
+        }
         self.handle.display_id.store(0, Ordering::Release);
     }
 }

@@ -1,6 +1,7 @@
 pub mod app;
 pub mod ax;
 pub mod driver;
+pub mod power;
 pub mod setup;
 pub mod skylight;
 pub mod strings;
