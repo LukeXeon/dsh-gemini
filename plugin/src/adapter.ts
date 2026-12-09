@@ -1259,7 +1259,6 @@ export class GeminiDesktopAdapter {
       name: id === 'default' ? 'Gemini Desktop (Default)' : id,
       description: 'Gemini.app Task Mode + Native MCP via DSH Tools',
       inputModalities: ['text', 'image'] as const,
-      badge: { text: 'MCP', tone: 'info' as const },
     }))
   }
 
