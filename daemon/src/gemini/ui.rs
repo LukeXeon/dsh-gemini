@@ -61,6 +61,10 @@ pub struct Selectors {
     pub quota_exhausted: Vec<String>,
     pub upgrade_banner: Vec<String>,
     pub quota_low: Vec<String>,
+    /// Start of the error Gemini shows instead of an answer when the usage limit refuses a turn
+    /// (e.g. "已达到用量上限。改用 Flash-Lite 继续。（1173）"). It comes from the server, not the
+    /// app bundle, so this is the observed text; other languages rely on `quota_exhausted`.
+    pub usage_limit_notice: Vec<String>,
     pub login_button: String,
     pub badge_in_progress: String,
     pub badge_needs_attention: String,
@@ -160,6 +164,7 @@ impl Selectors {
                 "Upgrade to assign tasks to Gemini",
             )]),
             quota_low: all(&[("RemyLowQuotaBannerTitle", "You're running low on usage")]),
+            usage_limit_notice: vec!["已达到用量上限".to_string()],
             login_button: t("LOGIN_BUTTON_TITLE", "Sign in"),
             badge_in_progress: t("SIDEBAR_TASK_BADGE_IN_PROGRESS", "In progress"),
             badge_needs_attention: t("SIDEBAR_TASK_BADGE_NEEDS_ATTENTION", "Needs attention"),
@@ -386,6 +391,9 @@ pub struct AssistantRow {
 pub enum Row {
     User(String),
     Assistant(AssistantRow),
+    /// Gemini's usage-limit banner (shown in the footer row after the last message) or the error
+    /// it shows instead of an answer when the limit refuses a turn.
+    UsageLimit,
 }
 
 fn hosting_children(row: &Tree) -> Vec<&Tree> {
@@ -520,6 +528,19 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
     a
 }
 
+/// The banner title is a standalone text equal to `quota_exhausted`; the refusal error starts with
+/// `usage_limit_notice` and is short. Answers that merely start with the same words don't match.
+fn is_usage_limit_row(sel: &Selectors, kids: &[&Tree]) -> bool {
+    kids.iter().any(|k| {
+        let n = &k.node;
+        let text = if n.value.is_empty() { n.desc.trim() } else { n.value.trim() };
+        n.role == "AXStaticText"
+            && (sel.quota_exhausted.iter().any(|q| text == q.as_str())
+                || (text.chars().count() <= 120
+                    && sel.usage_limit_notice.iter().any(|q| text.starts_with(q.as_str()))))
+    })
+}
+
 /// Classify transcript rows. `rows` are the AXRow trees of the transcript table.
 pub fn parse_rows(sel: &Selectors, rows: &[Tree]) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
@@ -530,6 +551,10 @@ pub fn parse_rows(sel: &Selectors, rows: &[Tree]) -> Vec<Row> {
         }
         // Disclaimer / footer rows.
         if kids.len() == 1 && kids[0].node.role == "AXGroup" && sel.disclaimers.iter().any(|d| *d == kids[0].node.desc) {
+            continue;
+        }
+        if is_usage_limit_row(sel, &kids) {
+            out.push(Row::UsageLimit);
             continue;
         }
         let lone_heading = kids.len() == 1 && kids[0].node.role == "AXHeading";
@@ -1045,6 +1070,58 @@ mod tests {
                 s.normalize_task_models(&multi_word),
                 vec!["Gemini 3.1 Pro", "Gemini 3.1 Flash"]
             );
+        }
+    }
+
+    #[test]
+    fn usage_limit_banner_and_refusal_rows_are_not_parsed_as_answers() {
+        let Some(s) = sel_lang("zh_CN") else { return };
+        let el = El::app(std::process::id() as i32);
+        let leaf = |role: &str, value: &str, desc: &str| Tree {
+            node: Node {
+                role: role.into(),
+                value: value.into(),
+                desc: desc.into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![],
+        };
+        // AXRow > AXCell > AXGroup(AXHostingView) > kids, as in Gemini's transcript.
+        let row = |kids: Vec<Tree>| {
+            let host = Tree {
+                node: Node {
+                    role: "AXGroup".into(),
+                    subrole: "AXHostingView".into(),
+                    ..Default::default()
+                },
+                el: el.clone(),
+                kids,
+            };
+            let cell = Tree { node: Node { role: "AXCell".into(), ..Default::default() }, el: el.clone(), kids: vec![host] };
+            Tree { node: Node { role: "AXRow".into(), ..Default::default() }, el: el.clone(), kids: vec![cell] }
+        };
+        let disclaimer = s.disclaimers.first().cloned().unwrap_or_default();
+        let rows = vec![
+            row(vec![leaf("AXHeading", "", "[DSH sid=s turn=t] 你好")]),
+            row(vec![leaf("AXStaticText", "已达到用量上限。改用 Flash-Lite 继续。（1173）", "")]),
+            row(vec![
+                leaf("AXGroup", &disclaimer, &disclaimer),
+                leaf("AXStaticText", "已达到当前用量限额", ""),
+                leaf("AXStaticText", "任务功能将在 12月9日20:02 再次使用。你也可以升级来获享更高用量限额。", ""),
+                leaf("AXButton", "", "查看用量"),
+            ]),
+            row(vec![leaf("AXStaticText", "", "已达到当前用量限额的原因是这一轮调用了太多工具。")]),
+        ];
+        let parsed = parse_rows(&s, &rows);
+        assert_eq!(parsed.len(), 4);
+        assert!(matches!(parsed[0], Row::User(_)));
+        assert!(matches!(parsed[1], Row::UsageLimit));
+        assert!(matches!(parsed[2], Row::UsageLimit));
+        // An answer that only starts with the same words stays an answer.
+        match &parsed[3] {
+            Row::Assistant(a) => assert!(a.markdown.as_deref().unwrap_or("").contains("太多工具")),
+            other => panic!("expected an answer row, got {other:?}"),
         }
     }
 }

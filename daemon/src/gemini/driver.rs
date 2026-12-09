@@ -1146,8 +1146,16 @@ impl Driver {
         let rows = self.transcript_from(pane, 3).ok()?;
         rows.into_iter().rev().find_map(|r| match r {
             Row::Assistant(a) => a.card,
-            Row::User(_) => None,
+            Row::User(_) | Row::UsageLimit => None,
         })
+    }
+
+    /// True when `pane` or the end of its transcript shows Gemini's usage-limit banner.
+    pub fn usage_limit_shown(&self, pane: &ChatPane) -> bool {
+        pane.quota_exhausted
+            || self
+                .transcript_from(pane, 3)
+                .is_ok_and(|rows| rows.iter().any(|r| matches!(r, Row::UsageLimit)))
     }
 
     fn find_settings_menu_item(&self) -> Option<El> {

@@ -33,6 +33,12 @@ const QUOTA_IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const QUOTA_BUSY_REFRESH_INTERVAL: Duration = Duration::from_secs(240);
 const QUOTA_INITIAL_BUSY_DELAY: Duration = Duration::from_secs(25);
 const QUOTA_RETRY_BACKOFF: Duration = Duration::from_secs(25);
+/// A send is refused on exhausted pools only if they were read this recently; older reads are
+/// refreshed first.
+const QUOTA_REFUSAL_MAX_AGE: Duration = Duration::from_secs(60);
+/// A usage-limit row after the user's message counts only this long after the send, so a banner
+/// left over from before a reset can't fail the turn before Gemini starts running.
+const USAGE_LIMIT_NOTICE_GRACE: Duration = Duration::from_secs(2);
 const MODELS_IDLE_GRACE: Duration = Duration::from_secs(10);
 const MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MODELS_RETRY_BACKOFF: Duration = Duration::from_secs(60);
@@ -210,6 +216,30 @@ fn send_failure_message(
     } else {
         error.to_string()
     }
+}
+
+/// Highest usage among the 5-hour and weekly pools, or among all pools when neither is listed.
+fn max_pool_percent_used(qd: &QuotaDetails) -> Option<u8> {
+    qd.pools
+        .iter()
+        .filter(|p| matches!(p.kind, QuotaPoolKind::FiveHour | QuotaPoolKind::Weekly))
+        .map(|p| p.percent_used)
+        .max()
+        .or_else(|| qd.pools.iter().map(|p| p.percent_used).max())
+}
+
+/// Error for refusing a send up front: only when the limit is reached according to a Usage
+/// Limits read from the last `QUOTA_REFUSAL_MAX_AGE`, so a limit that has reset never blocks.
+fn send_refusal_message(
+    quota: QuotaState,
+    synced_recently: bool,
+    details: Option<&QuotaDetails>,
+) -> Option<String> {
+    let details = details.filter(|d| d.error.is_none())?;
+    (quota == QuotaState::Exhausted
+        && synced_recently
+        && max_pool_percent_used(details).is_some_and(|p| p >= 100))
+    .then(|| quota_exhausted_message(Some(details)))
 }
 
 /// Pure round-robin selector with urgent preemption for `NeedsAttention` / unharvested `Ready` chats.
@@ -794,14 +824,7 @@ impl Worker {
             return QuotaState::Exhausted;
         }
         if let Some(ref qd) = self.status.quota_details {
-            let max_relevant = qd
-                .pools
-                .iter()
-                .filter(|p| matches!(p.kind, QuotaPoolKind::FiveHour | QuotaPoolKind::Weekly))
-                .map(|p| p.percent_used)
-                .max()
-                .or_else(|| qd.pools.iter().map(|p| p.percent_used).max());
-            if let Some(pct) = max_relevant {
+            if let Some(pct) = max_pool_percent_used(qd) {
                 if pct >= 100 {
                     return QuotaState::Exhausted;
                 }
@@ -1124,6 +1147,29 @@ impl Worker {
         self.finish_slice("modelSync");
         self.persist_cache();
         Ok(())
+    }
+
+    /// With the limit reached Gemini still accepts the typed message, then refuses the turn and
+    /// leaves a chat that only shows its usage-limit error. Refuse before typing instead, re-reading
+    /// Usage Limits first when the last read is stale.
+    fn quota_refusal(&mut self) -> Option<String> {
+        if self.status.quota != QuotaState::Exhausted {
+            return None;
+        }
+        let synced_recently = |w: &Self| {
+            w.last_quota_sync
+                .is_some_and(|t| t.elapsed() < QUOTA_REFUSAL_MAX_AGE)
+        };
+        if !synced_recently(self) {
+            self.set_phase(DriverPhase::Busy, Some("正在确认 Gemini 额度…".into()));
+            self.run_quota_slice();
+            self.set_phase(DriverPhase::Ready, None);
+        }
+        send_refusal_message(
+            self.status.quota,
+            synced_recently(self),
+            self.status.quota_details.as_ref(),
+        )
     }
 
     fn sync_models_slice(&mut self) -> Result<Vec<String>, String> {
@@ -1534,6 +1580,11 @@ impl Worker {
                     let _ = reply.send(Err(self.not_ready_err()));
                     return false;
                 }
+                if let Some(message) = self.quota_refusal() {
+                    log::warn!("refusing send: Gemini usage limit reached");
+                    let _ = reply.send(Err(message));
+                    return false;
+                }
                 self.idle_since = None;
                 self.quota_dirty = true;
                 self.set_phase(DriverPhase::Busy, Some("正在分时调度发送消息…".into()));
@@ -1620,7 +1671,7 @@ impl Worker {
                         let (banner, upgrade_banner) = self
                             .d
                             .pane()
-                            .map(|p| (p.quota_exhausted, p.upgrade_banner))
+                            .map(|p| (self.d.usage_limit_shown(&p), p.upgrade_banner))
                             .unwrap_or((false, false));
                         let raw_err = e.to_string();
                         let message = send_failure_message(
@@ -2003,6 +2054,7 @@ impl Worker {
         };
         let expect = norm(&w.expect);
         let expect_head: String = expect.chars().take(120).collect();
+        let watch_age = w.since.elapsed();
         let Ok(pane) = self.d.pane() else {
             return;
         };
@@ -2034,6 +2086,11 @@ impl Worker {
             ),
             None => (false, None),
         };
+        // Gemini's refusal error and banner arrive as rows after the user's message.
+        let limit_shown = pane.quota_exhausted
+            || (watch_age >= USAGE_LIMIT_NOTICE_GRACE
+                && user_idx
+                    .is_some_and(|i| rows[i + 1..].iter().any(|r| matches!(r, Row::UsageLimit))));
 
         let chat_title = sidebar_entry.map(|e| e.title.clone());
         let next_card = row
@@ -2054,7 +2111,7 @@ impl Worker {
             }
         }
 
-        if pane.quota_exhausted {
+        if limit_shown {
             self.quota_dirty = true;
             if self.status.quota != QuotaState::Exhausted {
                 self.status.quota = QuotaState::Exhausted;
@@ -2064,7 +2121,7 @@ impl Worker {
         let h = hash_obs(
             running,
             user_seen,
-            pane.quota_exhausted,
+            limit_shown,
             chat_title.as_deref(),
             &row,
         );
@@ -2085,7 +2142,7 @@ impl Worker {
             chat_title,
             running,
             user_seen,
-            quota_exhausted: pane.quota_exhausted,
+            quota_exhausted: limit_shown,
             row: row.map(Box::new),
         });
     }
@@ -2117,6 +2174,45 @@ mod tests {
             msg(bad_model, false, false, QuotaState::Exhausted),
             bad_model
         );
+    }
+
+    #[test]
+    fn send_is_refused_up_front_only_on_a_recent_read_of_exhausted_pools() {
+        use crate::types::QuotaPool;
+        let details = |five_hour: u8| QuotaDetails {
+            pools: vec![
+                QuotaPool {
+                    kind: QuotaPoolKind::FiveHour,
+                    title: "当前用量".into(),
+                    percent_used: five_hour,
+                    percent_remaining: 100 - five_hour,
+                    reset_text: Some("重置时间：20:02".into()),
+                },
+                QuotaPool {
+                    kind: QuotaPoolKind::Weekly,
+                    title: "每周限额".into(),
+                    percent_used: 15,
+                    percent_remaining: 85,
+                    reset_text: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let exhausted = details(100);
+        let refusal = send_refusal_message(QuotaState::Exhausted, true, Some(&exhausted)).unwrap();
+        assert!(refusal.contains("额度已用完"));
+        assert!(refusal.contains("20:02"));
+        // A stale read, a failed read, or pools that have reset all let the send through.
+        assert!(send_refusal_message(QuotaState::Exhausted, false, Some(&exhausted)).is_none());
+        let failed = QuotaDetails {
+            error: Some("Usage Limits 没有加载".into()),
+            ..exhausted.clone()
+        };
+        assert!(send_refusal_message(QuotaState::Exhausted, true, Some(&failed)).is_none());
+        assert!(send_refusal_message(QuotaState::Exhausted, true, Some(&details(40))).is_none());
+        // A banner alone (state Exhausted, pools fine) or no read at all never blocks.
+        assert!(send_refusal_message(QuotaState::Exhausted, true, None).is_none());
+        assert!(send_refusal_message(QuotaState::Ok, true, Some(&exhausted)).is_none());
     }
 
     #[test]

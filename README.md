@@ -8,7 +8,7 @@
 
 `dsh-gemini` 通过独立的 macOS **Tauri 菜单栏守护应用（`DSH Gemini.app` / `dsh-gemini-daemon`）** 配合轻量的 DSH Cordis 插件（`@dsh-gemini/plugin`，不依赖 `@deepseek-ai/*` 运行时包，仅依赖 `ai-tokenizer` 做本地 token 估算），将 Gemini 桌面版直接接入 `dsh`，使其成为原生模型提供方（`Gemini Desktop`）：
 
-- **额度**：使用 Gemini App 的任务模式额度（与普通对话共用 Gemini App 额度池），不进入 Antigravity / 代码模式。每次仍会实际尝试发送（避免额度已重置但未重同步时被旧横幅锁死）；当因达到任务模式用量限额导致输入框拒绝提交、显示限额横幅或回合无输出结束时，daemon 上报标准额度耗尽错误并触发后台配额重同步，DSH 收到的错误码为 `QUOTA` 并附带已耗尽额度池的重置时间。
+- **额度**：使用 Gemini App 的任务模式额度（与普通对话共用 Gemini App 额度池），不进入 Antigravity / 代码模式。如果上次读取「用量限额」时额度池已用完，发送前会先重新读取一次（60 秒内读过就直接用），仍然用完就不把消息发给 Gemini、直接报错，已重置则照常发送。发送后如果输入框拒绝提交，或 Gemini 在这条消息之后显示用量上限提示且没有回答，也会立即结束本轮。这些情况下 DSH 收到的错误码都是 `QUOTA`，并附带已用完额度池的重置时间。
 - **不修改 Gemini**：不注入、不篡改 Gemini.app 本体，仅在 `~/.gemini/config/mcp_config.json` 中维护独立的 `dsh` 条目（不影响已有其他 MCP 配置），通过 `waterkit-automation` 虚拟显示器 + macOS Accessibility API 在后台离屏驱动 Gemini 窗口。
 - **分时时间片轮转 AX 调度（多会话并发）**：将多会话消息提交、流式观测（950ms 时间片轮转 + 待确认/完成状态抢占）、离屏官方配额读取、模型切换与历史会话清理拆分为独立 AX 时间片，支持多个 DSH 会话同时运行并按 `_dsh_sid` 严格隔离 MCP 工具回调。
 - **按 Topic 组织的零重复菜单栏控制面板**：`DSH Gemini.app` 常驻 macOS 菜单栏，所有状态（5 小时额度与周额度进度条、模型目录、侧栏会话、12 项链路健康度）均在后台空闲时间片自动同步，按「额度与用量 / 模型与路由 / 会话与任务 / MCP 桥接 / 运行时与状态」5 个 Topic 呈现，零重复控件、零手动刷新按钮、零无关开关。
