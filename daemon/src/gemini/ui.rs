@@ -68,6 +68,8 @@ pub struct Selectors {
     /// "Run “X”?" in the UI language plus English; Gemini renders MCP confirmations in either.
     pub run_tool_title: Vec<Regex>,
     pub model_choose: Regex,
+    pub auto_model_label: String,
+    pub model_with_thinking_fmt: String,
     pub sidebar_badge: Regex,
 }
 
@@ -169,6 +171,8 @@ impl Selectors {
                 v
             },
             model_choose: s.pattern("MODEL_SELECTOR_CHOOSE_MODEL", "%@, Choose model"),
+            auto_model_label: t("PERIODIC_TABLE_AUTO_MODE_LABEL", "Auto"),
+            model_with_thinking_fmt: t("MODEL_SELECTOR_MODEL_WITH_THINKING_LEVEL", "%1$@ %2$@"),
             sidebar_badge: s.pattern("SIDEBAR_ROW_TASK_BADGE_ACCESSIBILITY_LABEL", "%1$@, %2$@"),
             strings: s,
         }
@@ -184,6 +188,95 @@ impl Selectors {
 
     pub fn model_name(&self, desc: &str) -> Option<String> {
         self.model_choose.captures(desc).map(|c| c[1].trim().to_string())
+    }
+
+    /// True if `name` is Gemini's Ask-mode "Auto" router label rather than a concrete Task Mode model.
+    pub fn is_auto_model(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let want = self.auto_model_label.trim();
+        (!want.is_empty() && trimmed.eq_ignore_ascii_case(want))
+            || trimmed.eq_ignore_ascii_case("auto")
+            || matches!(trimmed, "自动" | "自動")
+    }
+
+    /// If `candidate` is a thinking-level variant of one of `base_models` formatted via
+    /// `MODEL_SELECTOR_MODEL_WITH_THINKING_LEVEL` (e.g. `"%1$@ %2$@"` -> `"Carbon 高"`),
+    /// returns the matching base model (`"Carbon"`).
+    pub fn thinking_variant_base<'a>(
+        &self,
+        candidate: &str,
+        base_models: &'a [String],
+    ) -> Option<&'a str> {
+        let cand = candidate.trim();
+        if cand.is_empty() {
+            return None;
+        }
+        let fmt = self.model_with_thinking_fmt.as_str();
+        base_models
+            .iter()
+            .map(String::as_str)
+            .filter(|base| !base.is_empty() && *base != cand)
+            .filter(|base| {
+                if let (Some(p1), Some(p2)) = (fmt.find("%1$@"), fmt.find("%2$@")) {
+                    if p1 < p2 {
+                        let prefix = format!("{}{}", &fmt[..p1], base);
+                        let mid = &fmt[p1 + 4..p2];
+                        let suffix = &fmt[p2 + 4..];
+                        if let Some(rest) = cand.strip_prefix(&prefix) {
+                            if let Some(rest) = rest.strip_prefix(mid) {
+                                if let Some(level) = rest.strip_suffix(suffix) {
+                                    return !level.trim().is_empty();
+                                }
+                            }
+                        }
+                        return false;
+                    } else if p2 < p1 {
+                        let prefix = &fmt[..p2];
+                        let mid = &fmt[p2 + 4..p1];
+                        let suffix = format!("{}{}", base, &fmt[p1 + 4..]);
+                        if let Some(rest) = cand.strip_prefix(prefix) {
+                            if let Some(rest) = rest.strip_suffix(&suffix) {
+                                if let Some(level) = rest.strip_suffix(mid) {
+                                    return !level.trim().is_empty();
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                }
+                cand.strip_prefix(base)
+                    .map(|rest| rest.starts_with(' ') && !rest.trim().is_empty())
+                    .unwrap_or(false)
+            })
+            .max_by_key(|base| base.len())
+    }
+
+    /// Filter raw `Next Model` shortcut labels down to canonical Task Mode base models:
+    /// strips Ask-mode `"Auto"` (`自动`) and flattened thinking-level variants (`"Carbon 中"`, `"Carbon 高"`).
+    pub fn normalize_task_models(&self, raw: &[String]) -> Vec<String> {
+        let mut non_auto: Vec<String> = Vec::with_capacity(raw.len());
+        for item in raw {
+            let trimmed = item.trim();
+            if trimmed.is_empty() || self.is_auto_model(trimmed) {
+                continue;
+            }
+            if !non_auto.iter().any(|x| x == trimmed) {
+                non_auto.push(trimmed.to_string());
+            }
+        }
+        let base_only: Vec<String> = non_auto
+            .iter()
+            .filter(|m| self.thinking_variant_base(m, &non_auto).is_none())
+            .cloned()
+            .collect();
+        if base_only.is_empty() {
+            non_auto
+        } else {
+            base_only
+        }
     }
 }
 
@@ -884,6 +977,63 @@ mod tests {
             assert_eq!(q.pools[1].kind, QuotaPoolKind::Weekly);
             assert_eq!(q.pools[1].percent_used, 70);
             assert_eq!(q.source_updated_text.as_deref(), Some("Updated 2 min ago"));
+        }
+    }
+
+    #[test]
+    fn normalizes_task_models_stripping_auto_and_thinking_levels() {
+        if let Some(s) = sel_lang("zh_CN") {
+            let polluted = vec![
+                "Carbon".to_string(),
+                "Carbon 中".to_string(),
+                "Carbon 高".to_string(),
+                "自动".to_string(),
+                "Hydrogen".to_string(),
+                "Hydrogen 中".to_string(),
+                "Hydrogen 高".to_string(),
+                "Neon".to_string(),
+                "Neon 中".to_string(),
+                "Neon 高".to_string(),
+            ];
+            assert_eq!(
+                s.normalize_task_models(&polluted),
+                vec!["Carbon", "Hydrogen", "Neon"]
+            );
+
+            // Starting cycle while parked on a thinking-level variant still recovers all 3 base models.
+            let rotated = vec![
+                "Carbon 高".to_string(),
+                "自动".to_string(),
+                "Hydrogen".to_string(),
+                "Hydrogen 中".to_string(),
+                "Hydrogen 高".to_string(),
+                "Neon".to_string(),
+                "Neon 中".to_string(),
+                "Neon 高".to_string(),
+                "Carbon".to_string(),
+                "Carbon 中".to_string(),
+            ];
+            let bases = s.normalize_task_models(&rotated);
+            assert_eq!(bases, vec!["Hydrogen", "Neon", "Carbon"]);
+            assert_eq!(s.thinking_variant_base("Carbon 高", &bases), Some("Carbon"));
+            assert!(s.is_auto_model("自动"));
+        }
+
+        if let Some(s) = sel_lang("en") {
+            // Multi-word base model names must not split prematurely.
+            let multi_word = vec![
+                "Auto".to_string(),
+                "Gemini 3.1 Pro".to_string(),
+                "Gemini 3.1 Pro Medium".to_string(),
+                "Gemini 3.1 Pro High".to_string(),
+                "Gemini 3.1 Flash".to_string(),
+                "Gemini 3.1 Flash Medium".to_string(),
+                "Gemini 3.1 Flash High".to_string(),
+            ];
+            assert_eq!(
+                s.normalize_task_models(&multi_word),
+                vec!["Gemini 3.1 Pro", "Gemini 3.1 Flash"]
+            );
         }
     }
 }

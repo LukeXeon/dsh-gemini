@@ -16,6 +16,8 @@ use super::ui::{self, ids, ChatPane, Row, Selectors, SidebarEntry};
 use super::virtual_display::VirtualDisplayHandle;
 use crate::types::QuotaDetails;
 
+const MAX_MODEL_CYCLE_STEPS: usize = 32;
+
 pub struct Driver {
     pub app_path: Option<PathBuf>,
     pub sel: Option<Selectors>,
@@ -251,6 +253,23 @@ impl Driver {
         .ok_or_else(|| anyhow!("切换到任务模式后没有生效"))
     }
 
+    /// Ensure Gemini is on a clean zero-state composer with Task Mode ("任务") selected.
+    /// Reuses the current zero-state composer when empty; otherwise opens a new chat first.
+    pub fn ensure_zero_state_task_mode(&self) -> Result<()> {
+        if let Ok(p) = self.pane() {
+            if p.stop.is_none() && p.input.is_some() {
+                if matches!(p.mode_task, Some((_, true))) {
+                    return Ok(());
+                }
+                if p.mode_task.is_some() && p.input_value.trim().is_empty() {
+                    return self.ensure_task_mode();
+                }
+            }
+        }
+        self.press_new_chat()?;
+        self.ensure_task_mode()
+    }
+
     pub fn current_model(&self) -> Option<String> {
         self.pane().ok()?.model.map(|(_, m)| m)
     }
@@ -262,7 +281,7 @@ impl Driver {
             return Ok(cur);
         }
         let first = cur.clone();
-        for _ in 0..12 {
+        for _ in 0..MAX_MODEL_CYCLE_STEPS {
             self.press_menu(&sel.menu_next_model)?;
             let prev = cur.clone();
             cur = wait_for(Duration::from_millis(1500), Duration::from_millis(80), || {
@@ -279,13 +298,14 @@ impl Driver {
         bail!("Gemini 里没有名为“{want}”的模型（当前为“{cur}”）")
     }
 
-    /// Cycle through the model list in task mode and return all names (leaves selection unchanged).
+    /// Cycle through the model list in task mode and return canonical base Task Mode model names,
+    /// leaving selection parked on a valid base Task Mode model.
     pub fn list_models(&self) -> Result<Vec<String>> {
         let sel = self.sel()?;
         let first = self.current_model().ok_or_else(|| anyhow!("找不到模型选择器"))?;
-        let mut names = vec![first.clone()];
+        let mut raw = vec![first.clone()];
         let mut cur = first.clone();
-        for _ in 0..12 {
+        for _ in 0..MAX_MODEL_CYCLE_STEPS {
             self.press_menu(&sel.menu_next_model)?;
             let prev = cur.clone();
             cur = match wait_for(Duration::from_millis(1500), Duration::from_millis(80), || {
@@ -297,15 +317,23 @@ impl Driver {
             if cur == first {
                 break;
             }
-            if !names.contains(&cur) {
-                names.push(cur.clone());
+            if !raw.contains(&cur) {
+                raw.push(cur.clone());
             }
         }
-        // Make sure we end on the original model.
-        if cur != first {
-            let _ = self.select_model(&first);
+        let models = sel.normalize_task_models(&raw);
+        let desired = if models.contains(&first) {
+            Some(first.as_str())
+        } else {
+            sel.thinking_variant_base(&first, &models)
+                .or_else(|| models.first().map(String::as_str))
+        };
+        if let Some(want) = desired {
+            if cur != want {
+                let _ = self.select_model(want);
+            }
         }
-        Ok(names)
+        Ok(models)
     }
 
     fn find_paste_menu_item(&self) -> Option<El> {

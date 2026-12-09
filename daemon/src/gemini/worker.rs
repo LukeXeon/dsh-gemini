@@ -20,7 +20,7 @@ use super::virtual_display::VirtualDisplayHandle;
 use crate::types::{
     load_runtime_cache, now_ms, save_runtime_cache, ActiveCardSnapshot, AxSchedulerStatus,
     ChatSummary, ConfirmButtonEvent, DriverPhase, GeminiStatus, QuotaPoolKind, QuotaState,
-    RuntimeCache, SelfTestItem,
+    RuntimeCache, SelfTestItem, RUNTIME_CACHE_SCHEMA_VERSION,
 };
 
 /// Fair viewport time slice per active session when 2+ sessions run concurrently.
@@ -512,6 +512,7 @@ impl Worker {
     }
 
     fn persist_cache(&mut self) {
+        self.cache.schema_version = RUNTIME_CACHE_SCHEMA_VERSION;
         self.cache.version = self.status.version.clone();
         self.cache.ui_language = self.status.ui_language.clone();
         self.cache.models = self.status.models.clone();
@@ -520,6 +521,50 @@ impl Worker {
         self.cache.account_tier = self.status.account_tier.clone();
         self.cache.quota_details = self.status.quota_details.clone();
         save_runtime_cache(&self.cache);
+    }
+
+    fn normalize_observed_task_model(&self, raw_model: &str) -> Option<String> {
+        let trimmed = raw_model.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(sel) = self.d.sel.as_ref() {
+            if sel.is_auto_model(trimmed) {
+                return None;
+            }
+            if self.status.models.iter().any(|m| m == trimmed) {
+                return Some(trimmed.to_string());
+            }
+            if let Some(base) = sel.thinking_variant_base(trimmed, &self.status.models) {
+                return Some(base.to_string());
+            }
+        }
+        Some(trimmed.to_string())
+    }
+
+    fn resolve_requested_task_model(&self, requested: &str) -> Option<String> {
+        let trimmed = requested.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(sel) = self.d.sel.as_ref() {
+            if sel.is_auto_model(trimmed) {
+                log::warn!(
+                    "ignoring non-Task-Mode Auto model request '{trimmed}'; using current Task Mode model"
+                );
+                return None;
+            }
+            if self.status.models.iter().any(|m| m == trimmed) {
+                return Some(trimmed.to_string());
+            }
+            if let Some(base) = sel.thinking_variant_base(trimmed, &self.status.models) {
+                log::warn!(
+                    "normalizing thinking-level model request '{trimmed}' to Task Mode base model '{base}'"
+                );
+                return Some(base.to_string());
+            }
+        }
+        Some(trimmed.to_string())
     }
 
     fn sync_hide_guard(&mut self) {
@@ -711,10 +756,21 @@ impl Worker {
     }
 
     fn cache_matches_current_app(&self) -> bool {
-        !self.cache.models.is_empty()
-            && self.cache.version.is_some()
-            && self.cache.version == self.status.version
-            && self.cache.ui_language == self.status.ui_language
+        if self.cache.schema_version != RUNTIME_CACHE_SCHEMA_VERSION
+            || self.cache.models.is_empty()
+            || self.cache.version.is_none()
+            || self.cache.version != self.status.version
+            || self.cache.ui_language != self.status.ui_language
+        {
+            return false;
+        }
+        if let Some(sel) = self.d.sel.as_ref() {
+            let normalized = sel.normalize_task_models(&self.cache.models);
+            if normalized.is_empty() || normalized != self.cache.models {
+                return false;
+            }
+        }
+        true
     }
 
     fn bootstrap_step(&mut self) {
@@ -803,10 +859,20 @@ impl Worker {
         if !self.models_loaded {
             if self.cache_matches_current_app() && pane.model.is_some() {
                 self.status.models = self.cache.models.clone();
-                self.status.current_model = pane
-                    .model
-                    .map(|(_, m)| m)
-                    .or_else(|| self.cache.current_model.clone());
+                let pane_task_model = matches!(pane.mode_task, Some((_, true)))
+                    .then_some(pane.model.as_ref())
+                    .flatten()
+                    .and_then(|(_, m)| self.normalize_observed_task_model(m))
+                    .filter(|m| self.status.models.contains(m));
+                self.status.current_model = pane_task_model
+                    .or_else(|| {
+                        self.cache
+                            .current_model
+                            .as_deref()
+                            .and_then(|m| self.normalize_observed_task_model(m))
+                            .filter(|m| self.status.models.contains(m))
+                    })
+                    .or_else(|| self.status.models.first().cloned());
                 self.status.task_mode_available = Some(true);
                 self.models_loaded = true;
                 self.last_models_sync = Some(Instant::now());
@@ -838,14 +904,32 @@ impl Worker {
     }
 
     fn load_models(&mut self) -> Result<(), String> {
-        self.d.press_new_chat().map_err(|e| e.to_string())?;
+        let already_empty_zero_state = self
+            .d
+            .pane()
+            .ok()
+            .map(|p| {
+                p.stop.is_none()
+                    && p.input.is_some()
+                    && p.mode_task.is_some()
+                    && (matches!(p.mode_task, Some((_, true))) || p.input_value.trim().is_empty())
+            })
+            .unwrap_or(false);
+        if !already_empty_zero_state {
+            self.d.press_new_chat().map_err(|e| e.to_string())?;
+        }
         if self.d.ensure_task_mode().is_err() {
             return Err("当前 Gemini 账号无法使用任务模式（新对话里没有“任务”选项）。dsh-gemini 依赖任务模式工作。".into());
         }
         self.status.task_mode_available = Some(true);
         let models = self.d.list_models().map_err(|e| e.to_string())?;
-        self.status.current_model = self.d.current_model();
         self.status.models = models;
+        self.status.current_model = self
+            .d
+            .current_model()
+            .and_then(|m| self.normalize_observed_task_model(&m))
+            .filter(|m| self.status.models.contains(m))
+            .or_else(|| self.status.models.first().cloned());
         self.status.models_synced_at_ms = Some(now_ms());
         self.models_loaded = true;
         self.models_dirty = false;
@@ -856,27 +940,6 @@ impl Worker {
     }
 
     fn sync_models_slice(&mut self) -> Result<Vec<String>, String> {
-        let can_cycle_in_place = self
-            .d
-            .pane()
-            .ok()
-            .map(|p| p.stop.is_none() && p.model.is_some())
-            .unwrap_or(false);
-        if can_cycle_in_place {
-            let models = self.d.list_models().map_err(|e| e.to_string())?;
-            if !models.is_empty() {
-                self.status.models = models.clone();
-                self.status.current_model =
-                    self.d.current_model().or(self.status.current_model.take());
-                self.status.models_synced_at_ms = Some(now_ms());
-                self.models_loaded = true;
-                self.models_dirty = false;
-                self.last_models_sync = Some(Instant::now());
-                self.finish_slice("modelSync");
-                self.persist_cache();
-                return Ok(models);
-            }
-        }
         self.load_models().map(|_| self.status.models.clone())
     }
 
@@ -981,6 +1044,10 @@ impl Worker {
 
         let pane_res = self.d.pane();
         let mut login_lost = false;
+        let selected_entry = entries.iter().find(|e| e.selected);
+        let selected_is_watched = selected_entry
+            .map(|e| self.watches.contains_key(&e.chat_id))
+            .unwrap_or(false);
         if let Ok(ref p) = pane_res {
             if p.login_needed {
                 login_lost = true;
@@ -988,17 +1055,27 @@ impl Worker {
             if let Some(ref tier) = p.account_tier {
                 self.status.account_tier = Some(tier.clone());
             }
-            if let Some((_, ref m)) = p.model {
-                if !m.is_empty() && !self.status.models.is_empty() && !self.status.models.contains(m)
-                {
-                    self.models_dirty = true;
+            let is_zero_state_task = matches!(p.mode_task, Some((_, true)));
+            let is_zero_state_ask =
+                matches!(p.mode_ask, Some((_, true))) || matches!(p.mode_task, Some((_, false)));
+            if !is_zero_state_ask {
+                if let Some((_, ref m)) = p.model {
+                    if let Some(norm) = self.normalize_observed_task_model(m) {
+                        if is_zero_state_task {
+                            if !self.status.models.is_empty() && !self.status.models.contains(&norm)
+                            {
+                                self.models_dirty = true;
+                            }
+                            self.status.current_model = Some(norm);
+                        } else if selected_is_watched && self.status.models.contains(&norm) {
+                            self.status.current_model = Some(norm);
+                        }
+                    }
                 }
-                self.status.current_model = Some(m.clone());
             }
             self.status.quota = self.compute_quota_state(p.quota_exhausted, p.quota_low);
 
             if self.watches.is_empty() {
-                let selected_entry = entries.iter().find(|e| e.selected);
                 self.status.active_card = self.d.active_card_from(p).and_then(|c| {
                     let entry = selected_entry?;
                     Some(card_to_snapshot(&entry.chat_id, Some(entry.title.clone()), &c))
@@ -1263,17 +1340,33 @@ impl Worker {
                 self.idle_since = None;
                 self.quota_dirty = true;
                 self.set_phase(DriverPhase::Busy, Some("正在分时调度发送消息…".into()));
-                let effective_model = model
+                let requested_model = model
                     .as_deref()
-                    .or(self.status.current_model.as_deref());
+                    .and_then(|m| self.resolve_requested_task_model(m));
+                let fallback_current = self
+                    .status
+                    .current_model
+                    .as_deref()
+                    .and_then(|m| self.resolve_requested_task_model(m))
+                    .filter(|m| self.status.models.is_empty() || self.status.models.contains(m));
+                let effective_new_task_model = requested_model
+                    .as_deref()
+                    .or(fallback_current.as_deref());
                 let res = match &chat_id {
-                    None => self.d.new_task(&text, &images, effective_model),
+                    None => self.d.new_task(&text, &images, effective_new_task_model),
                     Some(c) => self
                         .d
-                        .send_in_chat(c, &text, &images, model.as_deref())
+                        .send_in_chat(c, &text, &images, requested_model.as_deref())
                         .map(|_| c.clone()),
                 };
-                if let Some(m) = model.or_else(|| self.d.current_model()) {
+                if let Some(m) = requested_model.or_else(|| {
+                    self.d
+                        .current_model()
+                        .and_then(|cur| self.normalize_observed_task_model(&cur))
+                        .filter(|cur| {
+                            self.status.models.is_empty() || self.status.models.contains(cur)
+                        })
+                }) {
                     self.status.current_model = Some(m);
                 }
                 self.park_and_hide_if_needed();
@@ -1425,36 +1518,52 @@ impl Worker {
             Cmd::SelectModel { model, reply } => {
                 let r = if !self.ready {
                     Err(self.not_ready_err())
+                } else if self
+                    .d
+                    .sel
+                    .as_ref()
+                    .map(|s| s.is_auto_model(&model))
+                    .unwrap_or(false)
+                {
+                    Err(format!("任务模式不支持模型选项“{model}”"))
                 } else {
-                    // Time-sliced model selection: works even while other sessions are running in
-                    // the background by switching on a clean zero-state composer slice if needed,
-                    // then letting the next round-robin tick rotate back to active sessions.
-                    let can_switch_here = self
+                    // Time-sliced model selection: always switch on a clean zero-state Task Mode
+                    // composer so `remy_` Task Mode defaults (not Ask Mode defaults) are updated.
+                    let target_model = self
+                        .resolve_requested_task_model(&model)
+                        .unwrap_or_else(|| model.clone());
+                    match self
                         .d
-                        .pane()
-                        .ok()
-                        .map(|p| p.stop.is_none() && p.model.is_some())
-                        .unwrap_or(false);
-                    let ensure_res = if can_switch_here {
-                        Ok(())
-                    } else {
-                        self.d
-                            .press_new_chat()
-                            .and_then(|_| self.d.ensure_task_mode())
-                            .map_err(|e| e.to_string())
-                    };
-                    match ensure_res {
-                        Ok(()) => match self.d.select_model(&model) {
+                        .ensure_zero_state_task_mode()
+                        .map_err(|e| e.to_string())
+                    {
+                        Ok(()) => match self.d.select_model(&target_model) {
                             Ok(chosen) => {
-                                self.status.current_model = Some(chosen.clone());
-                                if !self.status.models.contains(&chosen) {
-                                    self.status.models.push(chosen.clone());
+                                let canonical = self
+                                    .normalize_observed_task_model(&chosen)
+                                    .unwrap_or_else(|| chosen.clone());
+                                self.status.current_model = Some(canonical.clone());
+                                let is_variant = self
+                                    .d
+                                    .sel
+                                    .as_ref()
+                                    .map(|s| {
+                                        s.is_auto_model(&canonical)
+                                            || s.thinking_variant_base(
+                                                &canonical,
+                                                &self.status.models,
+                                            )
+                                            .is_some()
+                                    })
+                                    .unwrap_or(false);
+                                if !is_variant && !self.status.models.contains(&canonical) {
+                                    self.status.models.push(canonical.clone());
                                 }
-                                self.finish_slice(format!("selectModel:{chosen}"));
+                                self.finish_slice(format!("selectModel:{canonical}"));
                                 self.persist_cache();
                                 self.park_and_hide_if_needed();
                                 self.emit_status();
-                                Ok(chosen)
+                                Ok(canonical)
                             }
                             Err(e) => Err(e.to_string()),
                         },
@@ -1805,5 +1914,43 @@ mod tests {
         assert_eq!(pick3, "chat_a");
         assert!(rot3);
         assert_eq!(order.front().map(String::as_str), Some("chat_a"));
+    }
+
+    #[test]
+    fn runtime_cache_schema_upgrade_clears_polluted_pre_v2_models_preserving_quota() {
+        use crate::types::{sanitize_loaded_runtime_cache, QuotaDetails};
+
+        let legacy = RuntimeCache {
+            schema_version: 0,
+            version: Some("1.153.4.1690".into()),
+            ui_language: Some("zh_CN".into()),
+            models: vec![
+                "Carbon".into(),
+                "Carbon 中".into(),
+                "Carbon 高".into(),
+                "自动".into(),
+            ],
+            current_model: Some("自动".into()),
+            models_synced_at_ms: Some(1796780479986),
+            account_tier: Some("Ultra".into()),
+            quota_details: Some(QuotaDetails {
+                pools: vec![],
+                credits_remaining: Some(100),
+                credits_text: Some("剩余点数：100".into()),
+                source_updated_text: None,
+                synced_at_ms: 1796781651555,
+                error: None,
+            }),
+        };
+
+        let sanitized = sanitize_loaded_runtime_cache(legacy);
+        assert!(sanitized.models.is_empty());
+        assert!(sanitized.current_model.is_none());
+        assert!(sanitized.models_synced_at_ms.is_none());
+        assert_eq!(sanitized.account_tier.as_deref(), Some("Ultra"));
+        assert_eq!(
+            sanitized.quota_details.and_then(|q| q.credits_remaining),
+            Some(100)
+        );
     }
 }
