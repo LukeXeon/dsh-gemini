@@ -476,8 +476,8 @@ fn main() {
             // Build macOS menu bar tray icon and menu.
             let show_panel_item = MenuItem::with_id(app, "show_panel", "打开控制面板", true, None::<&str>)?;
             let show_gemini_item = MenuItem::with_id(app, "show_gemini", "显示 Gemini 窗口", true, None::<&str>)?;
-            let hide_gemini_item = MenuItem::with_id(app, "hide_gemini", "收回到虚拟显示器", true, None::<&str>)?;
-            let restart_item = MenuItem::with_id(app, "restart_gemini", "重启 Gemini.app", true, None::<&str>)?;
+            let hide_gemini_item = MenuItem::with_id(app, "hide_gemini", "隐藏 Gemini 到后台", true, None::<&str>)?;
+            let restart_item = MenuItem::with_id(app, "restart_gemini", "重启 Gemini", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 DSH Gemini", true, None::<&str>)?;
 
@@ -498,7 +498,7 @@ fn main() {
             let tray_state = app_state.clone();
             let _tray = TrayIconBuilder::with_id("dsh-gemini-tray")
                 .icon_templated(tray_icon)
-                .tooltip("DSH Gemini 守护进程")
+                .tooltip("DSH Gemini")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {

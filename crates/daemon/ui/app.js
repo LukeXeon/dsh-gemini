@@ -45,12 +45,14 @@ document.getElementById('bannerSlot').addEventListener('click', (e) => {
   if (act === 'open-ax') {
     void runAction(() => invoke('open_accessibility'), '已打开辅助功能设置');
   } else if (act === 'show-login') {
-    void runAction(() => invoke('set_window', { show: true }), '已调出 Gemini 窗口');
+    void runAction(() => invoke('set_window', { show: true }), '已显示 Gemini 窗口');
   } else if (act === 'finish-login') {
     void runAction(async () => {
       await invoke('set_window', { show: false });
       await invoke('restart_gemini');
-    }, '已收回虚拟屏并重连 Gemini…');
+    }, '已隐藏到后台并重新连接 Gemini…');
+  } else if (act === 'repair-mcp') {
+    void runAction(() => invoke('repair_mcp_config'), '已修复本地连接配置');
   }
 });
 
@@ -84,7 +86,7 @@ document.getElementById('activeCardSlot').addEventListener('click', async (e) =>
   try {
     await runAction(
       () => invoke('press_card', { chatId, cardKey, buttonId }),
-      '已在后台确认卡片操作',
+      '已确认操作',
     );
   } finally {
     pressingCard = null;
@@ -97,11 +99,11 @@ document.getElementById('chatList').addEventListener('click', async (e) => {
   if (stopBtn) {
     const cid = stopBtn.getAttribute('data-stop-chat');
     if (!cid || busyChats.has(cid)) return;
-    const chatLabel = (lastStatus?.chats || []).find((c) => c.chatId === cid)?.title || cid;
+    const chatLabel = (lastStatus?.chats || []).find((c) => c.chatId === cid)?.title || '当前对话';
     busyChats.set(cid, 'stopping');
     if (lastStatus) renderSessionsTopic(lastStatus);
     try {
-      await runAction(() => invoke('stop_chat', { chatId: cid }), `已停止会话「${chatLabel}」`);
+      await runAction(() => invoke('stop_chat', { chatId: cid }), `已停止「${chatLabel}」`);
     } finally {
       busyChats.delete(cid);
       if (lastStatus) renderSessionsTopic(lastStatus);
@@ -112,11 +114,11 @@ document.getElementById('chatList').addEventListener('click', async (e) => {
   if (delBtn) {
     const cid = delBtn.getAttribute('data-del-chat');
     if (!cid || busyChats.has(cid)) return;
-    const chatLabel = (lastStatus?.chats || []).find((c) => c.chatId === cid)?.title || cid;
+    const chatLabel = (lastStatus?.chats || []).find((c) => c.chatId === cid)?.title || '当前对话';
     busyChats.set(cid, 'deleting');
     if (lastStatus) renderSessionsTopic(lastStatus);
     try {
-      await runAction(() => invoke('delete_chat', { chatId: cid }), `已删除会话「${chatLabel}」`);
+      await runAction(() => invoke('delete_chat', { chatId: cid }), `已删除「${chatLabel}」`);
     } finally {
       busyChats.delete(cid);
       if (lastStatus) renderSessionsTopic(lastStatus);
@@ -124,37 +126,43 @@ document.getElementById('chatList').addEventListener('click', async (e) => {
   }
 });
 
-document.getElementById('btnResetTokens').addEventListener('click', (ev) => { const btnEl = ev.currentTarget;
-  void runAction(() => invoke('reset_token_usage'), '已重置本地 Token 累计统计', btnEl);
+document.getElementById('btnResetTokens').addEventListener('click', (ev) => {
+  const btnEl = ev.currentTarget;
+  void runAction(() => invoke('reset_token_usage'), '已清空用量统计', btnEl);
 });
 
-document.getElementById('btnCleanupChats').addEventListener('click', (ev) => { const btnEl = ev.currentTarget;
+document.getElementById('btnCleanupChats').addEventListener('click', (ev) => {
+  const btnEl = ev.currentTarget;
   void runAction(
     () => invoke('cleanup_chats'),
-    (cnt) => cnt > 0 ? `已清理 ${cnt} 个非活跃会话` : '没有需要清理的非活跃会话',
+    (cnt) => (cnt > 0 ? `已清理 ${cnt} 条历史记录` : '没有需要清理的历史记录'),
     btnEl,
   );
 });
 
-document.getElementById('btnRepairMcp').addEventListener('click', (ev) => { const btnEl = ev.currentTarget;
-  void runAction(() => invoke('repair_mcp_config'), '已修复 MCP 注册配置', btnEl);
+document.getElementById('btnRepairMcp').addEventListener('click', (ev) => {
+  const btnEl = ev.currentTarget;
+  void runAction(() => invoke('repair_mcp_config'), '已修复本地连接配置', btnEl);
 });
 
-document.getElementById('btnRestartGemini').addEventListener('click', (ev) => { const btnEl = ev.currentTarget;
-  void runAction(() => invoke('restart_gemini'), '已触发 Gemini.app 重启', btnEl);
+document.getElementById('btnRestartGemini').addEventListener('click', (ev) => {
+  const btnEl = ev.currentTarget;
+  void runAction(() => invoke('restart_gemini'), '正在重启 Gemini…', btnEl);
 });
 
-document.getElementById('btnToggleWindow').addEventListener('click', (ev) => { const btnEl = ev.currentTarget;
+document.getElementById('btnToggleWindow').addEventListener('click', (ev) => {
+  const btnEl = ev.currentTarget;
   const next = !Boolean(lastStatus?.showWindow);
   void runAction(
     () => invoke('set_window', { show: next }),
-    next ? '已临时调出 Gemini 窗口到主屏' : '已将 Gemini 窗口收回至虚拟显示器',
+    next ? '已显示 Gemini 窗口' : '已将 Gemini 隐藏回后台',
     btnEl,
   );
 });
 
-document.getElementById('btnOpenAx').addEventListener('click', (ev) => { const btnEl = ev.currentTarget;
-  void runAction(() => invoke('open_accessibility'), '已打开系统辅助功能设置', btnEl);
+document.getElementById('btnOpenAx').addEventListener('click', (ev) => {
+  const btnEl = ev.currentTarget;
+  void runAction(() => invoke('open_accessibility'), '已打开辅助功能设置', btnEl);
 });
 
 void poll();

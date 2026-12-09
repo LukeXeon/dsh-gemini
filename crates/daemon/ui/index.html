@@ -13,7 +13,7 @@
         <div class="brand-icon">✦</div>
         <div>
           <div class="brand-title">DSH Gemini</div>
-          <div class="brand-sub">XPC 守护进程</div>
+          <div class="brand-sub">Gemini 桌面助手</div>
         </div>
       </div>
 
@@ -22,32 +22,27 @@
         <span id="sidebarPhase">连接中…</span>
       </div>
 
-      <div class="nav-section-label">控制面板</div>
+      <div class="nav-section-label">功能</div>
       <nav class="nav">
         <button class="nav-btn active" data-view="quota" type="button">
           <span class="nav-label">额度与用量</span>
           <span class="nav-badge" id="badgeQuota">--</span>
         </button>
         <button class="nav-btn" data-view="models" type="button">
-          <span class="nav-label">模型与路由</span>
+          <span class="nav-label">默认模型</span>
           <span class="nav-badge" id="badgeModels">--</span>
         </button>
         <button class="nav-btn" data-view="sessions" type="button">
-          <span class="nav-label">会话与任务</span>
+          <span class="nav-label">会话管理</span>
           <span class="nav-badge" id="badgeSessions">0</span>
         </button>
-        <button class="nav-btn" data-view="mcp" type="button">
-          <span class="nav-label">MCP 桥接</span>
-          <span class="nav-badge" id="badgeMcp">--</span>
-        </button>
-        <button class="nav-btn" data-view="runtime" type="button">
-          <span class="nav-label">运行时与状态</span>
-          <span class="nav-badge" id="badgeRuntime">--</span>
+        <button class="nav-btn" data-view="settings" type="button">
+          <span class="nav-label">设置与状态</span>
+          <span class="nav-badge" id="badgeSettings">--</span>
         </button>
       </nav>
 
       <div class="sidebar-foot">
-        <div id="footEndpoint">XPC io.dsh.gemini-daemon.xpc</div>
         <div id="footGemini">Gemini: --</div>
       </div>
     </aside>
@@ -56,9 +51,9 @@
       <header class="topbar" data-drag-area>
         <div class="topbar-left">
           <div class="topbar-title" id="topbarTitle">额度与用量</div>
-          <div class="topbar-sub" id="topbarSub">5 小时额度、周额度实时进度条与本地 Token 统计</div>
+          <div class="topbar-sub" id="topbarSub">查看 Gemini 剩余额度与近期使用情况</div>
         </div>
-        <div class="sync-indicator" id="topbarSync">后台分时自动同步</div>
+        <div class="sync-indicator" id="topbarSync">自动同步中</div>
       </header>
 
       <div class="content">
@@ -69,8 +64,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">Gemini 官方配额余额</div>
-                <div class="card-sub" id="quotaSyncDesc">在虚拟显示器上后台读取，不抢焦点</div>
+                <div class="card-title">Gemini 使用额度</div>
+                <div class="card-sub" id="quotaSyncDesc">空闲时自动更新</div>
               </div>
               <div class="card-head-badges">
                 <span class="pill info is-hidden" id="tierPill">Pro</span>
@@ -78,7 +73,7 @@
               </div>
             </div>
             <div id="quotaPoolsBox">
-              <div class="empty">空闲时会自动读取 5 小时额度与周额度…</div>
+              <div class="empty">正在获取剩余额度…</div>
             </div>
             <div id="creditsBox"></div>
           </div>
@@ -86,29 +81,29 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">DSH 本地会话 Token 计量</div>
-                <div class="card-sub" id="tokEngine">ai-tokenizer (gemini-3-pro)</div>
+                <div class="card-title">近期用量统计</div>
+                <div class="card-sub">本地估算的对话内容与上下文复用统计</div>
               </div>
-              <button class="btn btn-sm" id="btnResetTokens" type="button">重置累计计数</button>
+              <button class="btn btn-sm" id="btnResetTokens" type="button">清空统计</button>
             </div>
             <div class="metric-grid">
               <div class="metric-tile" id="tileTokIn">
-                <div class="metric-label">累计新输入</div>
+                <div class="metric-label">发送内容</div>
                 <div class="metric-val" id="tokIn">0</div>
                 <div class="metric-sub" id="tokLastIn">最近一轮: --</div>
               </div>
               <div class="metric-tile" id="tileTokCache">
-                <div class="metric-label">上下文缓存复用</div>
+                <div class="metric-label">已复用上下文</div>
                 <div class="metric-val" id="tokCache">0</div>
-                <div class="metric-sub">增量对话免重传</div>
+                <div class="metric-sub">减少重复消耗</div>
               </div>
               <div class="metric-tile" id="tileTokOut">
-                <div class="metric-label">累计输出</div>
+                <div class="metric-label">回复内容</div>
                 <div class="metric-val" id="tokOut">0</div>
                 <div class="metric-sub" id="tokReason">含思考: 0</div>
               </div>
               <div class="metric-tile" id="tileTokTotal">
-                <div class="metric-label">累计总计</div>
+                <div class="metric-label">累计总量</div>
                 <div class="metric-val" id="tokTotal">0</div>
                 <div class="metric-sub" id="tokTurns">已完成 0 轮</div>
               </div>
@@ -116,181 +111,123 @@
           </div>
         </section>
 
-        <!-- Topic 2: Models & Routing -->
+        <!-- Topic 2: Default Model -->
         <section class="view" id="view-models">
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">任务模式默认模型</div>
-                <div class="card-sub" id="modelsSyncDesc">模型目录在后台自动感知并持久化缓存，点击任意模型即可分时切换默认路由</div>
+                <div class="card-title">选择默认模型</div>
+                <div class="card-sub" id="modelsSyncDesc">点击下方模型即可切换，新建对话将自动使用所选模型</div>
               </div>
               <span class="pill info" id="currentModelPill">--</span>
             </div>
             <div class="model-grid" id="modelGrid">
-              <div class="empty">正在自动同步可用模型目录…</div>
+              <div class="empty">正在获取可用模型…</div>
             </div>
           </div>
+        </section>
+
+        <!-- Topic 3: Sessions -->
+        <section class="view" id="view-sessions">
+          <div id="activeCardSlot"></div>
+          <div id="activeSessionsSlot"></div>
 
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">路由策略与目录热同步</div>
-                <div class="card-sub">仅暴露支持本地工具调用的任务模式（Task Mode）模型，自动过滤无关配置项</div>
+                <div class="card-title">对话记录</div>
+                <div class="card-sub" id="chatsSummaryDesc">管理进行中的对话或清理历史记录</div>
               </div>
+              <button class="btn btn-danger btn-sm" id="btnCleanupChats" type="button" disabled>清理历史记录</button>
+            </div>
+            <div class="list" id="chatList">
+              <div class="empty">暂无对话记录</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Topic 4: Settings & Status -->
+        <section class="view" id="view-settings">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">运行状态与窗口控制</div>
+                <div class="card-sub">Gemini 默认在后台静默运行，需要登录或切换账号时可随时调出窗口</div>
+              </div>
+              <span class="pill neutral" id="healthSummaryPill">检查中</span>
             </div>
             <div class="metric-grid cols-3">
               <div class="metric-tile">
-                <div class="metric-label">当前默认模型</div>
-                <div class="metric-val" id="routeCurModel">--</div>
-                <div class="metric-sub">新建会话默认使用</div>
-              </div>
-              <div class="metric-tile">
-                <div class="metric-label">已识别任务模型</div>
-                <div class="metric-val" id="routeModelCount">0</div>
-                <div class="metric-sub" id="routeSyncAge">后台自动同步</div>
-              </div>
-              <div class="metric-tile">
-                <div class="metric-label">DSH 模型目录同步</div>
-                <div class="metric-val">自动热更新</div>
-                <div class="metric-sub">变更即推送至 DSH</div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Topic 3: Sessions & Tasks -->
-        <section class="view" id="view-sessions">
-          <div id="activeCardSlot"></div>
-          <div id="schedulerRingSlot"></div>
-
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">Gemini 侧栏会话</div>
-                <div class="card-sub" id="chatsSummaryDesc">后台自动同步侧栏会话状态，可直接停止进行中的任务或批量清理历史会话</div>
-              </div>
-              <button class="btn btn-danger btn-sm" id="btnCleanupChats" type="button" disabled>清理非活跃会话</button>
-            </div>
-            <div class="list" id="chatList">
-              <div class="empty">暂无侧栏会话</div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Topic 4: MCP Bridge -->
-        <section class="view" id="view-mcp">
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">DSH MCP 桥接链路</div>
-                <div class="card-sub" id="mcpEndpointSub">等待 DSH 插件上报桥接地址…</div>
-              </div>
-              <div class="card-head-badges">
-                <button class="btn btn-warn btn-sm is-hidden" id="btnRepairMcp" type="button">修复 MCP 注册</button>
-                <span class="pill neutral" id="mcpConnPill">待连接</span>
-              </div>
-            </div>
-            <div class="metric-grid">
-              <div class="metric-tile">
-                <div class="metric-label">配置注册状态</div>
-                <div class="metric-val" id="mcpRegVal">--</div>
-                <div class="metric-sub" id="mcpServerNameSub">mcp_config.json</div>
-              </div>
-              <div class="metric-tile">
-                <div class="metric-label">暴露 DSH 工具</div>
-                <div class="metric-val" id="mcpToolsCount">0</div>
-                <div class="metric-sub" id="mcpLastList">等待拉取列表</div>
-              </div>
-              <div class="metric-tile">
-                <div class="metric-label">累计工具调用</div>
-                <div class="metric-val" id="mcpTotalCalls">0</div>
-                <div class="metric-sub">按 _dsh_sid 并发路由</div>
-              </div>
-              <div class="metric-tile">
-                <div class="metric-label">调用异常计数</div>
-                <div class="metric-val" id="mcpFailedCalls">0</div>
-                <div class="metric-sub" id="mcpSuccessRate">成功率 --</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">已挂载 DSH 本地编码工具</div>
-                <div class="card-sub">每个工具均强制绑定 _dsh_sid 会话标识，支持多会话并发调用互不串台</div>
-              </div>
-            </div>
-            <div class="chips" id="mcpToolChips">
-              <span class="card-sub">等待 DSH 上报工具目录…</span>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">最近工具调用流水</div>
-                <div class="card-sub">实时记录参数摘要与执行耗时（可直接选中文本复制）</div>
-              </div>
-            </div>
-            <div class="list" id="toolCallList">
-              <div class="empty">暂无工具调用记录</div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Topic 5: Runtime & Status -->
-        <section class="view" id="view-runtime">
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">任务调度与进程控制</div>
-                <div class="card-sub">发送消息、读取回复、刷新额度和清理会话轮流操作同一个 Gemini，不抢焦点</div>
-              </div>
-              <span class="pill info" id="schedModePill">每个会话轮流 950ms</span>
-            </div>
-            <div class="metric-grid">
-              <div class="metric-tile">
-                <div class="metric-label">守护进程状态</div>
+                <div class="metric-label">连接状态</div>
                 <div class="metric-val" id="rtPhase">--</div>
                 <div class="metric-sub" id="rtPhaseSub">--</div>
               </div>
               <div class="metric-tile">
-                <div class="metric-label">并发轮转会话</div>
-                <div class="metric-val" id="rtActiveSessions">0</div>
-                <div class="metric-sub" id="rtSliceInfo">已完成 0 步</div>
-              </div>
-              <div class="metric-tile">
-                <div class="metric-label">虚拟显示器隔离</div>
-                <div class="metric-val" id="rtVdPos">--</div>
-                <div class="metric-sub" id="rtVdMode">零焦点抢占守护中</div>
+                <div class="metric-label">Gemini 窗口</div>
+                <div class="metric-val" id="rtWinPos">--</div>
+                <div class="metric-sub" id="rtWinMode">--</div>
               </div>
               <div class="metric-tile">
                 <div class="metric-label">Gemini 客户端</div>
                 <div class="metric-val" id="rtVersion">--</div>
-                <div class="metric-sub" id="rtLang">任务模式 --</div>
+                <div class="metric-sub" id="rtClientSub">--</div>
               </div>
             </div>
 
             <div class="actions-row">
-              <button class="btn" id="btnRestartGemini" type="button">重启 Gemini.app</button>
-              <button class="btn" id="btnToggleWindow" type="button">临时调出到主屏（登录/换号）</button>
-              <button class="btn" id="btnOpenAx" type="button">辅助功能权限设置</button>
+              <button class="btn" id="btnToggleWindow" type="button">显示 Gemini 窗口</button>
+              <button class="btn" id="btnRestartGemini" type="button">重启 Gemini</button>
+              <button class="btn" id="btnOpenAx" type="button">辅助功能权限</button>
+              <button class="btn btn-warn is-hidden" id="btnRepairMcp" type="button">修复本地连接</button>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <div class="card-title">端到端链路实时健康度</div>
-                <div class="card-sub" id="healthSyncDesc">后台自动持续巡检，无需手动触发自检</div>
+          <div id="issuesCardSlot"></div>
+
+          <details class="advanced-box">
+            <summary class="advanced-summary">
+              <span>高级诊断与工具记录</span>
+              <span class="advanced-hint" id="advancedHint">展开查看</span>
+            </summary>
+            <div class="advanced-body">
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">系统检查项</div>
+                    <div class="card-sub" id="healthSyncDesc">后台自动巡检</div>
+                  </div>
+                </div>
+                <div class="health-grid" id="healthGrid">
+                  <div class="empty">正在检查…</div>
+                </div>
               </div>
-              <span class="pill neutral" id="healthSummaryPill">--</span>
+
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">本地工具连接</div>
+                    <div class="card-sub" id="mcpSummarySub">等待连接…</div>
+                  </div>
+                  <span class="pill neutral" id="mcpConnPill">待连接</span>
+                </div>
+                <div class="chips" id="mcpToolChips">
+                  <span class="card-sub">暂无已加载工具</span>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">最近工具调用记录</div>
+                    <div class="card-sub">按时间倒序展示最近 20 条记录</div>
+                  </div>
+                </div>
+                <div class="list" id="toolCallList">
+                  <div class="empty">暂无调用记录</div>
+                </div>
+              </div>
             </div>
-            <div class="health-grid" id="healthGrid">
-              <div class="empty">正在进行首次巡检…</div>
-            </div>
-          </div>
+          </details>
         </section>
       </div>
     </main>
