@@ -75,12 +75,15 @@ DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff �
 
 # 2. 编译 DSH Cordis 插件
 cd plugin && pnpm build
+
+# 3. 以组合包形式把插件链接进 DSH 的 web profile（只需一次，start.sh 发现未安装时会自动执行）
+dsh plugin --profile web add "link:$PWD"
 ```
 
 ## 运行与常用命令
 
 ```bash
-# 一键启动 DSH Gemini.app + dsh web（自动加载 cordis.patch.yml）
+# 一键启动 DSH Gemini.app + dsh web（插件组合包未安装时先链接进 web profile）
 ./scripts/start.sh
 ```
 

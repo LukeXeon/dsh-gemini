@@ -5,12 +5,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PATH="${DSH_GEMINI_APP_DIR:-$HOME/Applications}/DSH Gemini.app"
-PROFILE_PATCH_FILE="${DSH_PROFILE_DIR:-$HOME/.dsh/profiles/web}/cordis.patch.yml"
-PATCH_FILE="${DSH_GEMINI_PATCH_FILE:-$ROOT/plugin/cordis.patch.yml}"
-if [[ -z "${DSH_GEMINI_PATCH_FILE:-}" && -f "$PROFILE_PATCH_FILE" ]] && grep -Eq 'id:[[:space:]]*["'\'']?dsh-gemini["'\'']?' "$PROFILE_PATCH_FILE" 2>/dev/null; then
-  # Profile patch already mounts dsh-gemini; avoid double-inserting the same plugin ID.
-  PATCH_FILE=""
-fi
 DSH_LOG="/tmp/dsh-gemini-web.log"
 RESTART_LOG="/tmp/dsh-gemini-restart.log"
 
@@ -95,20 +89,18 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
     nvm use 24 >/dev/null 2>&1 || true
   fi
 
-  PATCH_ARGS=()
-  if [[ -n "$4" ]]; then
-    PATCH_ARGS=(--patch "$4")
-  fi
-
   cd "$6"
-  echo "[dsh-gemini-restart] starting dsh web in $6 (${PATCH_ARGS[*]:-profile-patch}) -> $5"
   if command -v pnpm >/dev/null 2>&1 && [[ -f package.json ]]; then
-    exec pnpm dsh web "${PATCH_ARGS[@]}" --no-open </dev/null >"$5" 2>&1
+    DSH=(pnpm dsh)
   elif command -v dsh >/dev/null 2>&1; then
-    exec dsh web "${PATCH_ARGS[@]}" --no-open </dev/null >"$5" 2>&1
+    DSH=(dsh)
   else
-    exec npx --yes @deepseek-ai/dsh web "${PATCH_ARGS[@]}" --no-open </dev/null >"$5" 2>&1
+    DSH=(npx --yes @deepseek-ai/dsh)
   fi
-' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$PATCH_FILE" "$DSH_LOG" "$DSH_CWD" "$DELAY_SECS" &
+  # Link the bundle while dsh web is down so a live profile reload never sees it twice.
+  "$4" "${DSH[@]}" || echo "[dsh-gemini-restart] linking the plugin bundle failed; dsh web starts without it"
+  echo "[dsh-gemini-restart] starting dsh web in $6 -> $5"
+  exec "${DSH[@]}" web --no-open </dev/null >"$5" 2>&1
+' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$ROOT/scripts/ensure-bundle.sh" "$DSH_LOG" "$DSH_CWD" "$DELAY_SECS" &
 
 echo "已安排在 ${DELAY_SECS} 秒后接力重启 DSH Gemini.app 与 DSH Web UI（cwd: ${DSH_CWD}，接力日志：${RESTART_LOG}，服务日志：${DSH_LOG}），刷新浏览器即可接续当前会话。"

@@ -12,6 +12,7 @@
       "import": "./dist/index.js"
     },
     "./client": "./client.js",
+    "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },

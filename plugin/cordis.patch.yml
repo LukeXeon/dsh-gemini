@@ -1,8 +1,8 @@
-# Pass directly via `dsh web --patch ./plugin/cordis.patch.yml` or install `plugin/` as a DSH bundle.
-# Relative plugin paths are resolved beside this patch file; MCP & daemon tokens are managed in ~/.dsh-gemini/*.token (0600).
+# Bundle layer applied when a DSH profile lists @dsh-gemini/plugin (`dsh plugin --profile web add link:<checkout>/plugin`).
+# MCP & daemon tokens are managed in ~/.dsh-gemini/*.token (0600).
 - insert:
     - id: dsh-gemini
-      name: './dist/index.js'
+      name: '@dsh-gemini/plugin'
       config:
         daemonUrl: 'http://127.0.0.1:41936'
         provider: 'gemini-desktop'
