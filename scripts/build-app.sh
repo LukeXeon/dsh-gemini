@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Build and package the standalone macOS Tauri app bundle (`~/Applications/DSH Gemini.app`)
+# Build and package the standalone macOS Tauri app bundle (`/Applications/DSH Gemini.app`)
 # with a stable CFBundleIdentifier and code signature so macOS TCC Accessibility grants persist.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_DIR="${DSH_GEMINI_APP_DIR:-$HOME/Applications}"
+APP_DIR="${DSH_GEMINI_APP_DIR:-/Applications}"
 APP_NAME="DSH Gemini.app"
 APP_PATH="$APP_DIR/$APP_NAME"
+LEGACY_APP_PATH="$HOME/Applications/$APP_NAME"
 BUNDLE_ID="io.dsh.gemini-daemon"
+
+if [[ ! -w "$APP_DIR" ]]; then
+  echo "[dsh-gemini] 错误：没有 $APP_DIR 的写权限。请用管理员账户运行，或设置 DSH_GEMINI_APP_DIR=\"\$HOME/Applications\" 装到用户目录。" >&2
+  exit 1
+fi
+
 BIN_SRC="$ROOT/daemon/target/release/dsh-gemini-daemon"
 ICON_SRC="$ROOT/daemon/icons/icon.icns"
 
@@ -82,6 +89,14 @@ else
   echo "[dsh-gemini] Signing $APP_PATH with ad-hoc signature (bundle id: $BUNDLE_ID)"
   echo "[dsh-gemini] Tip: create a self-signed Code Signing cert named 'DSH Gemini Local Dev' in Keychain Access to keep TCC grants permanently across rebuilds."
   codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_PATH"
+fi
+
+# Builds before the move to /Applications went to ~/Applications. Remove that copy so the plugin's
+# auto-launch and LaunchServices only see one bundle with this identifier.
+if [[ "$LEGACY_APP_PATH" != "$APP_PATH" && -d "$LEGACY_APP_PATH" ]] \
+  && [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$LEGACY_APP_PATH/Contents/Info.plist" 2>/dev/null || true)" == "$BUNDLE_ID" ]]; then
+  echo "[dsh-gemini] Removing the old build at $LEGACY_APP_PATH"
+  rm -rf "$LEGACY_APP_PATH"
 fi
 
 echo "[dsh-gemini] Built standalone app: $APP_PATH"

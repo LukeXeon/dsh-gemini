@@ -49,9 +49,10 @@ function resolveCandidateTargets(configuredAppPath?: string): Array<{ kind: 'app
   // 1. Explicit user-configured .app path
   add('app', configuredAppPath)
 
-  // 2. Standard installed macOS .app bundle locations (independent TCC identity)
-  add('app', join(homedir(), 'Applications', 'DSH Gemini.app'))
+  // 2. Standard installed macOS .app bundle locations (independent TCC identity);
+  //    build-app.sh installs to /Applications unless DSH_GEMINI_APP_DIR points elsewhere.
   add('app', '/Applications/DSH Gemini.app')
+  add('app', join(homedir(), 'Applications', 'DSH Gemini.app'))
 
   // 3. Repo-local build outputs (resolved relative to plugin/dist/daemon-launcher.js)
   try {

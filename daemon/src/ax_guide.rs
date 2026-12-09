@@ -74,13 +74,13 @@ pub fn app_bundle_path() -> PathBuf {
     if bundle_path.ends_with(".app") && p.exists() {
         return p;
     }
-    let home_app = crate::types::home_dir().join("Applications/DSH Gemini.app");
-    if home_app.exists() {
-        return home_app;
-    }
     let sys_app = PathBuf::from("/Applications/DSH Gemini.app");
     if sys_app.exists() {
         return sys_app;
+    }
+    let home_app = crate::types::home_dir().join("Applications/DSH Gemini.app");
+    if home_app.exists() {
+        return home_app;
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {

@@ -70,7 +70,7 @@ DeepSeek Harness (Web/Desktop UI · Session Log v4 · 沙箱 · 审批 · Diff �
 要求：macOS 14+、已登录的 Gemini 桌面版（支持任务模式）、Rust 1.85+、Node.js >= 24.9.0（推荐 `nvm install 24 && nvm use 24`）。
 
 ```bash
-# 1. 构建并签名独立的 macOS 菜单栏应用（~/Applications/DSH Gemini.app）
+# 1. 构建并签名独立的 macOS 菜单栏应用（/Applications/DSH Gemini.app；没有写权限时可设 DSH_GEMINI_APP_DIR="$HOME/Applications"）
 ./scripts/build-app.sh
 
 # 2. 编译 DSH Cordis 插件

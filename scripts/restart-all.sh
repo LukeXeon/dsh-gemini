@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_PATH="${DSH_GEMINI_APP_DIR:-$HOME/Applications}/DSH Gemini.app"
+APP_PATH="${DSH_GEMINI_APP_DIR:-/Applications}/DSH Gemini.app"
 DSH_LOG="/tmp/dsh-gemini-web.log"
 RESTART_LOG="/tmp/dsh-gemini-restart.log"
 
