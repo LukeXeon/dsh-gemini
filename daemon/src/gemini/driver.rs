@@ -166,6 +166,7 @@ impl Driver {
     }
 
     pub fn press_menu(&self, title: &str) -> Result<()> {
+        let _focus = app::FocusPreserver::capture_guarded();
         let item = self
             .menu_items()
             .into_iter()
@@ -188,14 +189,29 @@ impl Driver {
         Ok(ui::parse_pane(sel, &t))
     }
 
+    /// Locate the sidebar `AXOutline` and snapshot its conversation rows while pruning `AXTable`
+    /// so long chat transcripts never exhaust the shallow search budget.
+    fn sidebar_outline_tree(&self) -> Option<(El, El, Tree)> {
+        let w = self.main_window()?;
+        let mut budget = 800;
+        let shallow = w.tree(
+            10,
+            &mut budget,
+            &|n| n.role == "AXOutline" || n.role == "AXTable" || n.role == "AXRow",
+        );
+        let outline = shallow.find(&|n| n.role == "AXOutline")?.el.clone();
+        let mut full_budget = 4800;
+        let full = outline.tree(8, &mut full_budget, &|_| false);
+        Some((w, outline, full))
+    }
+
     pub fn sidebar(&self) -> Vec<SidebarEntry> {
-        let (Some(sel), Some(w)) = (self.sel.as_ref(), self.main_window()) else { return vec![] };
-        // Locate the outline without descending into the chat pane.
-        let mut budget = 400;
-        let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
-        let Some(outline) = shallow.find(&|n| n.role == "AXOutline") else { return vec![] };
-        let mut budget = 3200;
-        let full = outline.el.tree(6, &mut budget, &|_| false);
+        let Some(sel) = self.sel.as_ref() else {
+            return vec![];
+        };
+        let Some((_, _, full)) = self.sidebar_outline_tree() else {
+            return vec![];
+        };
         ui::parse_sidebar(sel, &full)
     }
 
@@ -221,6 +237,7 @@ impl Driver {
     }
 
     pub fn press_new_chat(&self) -> Result<()> {
+        let _focus = app::FocusPreserver::capture_guarded();
         let sel = self.sel()?;
         let prev_selected = self.selected_chat();
         // Prefer the sidebar button (works while hidden); fall back to the File menu.
@@ -242,6 +259,7 @@ impl Driver {
     }
 
     pub fn ensure_task_mode(&self) -> Result<()> {
+        let _focus = app::FocusPreserver::capture_guarded();
         let pane = self.pane()?;
         let (btn, selected) = pane.mode_task.ok_or_else(|| anyhow!("找不到“任务”模式按钮，当前账号可能无法使用任务模式"))?;
         if selected {
@@ -276,6 +294,7 @@ impl Driver {
     }
 
     pub fn select_model(&self, want: &str) -> Result<String> {
+        let _focus = app::FocusPreserver::capture_guarded();
         let sel = self.sel()?;
         let mut cur = self.current_model().ok_or_else(|| anyhow!("找不到模型选择器"))?;
         if cur == want {
@@ -302,6 +321,7 @@ impl Driver {
     /// Cycle through the model list in task mode and return canonical base Task Mode model names,
     /// leaving selection parked on a valid base Task Mode model.
     pub fn list_models(&self) -> Result<Vec<String>> {
+        let _focus = app::FocusPreserver::capture_guarded();
         let sel = self.sel()?;
         let first = self.current_model().ok_or_else(|| anyhow!("找不到模型选择器"))?;
         let mut raw = vec![first.clone()];
@@ -367,6 +387,7 @@ impl Driver {
         if images.is_empty() {
             return;
         }
+        let focus = app::FocusPreserver::capture_guarded();
         let Some(paste_item) = self.find_paste_menu_item() else {
             log::warn!("找不到 Gemini 的“粘贴”菜单项，跳过图片粘贴");
             return;
@@ -407,11 +428,13 @@ impl Driver {
             pb.setData_forType(Some(&ns_data), &ns_type);
             expected_change_count = pb.changeCount();
             let _ = input.set_bool("AXFocused", true);
+            focus.restore_if_stolen();
             sleep_ms(60);
             if let Err(e) = paste_item.press() {
                 log::warn!("粘贴图片到 Gemini 失败（AX 错误 {e}）：{}", path.display());
             } else {
-                sleep_ms(350);
+                focus.restore_settled(Duration::from_millis(60));
+                sleep_ms(290);
             }
         }
 
@@ -444,6 +467,7 @@ impl Driver {
     /// Clicks `stop_button` directly on the currently displayed chat pane if present.
     /// Used when a newly submitted turn is cancelled before its sidebar `chat_id` is even known.
     pub fn stop_current_pane(&self) -> bool {
+        let _focus = app::FocusPreserver::capture_guarded();
         if let Ok(p) = self.pane() {
             if let Some(b) = p.stop {
                 return b.press().is_ok();
@@ -467,7 +491,7 @@ impl Driver {
         if cancel.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let _focus = app::FocusPreserver::capture(true);
+        let focus = app::FocusPreserver::capture_guarded();
         // Allow up to 600ms for SwiftUI to unmount `stop_button` after switching from another active session.
         let pane = wait_for(Duration::from_millis(600), Duration::from_millis(80), || {
             if cancel.load(Ordering::Acquire) {
@@ -495,6 +519,7 @@ impl Driver {
         // nudges foreground focus; fall back to `AXFocused` only if direct `AXValue` assignment needs it.
         if input.set_str("AXValue", text).is_err() {
             let _ = input.set_bool("AXFocused", true);
+            focus.restore_if_stolen();
             input.set_str("AXValue", text).map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
         }
         if cancel.load(Ordering::Acquire) {
@@ -509,12 +534,14 @@ impl Driver {
             (cur_norm == want || (!want.is_empty() && !cur_norm.is_empty() && cur_norm.chars().count() >= min_chars))
                 .then_some(())
         };
-        if wait_for(Duration::from_millis(300), Duration::from_millis(50), matches_want).is_none() {
+        // Give SwiftUI's text binding up to 650ms to digest large DSH prompts before falling back to `AXFocused`.
+        if wait_for(Duration::from_millis(650), Duration::from_millis(50), matches_want).is_none() {
             if cancel.load(Ordering::Acquire) {
                 let _ = input.set_str("AXValue", "");
                 return Ok(false);
             }
             let _ = input.set_bool("AXFocused", true);
+            focus.restore_if_stolen();
             let _ = input.set_str("AXValue", text);
             wait_for(Duration::from_secs(3), Duration::from_millis(60), || {
                 if cancel.load(Ordering::Acquire) {
@@ -543,6 +570,7 @@ impl Driver {
         }
         let send = send.ok_or_else(|| anyhow!("发送按钮不可用"))?;
         send.press().map_err(|e| anyhow!("点击发送失败（AX 错误 {e}）"))?;
+        focus.restore_if_stolen();
         on_submitted();
 
         // Accepted once the composer clears or the stop button appears.
@@ -684,19 +712,18 @@ impl Driver {
 
     /// Show `chat_id` in the main window.
     pub fn open_chat(&self, chat_id: &str) -> Result<()> {
+        let focus = app::FocusPreserver::capture_guarded();
         if self.selected_chat().as_deref() == Some(chat_id) {
             return Ok(());
         }
-        // Clicking the sidebar row is fastest when the row is loaded.
+        // Clicking the sidebar row via pure AX is fastest and never triggers URL-handler activation.
         let mut opened = false;
-        if let Some(w) = self.main_window() {
-            let mut budget = 400;
-            let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
-            if let Some(outline) = shallow.find(&|n| n.role == "AXOutline") {
-                let mut b2 = 3200;
-                let full = outline.el.tree(6, &mut b2, &|_| false);
-                let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
-                if let Some(btn) = full.by_id(&id) {
+        if let Some((_, _, full)) = self.sidebar_outline_tree() {
+            let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
+            if let Some(btn) = full.by_id(&id) {
+                opened = btn.el.press().is_ok();
+                if !opened {
+                    let _ = btn.el.perform("AXScrollToVisible");
                     opened = btn.el.press().is_ok();
                 }
             }
@@ -704,6 +731,7 @@ impl Driver {
         if !opened {
             app::open_url_background(&format!("googlegemini://conversation/{chat_id}")).map_err(|e| anyhow!(e))?;
         }
+        focus.restore_if_stolen();
         wait_for(Duration::from_secs(8), Duration::from_millis(150), || {
             (self.selected_chat().as_deref() == Some(chat_id)).then_some(())
         })
@@ -774,6 +802,7 @@ impl Driver {
     }
 
     pub fn stop(&self, chat_id: &str) -> Result<()> {
+        let _focus = app::FocusPreserver::capture_guarded();
         self.open_chat(chat_id)?;
         let pane = self.pane()?;
         match pane.stop {
@@ -784,6 +813,7 @@ impl Driver {
 
     /// Press a button on the confirmation card whose key matches `card_key` (or the only card).
     pub fn press_card(&self, chat_id: &str, card_key: &str, button_id: &str) -> Result<()> {
+        let _focus = app::FocusPreserver::capture_guarded();
         self.open_chat(chat_id)?;
         let sel = self.sel()?;
         let pane = self.pane()?;
@@ -808,21 +838,22 @@ impl Driver {
     }
 
     pub fn delete_chat(&self, chat_id: &str, vdisp: Option<&VirtualDisplayHandle>) -> Result<()> {
-        let focus = app::FocusPreserver::capture(true);
+        let focus = app::FocusPreserver::capture_guarded();
         let sel = self.sel()?;
         let app_el = self.app_el()?.clone();
-        let w = self.main_window().ok_or_else(|| anyhow!("找不到 Gemini 主窗口"))?;
-        let mut budget = 400;
-        let shallow = w.tree(8, &mut budget, &|n| n.role == "AXOutline" || n.role == "AXRow");
-        let outline = shallow.find(&|n| n.role == "AXOutline").ok_or_else(|| anyhow!("找不到 Gemini 侧栏"))?;
-        let mut b2 = 3200;
-        let full = outline.el.tree(6, &mut b2, &|_| false);
+        let (w, outline_el, full) = self
+            .sidebar_outline_tree()
+            .ok_or_else(|| anyhow!("找不到 Gemini 侧栏"))?;
         let id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
-        let btn = full.by_id(&id).ok_or_else(|| anyhow!("侧栏里找不到这个对话（可能已删除）"))?.el.clone();
+        let btn = full
+            .by_id(&id)
+            .ok_or_else(|| anyhow!("侧栏里找不到这个对话（可能已删除）"))?
+            .el
+            .clone();
 
         // Collect the full ancestor chain from `btn` up through intermediate SwiftUI hosting views
-        // (`AXGroup`, `AXCell`) to `AXRow` so we can trigger pure-AX `AXShowMenu` on whichever
-        // node SwiftUI attached `.contextMenu` to — avoiding WindowServer HID clicks that steal focus.
+        // (`AXGroup`, `AXCell`) to `AXRow`, plus any sibling `AXMenuButton` / `AXShowMenu` target
+        // inside `AXRow`, so pure-AX `AXShowMenu` succeeds without WindowServer HID clicks.
         let mut chain: Vec<El> = vec![btn.clone()];
         let mut row_el: Option<El> = None;
         {
@@ -842,6 +873,17 @@ impl Driver {
                 cur = p.parent();
             }
         }
+        if let Some(ref row) = row_el {
+            let _ = row.perform("AXScrollToVisible");
+            let mut row_budget = 60;
+            let row_tree = row.tree(4, &mut row_budget, &|_| false);
+            for extra in row_tree.all(&|n| {
+                n.id != id && (n.role == "AXMenuButton" || (n.role == "AXButton" && !n.id.is_empty()))
+            }) {
+                chain.push(extra.el.clone());
+            }
+        }
+        let _ = btn.perform("AXScrollToVisible");
 
         let is_delete_title = |title: &str| -> bool {
             let clean = title.trim().trim_end_matches('…').trim_end_matches("...").trim();
@@ -860,7 +902,7 @@ impl Driver {
                 }
             }
             // 2. Context AXMenu attached to outline, main window, or top-level AXApplication.
-            for root in [&outline.el, &w, &app_el] {
+            for root in [&outline_el, &w, &app_el] {
                 for child in root.children() {
                     let role = child.str_attr("AXRole").unwrap_or_default();
                     if role == "AXMenu" {
@@ -893,6 +935,9 @@ impl Driver {
             let _ = el.perform("AXShowMenu");
             el.set_timeout(1.5);
         };
+
+        let menu_guard = app::begin_menu_interaction();
+        let mut used_hid_click = false;
 
         // Strategy A: Pure-AX `AXShowMenu` on elements in `chain` that explicitly advertise `AXShowMenu`.
         let mut item: Option<El> = None;
@@ -930,7 +975,8 @@ impl Driver {
             }
         }
 
-        // Strategy C: Last-resort virtual-display right-click, immediately restoring user focus if WindowServer activated Gemini.
+        // Strategy C: Last-resort virtual-display right-click; hold `menu_guard` until `"Delete"` is
+        // pressed so AppKit doesn't dismiss the popup menu mid-click, then restore user focus immediately.
         if item.is_none() {
             if let Some(vd) = vdisp.filter(|v| v.is_active()) {
                 let pos_sz = btn
@@ -947,10 +993,10 @@ impl Driver {
                     if let Err(e) = vd.right_click_global(cx, cy) {
                         log::debug!("virtual display right-click fallback failed: {e}");
                     } else {
-                        focus.restore_if_stolen();
+                        used_hid_click = true;
                         item = wait_for(
                             Duration::from_millis(1000),
-                            Duration::from_millis(70),
+                            Duration::from_millis(60),
                             &find_delete_menu_item,
                         );
                     }
@@ -958,18 +1004,33 @@ impl Driver {
             }
         }
 
-        let item = item.ok_or_else(|| {
+        let Some(item) = item else {
             // Best-effort close any stray menu so it doesn't linger in Gemini.
-            for root in [&btn, &outline.el, &w, &app_el] {
+            for root in [&btn, &outline_el, &w, &app_el] {
                 for child in root.children() {
                     if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
                         let _ = child.perform("AXCancel");
                     }
                 }
             }
-            anyhow!("没有出现对话的右键菜单")
-        })?;
-        item.press().map_err(|e| anyhow!("点击“删除”失败（AX 错误 {e}）"))?;
+            drop(menu_guard);
+            if used_hid_click {
+                focus.restore_settled(Duration::from_millis(80));
+            } else {
+                focus.restore_if_stolen();
+            }
+            bail!("没有出现对话的右键菜单");
+        };
+        let press_res = item
+            .press()
+            .map_err(|e| anyhow!("点击“删除”失败（AX 错误 {e}）"));
+        drop(menu_guard);
+        if used_hid_click {
+            focus.restore_settled(Duration::from_millis(80));
+        } else {
+            focus.restore_if_stolen();
+        }
+        press_res?;
 
         let confirm = wait_for(Duration::from_secs(3), Duration::from_millis(100), || {
             // Check AXSheet attached to main window first.
@@ -1004,6 +1065,7 @@ impl Driver {
         })
         .ok_or_else(|| anyhow!("没有出现删除确认框"))?;
         confirm.press().map_err(|e| anyhow!("确认删除失败（AX 错误 {e}）"))?;
+        focus.restore_if_stolen();
         wait_for(Duration::from_secs(4), Duration::from_millis(150), || {
             (!self.sidebar().iter().any(|e| e.chat_id == chat_id)).then_some(())
         })
@@ -1084,6 +1146,7 @@ impl Driver {
     }
 
     pub fn close_settings_window(&self) {
+        let _focus = app::FocusPreserver::capture_guarded();
         if let Some(sw) = self.settings_window() {
             if let Some(close_btn) = sw.el_attr("AXCloseButton") {
                 let _ = close_btn.press();
@@ -1113,7 +1176,7 @@ impl Driver {
                 }
             }
             if triggered {
-                let appeared = wait_for(Duration::from_millis(450), Duration::from_millis(25), || {
+                let appeared = wait_for(Duration::from_millis(450), Duration::from_millis(10), || {
                     let win = self.settings_window()?;
                     if park_offscreen {
                         app::park_auxiliary_window(&win, vdisp);
@@ -1135,7 +1198,7 @@ impl Driver {
             }
         }
 
-        let sw = wait_for(Duration::from_millis(2800), Duration::from_millis(25), || {
+        let sw = wait_for(Duration::from_millis(2800), Duration::from_millis(10), || {
             let win = self.settings_window()?;
             if park_offscreen {
                 app::park_auxiliary_window(&win, vdisp);
@@ -1145,11 +1208,25 @@ impl Driver {
         })
         .ok_or_else(|| anyhow!("Gemini 设置窗口未出现"))?;
 
+        if !already_open && park_offscreen {
+            focus.restore_settled(Duration::from_millis(80));
+        }
+
+        let is_usage_win_title = |raw_title: &str, target_label: &str| -> bool {
+            let t = raw_title.trim();
+            !t.is_empty()
+                && (t.eq_ignore_ascii_case(target_label)
+                    || t.eq_ignore_ascii_case("usage limits")
+                    || matches!(t, "用量限额" | "用量限制"))
+        };
+
         let result = (|| -> Result<QuotaDetails> {
             let mut budget = 1400;
             let initial_tree = sw.tree(24, &mut budget, &|_| false);
-            if !ui::is_usage_limits_view_loaded(sel, &initial_tree) {
-                let target_label = sel.settings_usage_limits.as_str();
+            let target_label = sel.settings_usage_limits.as_str();
+            if !is_usage_win_title(&initial_tree.node.title, target_label)
+                && !ui::is_usage_limits_view_loaded(sel, &initial_tree)
+            {
                 let nav_node = initial_tree.by_id(ids::USAGE_LIMITS_NAV).or_else(|| {
                     initial_tree.find(&|n| {
                         n.id == ids::USAGE_LIMITS_NAV
@@ -1163,6 +1240,7 @@ impl Driver {
                 });
 
                 if let Some(nav) = nav_node {
+                    let _ = nav.el.set_bool("AXSelected", true);
                     let _ = nav.el.press();
                     let mut cur = nav.el.parent();
                     let mut row_el = None;
@@ -1181,13 +1259,18 @@ impl Driver {
                         cur = p.parent();
                     }
 
+                    // Check both `SettingsWindow` navigationTitle (`AXTitle` flips to `"Usage limits"` /
+                    // `"用量限额"` immediately upon tab switch even while the quota RPC is still loading)
+                    // and detail view contents before ever resorting to a virtual-display mouse click.
                     let switched = wait_for(
-                        Duration::from_millis(450),
+                        Duration::from_millis(950),
                         Duration::from_millis(60),
                         || {
                             let mut b = 1400;
                             let t = sw.tree(24, &mut b, &|_| false);
-                            ui::is_usage_limits_view_loaded(sel, &t).then_some(())
+                            (is_usage_win_title(&t.node.title, target_label)
+                                || ui::is_usage_limits_view_loaded(sel, &t))
+                            .then_some(())
                         },
                     )
                     .is_some();
@@ -1202,7 +1285,7 @@ impl Driver {
                                     x + (w_px / 2.0).max(6.0),
                                     y + (h_px / 2.0).max(6.0),
                                 );
-                                focus.restore_if_stolen();
+                                focus.restore_settled(Duration::from_millis(90));
                             }
                         }
                     }

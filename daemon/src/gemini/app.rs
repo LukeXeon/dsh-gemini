@@ -3,12 +3,17 @@
 //! Process discovery uses libproc (executable path) instead of NSRunningApplication's lists,
 //! which are only refreshed on the main run loop and go stale on the driver thread.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use parking_lot::Mutex;
 
 use super::ax::El;
@@ -89,7 +94,7 @@ pub fn park_on_virtual_display(
     vdisp: &VirtualDisplayHandle,
     saved_pos: &Mutex<Option<(f64, f64)>>,
 ) -> bool {
-    let _focus = FocusPreserver::capture(true);
+    let focus = FocusPreserver::capture_guarded();
     let Some(bounds) = vdisp.bounds() else {
         return false;
     };
@@ -97,52 +102,64 @@ pub fn park_on_virtual_display(
         return false;
     };
     let app_el = El::app(p);
-    // Only unhide when Gemini is actually hidden — calling `unhide()` unconditionally on an
-    // already-visible app causes AppKit/WindowServer to reorder windows and disturb focus.
-    if app_el.bool_attr("AXHidden") == Some(true) {
-        let _ = app_el.set_bool("AXHidden", false);
-    }
-    if let Some(a) = running_app() {
-        if a.isHidden() {
-            a.unhide();
-        }
-    }
-
-    // Keep any auxiliary standard window (e.g. persistent SettingsWindow) parked on the virtual display too.
-    for aux in app_el.windows() {
-        let n = aux.node();
-        if n.subrole == "AXStandardWindow" && is_settings_window_node(&n) {
-            park_auxiliary_window(&aux, Some(vdisp));
-        }
-    }
-
-    let Some(w) = primary_window(p) else {
-        return false;
-    };
     let corner = offscreen_corner();
-    let cur_pos = w.point_attr("AXPosition");
-    let cur_size = w.size_attr("AXSize");
-    if let Some(cur) = cur_pos {
-        if !bounds.contains_point(cur.0, cur.1) && !is_near_corner(cur, corner) {
-            *saved_pos.lock() = Some(cur);
+
+    let place_windows = || -> bool {
+        // Keep any auxiliary standard window (e.g. persistent SettingsWindow) parked on the virtual display too.
+        for aux in app_el.windows() {
+            let n = aux.node();
+            if n.subrole == "AXStandardWindow" && is_settings_window_node(&n) {
+                park_auxiliary_window(&aux, Some(vdisp));
+            }
         }
+
+        let Some(w) = primary_window(p) else {
+            return false;
+        };
+        let cur_pos = w.point_attr("AXPosition");
+        let cur_size = w.size_attr("AXSize");
+        if let Some(cur) = cur_pos {
+            if !bounds.contains_point(cur.0, cur.1) && !is_near_corner(cur, corner) {
+                *saved_pos.lock() = Some(cur);
+            }
+        }
+        if let Some((tx, ty, tw, th)) = vdisp.target_window_frame(cur_size) {
+            let needs_resize = cur_size
+                .map(|(cw, ch)| (cw - tw).abs() > 2.0 || (ch - th).abs() > 2.0)
+                .unwrap_or(true);
+            if needs_resize {
+                let _ = w.set_size("AXSize", tw, th);
+            }
+            let needs_move = cur_pos
+                .map(|(cx, cy)| (cx - tx).abs() > 2.0 || (cy - ty).abs() > 2.0)
+                .unwrap_or(true);
+            if needs_move {
+                let _ = w.set_point("AXPosition", tx, ty);
+            }
+            return true;
+        }
+        false
+    };
+
+    // Move windows onto the virtual display BEFORE unhiding whenever possible so unhiding never
+    // flashes or orders Gemini on the user's primary physical screen.
+    let mut placed = place_windows();
+
+    // Only unhide when Gemini is actually hidden according to live AX IPC — never rely solely on
+    // `NSRunningApplication::isHidden()`, which is cached on the main run loop and goes stale on
+    // background threads (causing redundant `unhide()` calls that reorder windows and disturb focus).
+    let was_hidden = app_el.bool_attr("AXHidden") == Some(true);
+    if was_hidden {
+        let _ = app_el.set_bool("AXHidden", false);
+        if app_el.bool_attr("AXHidden") != Some(false) {
+            if let Some(a) = running_app() {
+                a.unhide();
+            }
+        }
+        placed = place_windows() || placed;
+        focus.restore_settled(Duration::from_millis(60));
     }
-    if let Some((tx, ty, tw, th)) = vdisp.target_window_frame(cur_size) {
-        let needs_resize = cur_size
-            .map(|(cw, ch)| (cw - tw).abs() > 2.0 || (ch - th).abs() > 2.0)
-            .unwrap_or(true);
-        if needs_resize {
-            let _ = w.set_size("AXSize", tw, th);
-        }
-        let needs_move = cur_pos
-            .map(|(cx, cy)| (cx - tx).abs() > 2.0 || (cy - ty).abs() > 2.0)
-            .unwrap_or(true);
-        if needs_move {
-            let _ = w.set_point("AXPosition", tx, ty);
-        }
-        return true;
-    }
-    false
+    placed
 }
 
 /// Move an auxiliary window (such as Gemini's `SettingsWindow`) onto the virtual display
@@ -228,30 +245,202 @@ pub const BUNDLE_ID: &str = "com.google.GeminiMacOS";
 
 static LAST_PID: AtomicI32 = AtomicI32::new(0);
 static LAST_NON_GEMINI_FRONT_PID: AtomicI32 = AtomicI32::new(0);
+static BACKGROUND_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OWN_PANEL_VISIBLE: AtomicBool = AtomicBool::new(false);
+static MENU_INTERACTION_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+fn is_eligible_front_pid(candidate_pid: i32, gemini_pid: Option<i32>, own_pid: i32, own_panel_visible: bool) -> bool {
+    candidate_pid > 0
+        && Some(candidate_pid) != gemini_pid
+        && (candidate_pid != own_pid || own_panel_visible)
+}
+
+thread_local! {
+    static WORKSPACE_FOCUS_OBSERVER: RefCell<Option<Retained<WorkspaceFocusObserver>>> =
+        const { RefCell::new(None) };
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DshGeminiWorkspaceFocusObserver"]
+    struct WorkspaceFocusObserver;
+
+    unsafe impl NSObjectProtocol for WorkspaceFocusObserver {}
+
+    impl WorkspaceFocusObserver {
+        #[unsafe(method(workspaceDidActivateApp:))]
+        fn workspace_did_activate_app(&self, notification: Option<&AnyObject>) {
+            let Some(notif) = notification else {
+                return;
+            };
+            let info: Option<Retained<AnyObject>> = unsafe { msg_send![notif, userInfo] };
+            let Some(info) = info else {
+                return;
+            };
+            let key = NSString::from_str("NSWorkspaceApplicationKey");
+            let app_obj: Option<Retained<NSRunningApplication>> =
+                unsafe { msg_send![&info, objectForKey: &*key] };
+            let Some(app_obj) = app_obj else {
+                return;
+            };
+            let activated_pid = app_obj.processIdentifier();
+            if activated_pid <= 0 {
+                return;
+            }
+            let is_gemini = app_obj
+                .bundleIdentifier()
+                .map(|b| b.to_string() == BUNDLE_ID)
+                .unwrap_or(false)
+                || Some(activated_pid) == pid();
+
+            if is_gemini {
+                LAST_PID.store(activated_pid, Ordering::Release);
+                if is_background_guard_active() && !is_menu_interaction_in_flight() {
+                    let _ = force_restore_focus(None);
+                }
+            } else if is_eligible_front_pid(
+                activated_pid,
+                None,
+                std::process::id() as i32,
+                is_own_panel_visible(),
+            ) {
+                LAST_NON_GEMINI_FRONT_PID.store(activated_pid, Ordering::Release);
+            }
+        }
+    }
+);
+
+impl WorkspaceFocusObserver {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![mtm.alloc::<Self>(), init] }
+    }
+}
+
+/// Install a persistent main-thread `NSWorkspaceDidActivateApplicationNotification` observer so
+/// `LAST_NON_GEMINI_FRONT_PID` updates with zero lag whenever the user switches apps, and any
+/// accidental foreground activation of `Gemini.app` (even during cold launch before `AXObserver`
+/// attaches) is immediately bounced back to the user's active app.
+pub fn install_workspace_focus_tracker() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        log::warn!("install_workspace_focus_tracker must be called on the macOS main thread");
+        return;
+    };
+    let _ = record_frontmost_non_gemini();
+    WORKSPACE_FOCUS_OBSERVER.with(|slot| {
+        if slot.borrow().is_some() {
+            return;
+        }
+        let obs = WorkspaceFocusObserver::new(mtm);
+        let ws = NSWorkspace::sharedWorkspace();
+        let nc: Option<Retained<AnyObject>> = unsafe { msg_send![&ws, notificationCenter] };
+        if let Some(nc) = nc {
+            let name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
+            unsafe {
+                let _: () = msg_send![
+                    &nc,
+                    addObserver: &*obs,
+                    selector: sel!(workspaceDidActivateApp:),
+                    name: Some(&*name),
+                    object: Option::<&AnyObject>::None
+                ];
+            }
+            *slot.borrow_mut() = Some(obs);
+        }
+    });
+}
+
+pub fn set_background_guard_active(active: bool) {
+    BACKGROUND_GUARD_ACTIVE.store(active, Ordering::Release);
+    if active {
+        let _ = record_frontmost_non_gemini();
+    }
+}
+
+pub fn is_background_guard_active() -> bool {
+    BACKGROUND_GUARD_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn set_own_panel_visible(visible: bool) {
+    OWN_PANEL_VISIBLE.store(visible, Ordering::Release);
+}
+
+pub fn is_own_panel_visible() -> bool {
+    OWN_PANEL_VISIBLE.load(Ordering::Acquire)
+}
+
+pub struct MenuInteractionGuard;
+
+/// Temporarily suspend asynchronous `AppObserver` / `NSWorkspace` focus-yank callbacks while an
+/// ephemeral context menu is open on the virtual display, so AppKit does not dismiss the menu
+/// mid-click before `"Delete"` is pressed.
+pub fn begin_menu_interaction() -> MenuInteractionGuard {
+    MENU_INTERACTION_DEPTH.fetch_add(1, Ordering::AcqRel);
+    MenuInteractionGuard
+}
+
+pub fn is_menu_interaction_in_flight() -> bool {
+    MENU_INTERACTION_DEPTH.load(Ordering::Acquire) > 0
+}
+
+impl Drop for MenuInteractionGuard {
+    fn drop(&mut self) {
+        MENU_INTERACTION_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn resolve_restore_target_pid(
+    preferred_pid: Option<i32>,
+    cached_pid: i32,
+    gemini_pid: Option<i32>,
+    own_pid: i32,
+    own_panel_visible: bool,
+    is_alive: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    let ok = |p: i32| is_eligible_front_pid(p, gemini_pid, own_pid, own_panel_visible) && is_alive(p);
+    preferred_pid
+        .filter(|&p| ok(p))
+        .or_else(|| ok(cached_pid).then_some(cached_pid))
+}
 
 /// Sample the user's current frontmost application PID when it is NOT Gemini.app,
 /// updating `LAST_NON_GEMINI_FRONT_PID` so focus can be restored instantaneously if Gemini
 /// ever self-activates while parked on the virtual display.
 pub fn record_frontmost_non_gemini() -> Option<i32> {
     let gemini_pid = pid();
-    let front_pid = NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|a| a.processIdentifier())
-        .filter(|&fp| fp > 0);
-    if let Some(fp) = front_pid {
-        if Some(fp) != gemini_pid {
-            LAST_NON_GEMINI_FRONT_PID.store(fp, Ordering::Relaxed);
-            return Some(fp);
-        }
+    let own_pid = std::process::id() as i32;
+    let panel_visible = is_own_panel_visible();
+    // Query WindowServer/HIServices directly first so Accessory apps (Spotlight, Raycast) and
+    // sub-millisecond app switches not yet pumped by main-thread NSWorkspace are captured accurately.
+    let live_pid = super::ax::system_focused_pid()
+        .filter(|&fp| is_eligible_front_pid(fp, gemini_pid, own_pid, panel_visible))
+        .or_else(|| {
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|a| a.processIdentifier())
+                .filter(|&fp| is_eligible_front_pid(fp, gemini_pid, own_pid, panel_visible))
+        });
+    if let Some(fp) = live_pid {
+        LAST_NON_GEMINI_FRONT_PID.store(fp, Ordering::Release);
+        return Some(fp);
     }
-    let cached = LAST_NON_GEMINI_FRONT_PID.load(Ordering::Relaxed);
-    (alive(cached) && Some(cached) != gemini_pid).then_some(cached)
+    let cached = LAST_NON_GEMINI_FRONT_PID.load(Ordering::Acquire);
+    (alive(cached) && is_eligible_front_pid(cached, gemini_pid, own_pid, panel_visible))
+        .then_some(cached)
 }
 
-fn is_gemini_frontmost() -> bool {
+pub fn is_gemini_frontmost() -> bool {
     let Some(gpid) = pid() else {
         return false;
     };
+    // 1. Live Mach IPC queries against HIServices / Gemini's AXApplication (zero main-thread lag).
+    if super::ax::system_focused_pid() == Some(gpid) {
+        return true;
+    }
+    if El::app(gpid).bool_attr("AXFrontmost") == Some(true) {
+        return true;
+    }
+    // 2. Fallback to AppKit flags when AX is not yet trusted.
     if running_app().map(|a| a.isActive()).unwrap_or(false) {
         return true;
     }
@@ -261,20 +450,22 @@ fn is_gemini_frontmost() -> bool {
         .unwrap_or(false)
 }
 
-/// If Gemini.app stole foreground activation while backgrounded, immediately hand focus back
-/// to `preferred_pid` (or the last recorded non-Gemini frontmost application).
-pub fn restore_focus_if_gemini_active(preferred_pid: Option<i32>) -> bool {
-    if !is_gemini_frontmost() {
-        let _ = record_frontmost_non_gemini();
+/// Unconditionally hand foreground activation back to `preferred_pid` (or the last recorded
+/// non-Gemini frontmost application). Used when an authoritative notification (`AXApplicationActivated`
+/// or `NSWorkspaceDidActivateApplicationNotification`) already proved Gemini self-activated.
+pub fn force_restore_focus(preferred_pid: Option<i32>) -> bool {
+    if is_menu_interaction_in_flight() {
         return false;
     }
     let gemini_pid = pid();
-    let target_pid = preferred_pid
-        .filter(|&p| alive(p) && Some(p) != gemini_pid)
-        .or_else(|| {
-            let cached = LAST_NON_GEMINI_FRONT_PID.load(Ordering::Relaxed);
-            (alive(cached) && Some(cached) != gemini_pid).then_some(cached)
-        });
+    let target_pid = resolve_restore_target_pid(
+        preferred_pid,
+        LAST_NON_GEMINI_FRONT_PID.load(Ordering::Acquire),
+        gemini_pid,
+        std::process::id() as i32,
+        is_own_panel_visible(),
+        alive,
+    );
     let Some(tp) = target_pid else {
         return false;
     };
@@ -284,6 +475,19 @@ pub fn restore_focus_if_gemini_active(preferred_pid: Option<i32>) -> bool {
     #[allow(deprecated)]
     let opts = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
     prev_app.activateWithOptions(opts)
+}
+
+/// If Gemini.app stole foreground activation while backgrounded, immediately hand focus back
+/// to `preferred_pid` (or the last recorded non-Gemini frontmost application).
+pub fn restore_focus_if_gemini_active(preferred_pid: Option<i32>) -> bool {
+    if is_menu_interaction_in_flight() {
+        return false;
+    }
+    if !is_gemini_frontmost() {
+        let _ = record_frontmost_non_gemini();
+        return false;
+    }
+    force_restore_focus(preferred_pid)
 }
 
 /// RAII guard that snapshots the user's active application before a sensitive background
@@ -303,9 +507,34 @@ impl FocusPreserver {
         Self { enabled, prev_pid }
     }
 
+    /// Capture focus protection only while background virtual-display/hiding isolation is active.
+    pub fn capture_guarded() -> Self {
+        Self::capture(is_background_guard_active())
+    }
+
     pub fn restore_if_stolen(&self) {
         if self.enabled {
             let _ = restore_focus_if_gemini_active(self.prev_pid);
+        }
+    }
+
+    /// Poll briefly after an asynchronous cross-process operation (e.g. URL scheme open,
+    /// new window open, or virtual-display click) to catch delayed AppKit self-activation.
+    pub fn restore_settled(&self, window: Duration) {
+        if !self.enabled {
+            return;
+        }
+        let start = Instant::now();
+        loop {
+            if restore_focus_if_gemini_active(self.prev_pid) {
+                std::thread::sleep(Duration::from_millis(16));
+                let _ = restore_focus_if_gemini_active(self.prev_pid);
+                return;
+            }
+            if start.elapsed() >= window {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(12));
         }
     }
 }
@@ -420,10 +649,12 @@ pub fn unhide_and_activate() -> bool {
 
 /// Launch Gemini in the background without activating it (`open -g -j`).
 pub fn launch_hidden() -> Result<(), String> {
+    let focus = FocusPreserver::capture_guarded();
     let st = Command::new("/usr/bin/open")
         .args(["-g", "-j", "-b", BUNDLE_ID])
         .status()
         .map_err(|e| format!("无法启动 Gemini：{e}"))?;
+    focus.restore_settled(Duration::from_millis(90));
     if !st.success() {
         return Err(format!("open 启动 Gemini 失败（{st}）"));
     }
@@ -431,12 +662,14 @@ pub fn launch_hidden() -> Result<(), String> {
 }
 
 pub fn open_url_background(url: &str) -> Result<(), String> {
-    let focus = FocusPreserver::capture(true);
+    let focus = FocusPreserver::capture_guarded();
     let st = Command::new("/usr/bin/open")
         .args(["-g", url])
         .status()
         .map_err(|e| format!("open 失败：{e}"))?;
-    focus.restore_if_stolen();
+    // `open -g googlegemini://...` dispatches an AppleEvent asynchronously to the running
+    // Gemini.app process, whose URL handler may activate its window tens of milliseconds later.
+    focus.restore_settled(Duration::from_millis(120));
     if st.success() {
         Ok(())
     } else {
@@ -483,5 +716,71 @@ mod tests {
         let me = std::process::id() as i32;
         assert!(alive(me));
         assert!(pid_path(me).is_some());
+    }
+
+    #[test]
+    fn restore_target_pid_prefers_live_non_gemini_and_falls_back_to_cached() {
+        let is_alive = |p: i32| matches!(p, 101 | 202 | 500 | 999);
+        // Valid preferred_pid wins over cached_pid.
+        assert_eq!(
+            resolve_restore_target_pid(Some(101), 202, Some(999), 500, false, is_alive),
+            Some(101)
+        );
+        // Preferred PID equal to Gemini's PID is rejected; falls back to cached non-Gemini PID.
+        assert_eq!(
+            resolve_restore_target_pid(Some(999), 202, Some(999), 500, false, is_alive),
+            Some(202)
+        );
+        // Hidden daemon own_pid is rejected; falls back to cached user app PID.
+        assert_eq!(
+            resolve_restore_target_pid(Some(500), 202, Some(999), 500, false, is_alive),
+            Some(202)
+        );
+        // Visible daemon control panel own_pid is preserved.
+        assert_eq!(
+            resolve_restore_target_pid(Some(500), 202, Some(999), 500, true, is_alive),
+            Some(500)
+        );
+        // Dead preferred PID falls back to live cached PID.
+        assert_eq!(
+            resolve_restore_target_pid(Some(404), 202, Some(999), 500, false, is_alive),
+            Some(202)
+        );
+        // Neither valid -> None (never activates Gemini or dead PID).
+        assert_eq!(
+            resolve_restore_target_pid(Some(999), 999, Some(999), 500, false, is_alive),
+            None
+        );
+        assert_eq!(
+            resolve_restore_target_pid(None, 0, Some(999), 500, false, is_alive),
+            None
+        );
+    }
+
+    #[test]
+    fn menu_interaction_guard_tracks_nested_scopes_cleanly() {
+        assert!(!is_menu_interaction_in_flight());
+        {
+            let _g1 = begin_menu_interaction();
+            assert!(is_menu_interaction_in_flight());
+            {
+                let _g2 = begin_menu_interaction();
+                assert!(is_menu_interaction_in_flight());
+            }
+            assert!(is_menu_interaction_in_flight());
+        }
+        assert!(!is_menu_interaction_in_flight());
+    }
+
+    #[test]
+    fn eligible_front_pid_excludes_hidden_daemon_and_gemini() {
+        // Hidden daemon (own_pid = 500, own_panel_visible = false) is never recorded as target.
+        assert!(!is_eligible_front_pid(500, Some(999), 500, false));
+        // Visible control panel (own_panel_visible = true) IS preserved when focused by user.
+        assert!(is_eligible_front_pid(500, Some(999), 500, true));
+        // Gemini.app itself is never eligible.
+        assert!(!is_eligible_front_pid(999, Some(999), 500, true));
+        // Normal user app is always eligible.
+        assert!(is_eligible_front_pid(321, Some(999), 500, false));
     }
 }

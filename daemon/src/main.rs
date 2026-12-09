@@ -58,6 +58,7 @@ fn acquire_instance_lock() -> anyhow::Result<Option<std::fs::File>> {
 
 fn show_control_panel(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        gemini::app::set_own_panel_visible(true);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -188,6 +189,8 @@ fn main() {
     // Creating VirtualDisplayOwner right here on the main thread before Tauri takes over the
     // NSApplication run loop guarantees topology callbacks and clean teardown on exit.
     let mtm = MainThreadMarker::new().expect("dsh-gemini-daemon must start on the macOS main thread");
+    gemini::app::set_background_guard_active(keep_hidden);
+    gemini::app::install_workspace_focus_tracker();
     let vdisp_owner = if keep_hidden && use_virtual_display {
         match VirtualDisplayOwner::create(mtm) {
             Ok(owner) => Some(owner),
@@ -369,6 +372,7 @@ fn main() {
             // Closing the control panel hides it instead of terminating the daemon.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                gemini::app::set_own_panel_visible(false);
                 let _ = window.hide();
             }
         })

@@ -159,6 +159,36 @@ pub fn is_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+/// Query WindowServer/HIServices directly via Mach IPC for the PID of the application
+/// currently holding system-wide accessibility focus. Never lags behind main-thread AppKit caches.
+pub fn system_focused_pid() -> Option<i32> {
+    if !is_trusted() {
+        return None;
+    }
+    unsafe {
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(sys, 0.25);
+        let attr = cfstr("AXFocusedApplication");
+        let mut app_ref: CFTypeRef = ptr::null();
+        let err = AXUIElementCopyAttributeValue(sys, attr.as_concrete_TypeRef(), &mut app_ref);
+        CFRelease(sys as CFTypeRef);
+        if err != kAXErrorSuccess || app_ref.is_null() {
+            return None;
+        }
+        let mut pid: libc::pid_t = 0;
+        let pid_err = if is_ax_element(app_ref) {
+            AXUIElementGetPid(app_ref as AXUIElementRef, &mut pid)
+        } else {
+            kAXErrorFailure
+        };
+        CFRelease(app_ref);
+        (pid_err == kAXErrorSuccess && pid > 0).then_some(pid)
+    }
+}
+
 /// Ask macOS to show the Accessibility permission prompt for this process.
 pub fn prompt_trust() -> bool {
     unsafe {
@@ -425,26 +455,33 @@ const OBSERVER_NOTIFICATIONS: &[&str] = &[
     "AXApplicationShown",
     "AXApplicationActivated",
     "AXWindowCreated",
+    "AXFocusedWindowChanged",
+    "AXMainWindowChanged",
 ];
 
 struct ObserverCtx {
-    on_event: Box<dyn Fn() + Send + Sync>,
+    on_event: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 unsafe extern "C" fn ax_observer_cb(
     _observer: AXObserverRef,
     _element: AXUIElementRef,
-    _notification: core_foundation_sys::string::CFStringRef,
+    notification: core_foundation_sys::string::CFStringRef,
     refcon: *mut c_void,
 ) {
     if !refcon.is_null() {
+        let notif_name = if notification.is_null() {
+            String::new()
+        } else {
+            CFString::wrap_under_get_rule(notification).to_string()
+        };
         let ctx = &*(refcon as *const ObserverCtx);
-        (ctx.on_event)();
+        (ctx.on_event)(&notif_name);
     }
 }
 
 impl AppObserver {
-    pub fn start(pid: i32, on_event: impl Fn() + Send + Sync + 'static) -> Option<AppObserver> {
+    pub fn start(pid: i32, on_event: impl Fn(&str) + Send + Sync + 'static) -> Option<AppObserver> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
         let (tx, rx) = std::sync::mpsc::channel::<Option<usize>>();

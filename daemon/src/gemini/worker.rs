@@ -34,6 +34,34 @@ const QUOTA_RETRY_BACKOFF: Duration = Duration::from_secs(25);
 const MODELS_IDLE_GRACE: Duration = Duration::from_secs(10);
 const MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MODELS_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+/// Grace period during cold launch/restart while Gemini's SwiftUI window has mounted its frame
+/// (`AXStandardWindow`) without a Sign-In button, before treating a missing composer `AXTextArea`
+/// as `DriverPhase::NeedsLogin` (preventing false foreground popups of the DSH Gemini panel).
+const COMPOSER_HYDRATION_GRACE: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerReadiness {
+    Ready,
+    Hydrating,
+    NeedsLogin,
+}
+
+fn classify_composer_readiness(
+    login_needed: bool,
+    has_input: bool,
+    missing_elapsed: Duration,
+    hydration_grace: Duration,
+) -> ComposerReadiness {
+    if login_needed {
+        ComposerReadiness::NeedsLogin
+    } else if has_input {
+        ComposerReadiness::Ready
+    } else if missing_elapsed < hydration_grace {
+        ComposerReadiness::Hydrating
+    } else {
+        ComposerReadiness::NeedsLogin
+    }
+}
 
 pub struct SendTurnParams {
     pub turn_id: i64,
@@ -275,6 +303,7 @@ pub struct Worker {
     last_models_attempt: Option<Instant>,
     last_launch_attempt: Option<Instant>,
     last_error_at: Option<Instant>,
+    missing_input_since: Option<Instant>,
 }
 
 fn norm(s: &str) -> String {
@@ -367,6 +396,7 @@ impl GeminiHandle {
                     scheduler: AxSchedulerStatus::default(),
                     ..Default::default()
                 };
+                app::set_background_guard_active(keep_hidden);
                 let now = Instant::now();
                 let w = Worker {
                     d: Driver::new(),
@@ -402,6 +432,7 @@ impl GeminiHandle {
                     last_models_attempt: None,
                     last_launch_attempt: None,
                     last_error_at: None,
+                    missing_input_since: None,
                 };
                 w.run();
             })
@@ -631,7 +662,8 @@ impl Worker {
 
     fn sync_hide_guard(&mut self) {
         let hide = self.should_hide();
-        self.hide_guard.store(hide, Ordering::Relaxed);
+        self.hide_guard.store(hide, Ordering::Release);
+        app::set_background_guard_active(hide);
         if !hide {
             self.observer = None;
             return;
@@ -646,16 +678,28 @@ impl Worker {
         let guard = self.hide_guard.clone();
         let saved = self.saved_window_pos.clone();
         let vd = self.vdisp.clone();
-        self.observer = ax::AppObserver::start(pid, move || {
-            if guard.load(Ordering::Relaxed) {
-                let _ = app::restore_focus_if_gemini_active(None);
-                if vd.is_active() {
-                    app::park_on_virtual_display(&vd, &saved);
-                } else {
-                    app::park_and_hide(&saved);
-                }
+        self.observer = ax::AppObserver::start(pid, move |notif| {
+            if !guard.load(Ordering::Acquire) || app::is_menu_interaction_in_flight() {
+                return;
+            }
+            // `AXApplicationActivated` arrives via Mach IPC faster than AppKit updates
+            // `NSWorkspace.frontmostApplication()`, so restore focus unconditionally instead of
+            // letting a stale frontmost check drop the event.
+            let activated = notif == "AXApplicationActivated";
+            if activated {
+                let _ = app::force_restore_focus(None);
+            } else {
                 let _ = app::restore_focus_if_gemini_active(None);
             }
+            if vd.is_active() {
+                app::park_on_virtual_display(&vd, &saved);
+            } else {
+                app::park_and_hide(&saved);
+            }
+            if activated {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = app::restore_focus_if_gemini_active(None);
         });
     }
 
@@ -694,7 +738,8 @@ impl Worker {
                 .map_err(|e| e.to_string())
         } else {
             let was_guarded = self.should_hide();
-            self.hide_guard.store(false, Ordering::Relaxed);
+            self.hide_guard.store(false, Ordering::Release);
+            app::set_background_guard_active(false);
             let mut res = self.d.delete_chat(chat_id, None).map_err(|e| e.to_string());
             if let Err(ref e) = res {
                 if was_guarded && !e.contains("侧栏里找不到这个对话") {
@@ -906,23 +951,36 @@ impl Worker {
                 }
             }
             self.last_launch_attempt = Some(Instant::now());
+            self.missing_input_since = None;
             self.set_phase(DriverPhase::Launching, Some("正在后台启动 Gemini…".into()));
             if let Err(e) = app::launch_hidden() {
                 self.set_phase(DriverPhase::Error, Some(e));
                 return;
             }
-            let ok = wait_for(Duration::from_secs(40), Duration::from_millis(300), || {
-                (self.d.attach() && self.d.main_window().is_some()).then_some(())
+            let ok = wait_for(Duration::from_secs(40), Duration::from_millis(120), || {
+                if !self.d.attach() {
+                    return None;
+                }
+                // Attach AXObserver as soon as Gemini spawns a PID so startup window creation
+                // or self-activation is intercepted immediately rather than seconds later.
+                self.sync_hide_guard();
+                if self.d.main_window().is_some() {
+                    self.park_and_hide_if_needed();
+                    Some(())
+                } else {
+                    None
+                }
             });
             if ok.is_none() {
                 self.set_phase(DriverPhase::Error, Some("Gemini 启动后没有出现主窗口".into()));
                 return;
             }
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(Duration::from_millis(600));
         }
         if !self.d.attach() {
             return;
         }
+        self.park_and_hide_if_needed();
         if self.d.sel.is_none() {
             if let Err(e) = self.d.load_selectors() {
                 self.set_phase(DriverPhase::Error, Some(e.to_string()));
@@ -930,19 +988,50 @@ impl Worker {
             }
             self.status.ui_language = self.d.sel.as_ref().map(|s| s.lang().to_string());
         }
-        let pane = match self.d.pane() {
+        let mut pane = match self.d.pane() {
             Ok(p) => p,
             Err(_) => {
                 self.set_phase(DriverPhase::Launching, Some("等待 Gemini 主窗口…".into()));
                 return;
             }
         };
-        if pane.login_needed || pane.input.is_none() {
-            self.set_phase(
-                DriverPhase::NeedsLogin,
-                Some("Gemini 尚未登录。请显示 Gemini 窗口完成登录。".into()),
-            );
-            return;
+        if !pane.login_needed && pane.input.is_none() {
+            if let Some(hydrated) = wait_for(Duration::from_millis(2500), Duration::from_millis(180), || {
+                let p = self.d.pane().ok()?;
+                (p.login_needed || p.input.is_some()).then_some(p)
+            }) {
+                pane = hydrated;
+            }
+        }
+        let missing_elapsed = if !pane.login_needed && pane.input.is_none() {
+            self.missing_input_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+        } else {
+            self.missing_input_since = None;
+            Duration::ZERO
+        };
+        match classify_composer_readiness(
+            pane.login_needed,
+            pane.input.is_some(),
+            missing_elapsed,
+            COMPOSER_HYDRATION_GRACE,
+        ) {
+            ComposerReadiness::Ready => {}
+            ComposerReadiness::Hydrating => {
+                self.set_phase(
+                    DriverPhase::Launching,
+                    Some("正在等待 Gemini 界面加载完成…".into()),
+                );
+                return;
+            }
+            ComposerReadiness::NeedsLogin => {
+                self.set_phase(
+                    DriverPhase::NeedsLogin,
+                    Some("Gemini 尚未登录。请显示 Gemini 窗口完成登录。".into()),
+                );
+                return;
+            }
         }
         if let Some(tier) = pane.account_tier {
             self.status.account_tier = Some(tier);
@@ -1616,6 +1705,7 @@ impl Worker {
             }
             Cmd::Restart => {
                 self.last_error_at = None;
+                self.missing_input_since = None;
                 self.ready = false;
                 self.models_loaded = false;
                 self.restart_needed = true;
@@ -1766,7 +1856,8 @@ impl Worker {
                 let _ = reply.send(items);
             }
             Cmd::Shutdown { quit_gemini, done } => {
-                self.hide_guard.store(false, Ordering::Relaxed);
+                self.hide_guard.store(false, Ordering::Release);
+                app::set_background_guard_active(false);
                 self.observer = None;
                 fail_deferred_aux(&mut self.deferred_aux, "Gemini 驱动线程已关闭");
                 if let Some(job) = self.cleanup_job.take() {
@@ -1793,6 +1884,7 @@ impl Worker {
         if !self.d.attach() {
             self.observer = None;
             self.ready = false;
+            self.missing_input_since = None;
             self.models_loaded = false;
             self.d.sel = None;
             self.watches.clear();
@@ -2145,6 +2237,40 @@ mod tests {
                 chat_id: None,
                 stopped: true,
             }
+        );
+    }
+
+    #[test]
+    fn composer_readiness_defers_needs_login_while_window_hydrates() {
+        // Explicit Sign-In button immediately enters NeedsLogin without waiting for grace.
+        assert_eq!(
+            classify_composer_readiness(true, false, Duration::ZERO, COMPOSER_HYDRATION_GRACE),
+            ComposerReadiness::NeedsLogin
+        );
+        // Composer input mounted -> Ready.
+        assert_eq!(
+            classify_composer_readiness(false, true, Duration::ZERO, COMPOSER_HYDRATION_GRACE),
+            ComposerReadiness::Ready
+        );
+        // Transient missing input during startup hydration stays in Hydrating (no panel focus steal).
+        assert_eq!(
+            classify_composer_readiness(
+                false,
+                false,
+                Duration::from_secs(3),
+                COMPOSER_HYDRATION_GRACE
+            ),
+            ComposerReadiness::Hydrating
+        );
+        // Persistent missing input past grace escalates to NeedsLogin.
+        assert_eq!(
+            classify_composer_readiness(
+                false,
+                false,
+                COMPOSER_HYDRATION_GRACE,
+                COMPOSER_HYDRATION_GRACE
+            ),
+            ComposerReadiness::NeedsLogin
         );
     }
 }

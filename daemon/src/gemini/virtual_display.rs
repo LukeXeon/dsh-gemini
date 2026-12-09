@@ -93,7 +93,9 @@ impl VirtualDisplayHandle {
     }
 
     /// Post a cursor-free mouse click to a global AX coordinate lying on the virtual display.
-    /// Does not move the user's cursor or steal focus from the user's active application.
+    /// Does not move the user's physical cursor, though WindowServer may still activate the
+    /// clicked window's owning app — callers should prefer pure-AX actions first and wrap
+    /// fallback clicks with `app::FocusPreserver`.
     fn click_global(&self, global_x: f64, global_y: f64, button: MouseButton) -> Result<(), String> {
         let id = self
             .display_id()
