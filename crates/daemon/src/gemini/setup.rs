@@ -22,7 +22,7 @@ pub fn mcp_config_path() -> PathBuf {
 }
 
 /// Resolves the `dsh-gemini-mcp` stdio shim binary distributed alongside `dsh-gemini-daemon`.
-pub fn default_mcp_command() -> PathBuf {
+fn resolved_bundle_shim_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("dsh-gemini-mcp");
@@ -32,6 +32,30 @@ pub fn default_mcp_command() -> PathBuf {
         }
     }
     PathBuf::from("/Applications/DSH Gemini.app/Contents/MacOS/dsh-gemini-mcp")
+}
+
+/// Ensures a space-free symlink at `~/.dsh-gemini/bin/dsh-gemini-mcp` pointing to the
+/// bundled `dsh-gemini-mcp` binary inside `DSH Gemini.app`, and returns that path.
+///
+/// Gemini.app invokes MCP `command` entries through a shell without quoting spaces, so
+/// pointing directly to `/Applications/DSH Gemini.app/...` splits on whitespace (exit 127).
+pub fn default_mcp_command() -> PathBuf {
+    let target = resolved_bundle_shim_path();
+    let link_dir = data_dir().join("bin");
+    let link_path = link_dir.join("dsh-gemini-mcp");
+    if std::fs::create_dir_all(&link_dir).is_ok() {
+        let already_ok = std::fs::read_link(&link_path)
+            .map(|existing| existing == target)
+            .unwrap_or(false);
+        if already_ok {
+            return link_path;
+        }
+        let _ = std::fs::remove_file(&link_path);
+        if std::os::unix::fs::symlink(&target, &link_path).is_ok() {
+            return link_path;
+        }
+    }
+    target
 }
 
 /// Non-mutating check of `~/.gemini/config/mcp_config.json` for `server_name`.

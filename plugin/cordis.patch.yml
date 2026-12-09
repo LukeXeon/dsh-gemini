@@ -1,11 +1,10 @@
-# Reference Cordis plugin configuration for @dsh-gemini/plugin.
-# Both daemon control and MCP tool bridging run over native macOS XPC (same-UID kernel auth).
+# Bundle layer applied when a DSH profile lists @dsh-gemini/plugin (`dsh plugin --profile web add link:<checkout>/plugin`).
+# Both daemon control and MCP tool bridging run over native macOS XPC (`io.dsh.gemini-daemon.xpc`, same-UID kernel auth).
 # No local TCP ports or shared token files are required.
-plugins:
-  group:dsh-gemini:
-    ~dsh-gemini:
-      @dsh-gemini/plugin:
-        provider: gemini-desktop
-        mcpServerName: dsh
+- insert:
+    - id: dsh-gemini
+      name: '@dsh-gemini/plugin'
+      config:
+        provider: 'gemini-desktop'
+        mcpServerName: 'dsh'
         autoRegisterMcp: true
-        autoStartDaemon: true
