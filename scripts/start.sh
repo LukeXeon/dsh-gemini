@@ -3,9 +3,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PATH="${DSH_GEMINI_APP_DIR:-$HOME/Applications}/DSH Gemini.app"
-PATCH_FILE="$HOME/.dsh/profiles/web/cordis.patch.yml"
-if [[ ! -f "$PATCH_FILE" ]]; then
-  PATCH_FILE="$ROOT/plugin/cordis.patch.yml"
+PROFILE_PATCH_FILE="${DSH_PROFILE_DIR:-$HOME/.dsh/profiles/web}/cordis.patch.yml"
+PATCH_ARGS=()
+if [[ -n "${DSH_GEMINI_PATCH_FILE:-}" ]]; then
+  PATCH_ARGS=(--patch "$DSH_GEMINI_PATCH_FILE")
+elif [[ ! -f "$PROFILE_PATCH_FILE" ]] || ! grep -Eq 'id:[[:space:]]*["'\'']?dsh-gemini["'\'']?' "$PROFILE_PATCH_FILE" 2>/dev/null; then
+  PATCH_ARGS=(--patch "$ROOT/plugin/cordis.patch.yml")
 fi
 
 if [[ ! -d "$APP_PATH" ]]; then
@@ -42,9 +45,9 @@ fi
 echo "[dsh-gemini] Daemon ready. Starting DeepSeek Harness Web UI..."
 if [[ -n "$DSH_CWD" && -f "$DSH_CWD/package.json" ]] && command -v pnpm >/dev/null 2>&1; then
   cd "$DSH_CWD"
-  exec pnpm dsh web --patch "$PATCH_FILE" "$@"
+  exec pnpm dsh web "${PATCH_ARGS[@]}" "$@"
 elif command -v dsh >/dev/null 2>&1; then
-  exec dsh web --patch "$PATCH_FILE" "$@"
+  exec dsh web "${PATCH_ARGS[@]}" "$@"
 else
-  exec npx --yes @deepseek-ai/dsh web --patch "$PATCH_FILE" "$@"
+  exec npx --yes @deepseek-ai/dsh web "${PATCH_ARGS[@]}" "$@"
 fi
