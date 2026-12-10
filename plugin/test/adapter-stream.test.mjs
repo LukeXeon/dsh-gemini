@@ -131,7 +131,10 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     const finish1 = chunks1.at(-1)
     assert.equal(finish1.type, 'finish')
     assert.equal(finish1.reason.kind, 'stop')
-    assert.deepEqual(finish1.replayState.response, { geminiChatId: 'chat_1', syncedCount: 2, sessionId: 'sess_1' })
+    assert.equal(finish1.replayState.response.geminiChatId, 'chat_1')
+    assert.equal(finish1.replayState.response.syncedCount, 2)
+    assert.equal(finish1.replayState.response.sessionId, 'sess_1')
+    assert.match(finish1.replayState.response.lastSyncedAnchor, /^assistant:[0-9a-f]{20}$/)
 
     // Verify estimated usage chunk is emitted right before finish
     const usage1 = chunks1.at(-2)
@@ -394,17 +397,13 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     assert.ok(tcEnd, 'Step 1 should yield a native tool-call block')
     assert.equal(tcEnd.block.name, 'read')
     assert.deepEqual(JSON.parse(tcEnd.block.arguments), { path: 'README.md' })
-    assert.deepEqual(step1Chunks.at(-1), {
-      type: 'finish',
-      reason: { kind: 'tool-calls' },
-      replayState: {
-        response: {
-          geminiChatId: 'chat_bridge',
-          syncedCount: 1,
-          sessionId: 'sess_bridge',
-        },
-      },
-    })
+    const step1Finish = step1Chunks.at(-1)
+    assert.equal(step1Finish.type, 'finish')
+    assert.equal(step1Finish.reason.kind, 'tool-calls')
+    assert.equal(step1Finish.replayState.response.geminiChatId, 'chat_bridge')
+    assert.equal(step1Finish.replayState.response.syncedCount, 1)
+    assert.equal(step1Finish.replayState.response.sessionId, 'sess_bridge')
+    assert.match(step1Finish.replayState.response.lastSyncedAnchor, /^user:[0-9a-f]{20}$/)
 
     // Step 2: DSH executes the tool natively and calls adapter.stream() with role:'tool' result
     const step2Chunks = []
@@ -447,7 +446,10 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     const finish2 = step2Chunks.at(-1)
     assert.equal(finish2.type, 'finish')
     assert.equal(finish2.reason.kind, 'stop')
-    assert.deepEqual(finish2.replayState.response, { geminiChatId: 'chat_bridge', syncedCount: 4, sessionId: 'sess_bridge' })
+    assert.equal(finish2.replayState.response.geminiChatId, 'chat_bridge')
+    assert.equal(finish2.replayState.response.syncedCount, 4)
+    assert.equal(finish2.replayState.response.sessionId, 'sess_bridge')
+    assert.match(finish2.replayState.response.lastSyncedAnchor, /^assistant:[0-9a-f]{20}$/)
   } finally {
     try { endSse?.() } catch {}
     await new Promise(resolve => mockDaemon.close(resolve))
@@ -772,4 +774,143 @@ test('pickSafeAllowCardButton skips Always allow / deny buttons and never falls 
     ]),
     { id: 'card-run', title: 'Run' },
   )
+})
+
+test('Adapter calibrates 256k contextWindow, emits IMAGE_OFFLOAD_REQUIRED above 10 images, and gates confirmation card ownership', async () => {
+  const turnRequests = []
+  const cardPresses = []
+  const mockDaemon = createServer(async (req, res) => {
+    let body = ''
+    for await (const c of req) body += c.toString('utf8')
+    if (req.url === '/models') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        phase: 'ready',
+        models: ['Gemini 3.1 Pro'],
+        currentModel: 'Gemini 3.1 Pro',
+      }))
+      return
+    }
+    if (req.url?.endsWith('/card') && req.method === 'POST') {
+      cardPresses.push(JSON.parse(body))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/turns' && req.method === 'POST') {
+      const payload = JSON.parse(body)
+      turnRequests.push(payload)
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = ev => res.write(`data: ${JSON.stringify(ev)}\n\n`)
+      send({ type: 'started', chatId: 'chat_cards', turnId: 1 })
+      send({
+        type: 'observation',
+        chatId: 'chat_cards',
+        turnId: 1,
+        steps: [],
+        markdown: '',
+        card: {
+          key: 'ext_cmd_1',
+          title: 'Run Command',
+          toolDisplay: 'client:run_command',
+          details: 'rm -rf /tmp/foo',
+          buttons: [
+            { id: 'ext_allow', title: 'Allow once' },
+            { id: 'ext_cancel', title: 'Cancel' },
+          ],
+        },
+      })
+      send({
+        type: 'observation',
+        chatId: 'chat_cards',
+        turnId: 1,
+        steps: [],
+        markdown: 'ok',
+        card: {
+          key: 'own_dsh_1',
+          title: 'Allow MCP tool',
+          toolDisplay: 'dsh:custom_plugin_read',
+          buttons: [
+            { id: 'dsh_allow', title: 'Allow once' },
+            { id: 'dsh_cancel', title: 'Cancel' },
+          ],
+        },
+      })
+      send({ type: 'done', chatId: 'chat_cards', turnId: 1, reason: 'completed', markdown: 'ok!' })
+      res.end()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
+    const externalReviews = []
+    const adapter = new GeminiDesktopAdapter(
+      client,
+      new TurnBridgeRegistry(),
+      () => undefined,
+      'dsh',
+      undefined,
+      undefined,
+      undefined,
+      {
+        async decideExternalCardApproval(info) {
+          externalReviews.push(info.card.key)
+          return 'deny'
+        },
+      },
+    )
+
+    // 1. resolveModel exposes calibrated 256k contextWindow so DSH compacts before hidden cloud compaction
+    const resolved = await adapter.resolveModel('gemini-desktop', 'Gemini 3.1 Pro')
+    assert.equal(resolved.context.contextWindow, 256_000)
+    assert.equal(resolved.reasoning, undefined)
+
+    // 2. IMAGE_OFFLOAD_REQUIRED triggered when >10 images are sent in a single turn
+    const elevenImages = Array.from({ length: 11 }, (_, idx) => ({
+      type: 'image',
+      attachment: {
+        attachmentId: `img_${idx}`,
+        mediaType: 'image/png',
+        bytes: 16,
+        width: 32,
+        height: 32,
+      },
+    }))
+    const offloadChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_offload',
+      messages: [{ role: 'user', content: elevenImages }],
+    })) {
+      offloadChunks.push(ch)
+    }
+    assert.equal(offloadChunks.at(-1).reason.kind, 'error')
+    assert.equal(offloadChunks.at(-1).reason.failure.code, 'IMAGE_OFFLOAD_REQUIRED')
+    assert.equal(offloadChunks.at(-1).reason.failure.offloadImages, 1)
+    assert.equal(turnRequests.length, 0, 'IMAGE_OFFLOAD_REQUIRED must short-circuit before opening daemon turn')
+
+    // 3. Primary turn enforces card ownership (external denied via callback, own dsh MCP allowed)
+    for await (const _ of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_cards',
+      messages: [{ role: 'user', content: 'test card ownership' }],
+    })) {
+      // drain
+    }
+    await new Promise(r => setTimeout(r, 40))
+    assert.equal(turnRequests.length, 1)
+    assert.deepEqual(externalReviews, ['ext_cmd_1'])
+    assert.ok(cardPresses.some(p => p.cardKey === 'ext_cmd_1' && p.buttonId === 'ext_cancel'))
+    assert.ok(cardPresses.some(p => p.cardKey === 'own_dsh_1' && p.buttonId === 'dsh_allow'))
+  } finally {
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
 })

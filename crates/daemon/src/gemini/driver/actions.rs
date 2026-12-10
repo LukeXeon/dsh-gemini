@@ -630,16 +630,53 @@ impl Driver {
                 },
             );
 
+            // If Usage Limits initially failed with `USAGE_LIMITS_ERROR`, click `Retry` / `Reload` once automatically.
+            if let Some((ref tree, ref q)) = snapshot {
+                if q.error.is_some() {
+                    if let Some(retry_btn) = tree.find(&|n| {
+                        n.role == "AXButton"
+                            && (n.title.trim() == sel.usage_retry
+                                || n.desc.trim() == sel.usage_retry
+                                || n.help.trim() == sel.usage_retry
+                                || n.help == sel.usage_reload
+                                || n.desc == sel.usage_reload
+                                || n.title == sel.usage_reload
+                                || matches!(
+                                    n.title.trim(),
+                                    "Retry" | "重试" | "Reload" | "重新加载"
+                                ))
+                    }) {
+                        if retry_btn.el.press().is_ok() {
+                            if let Some(recovered) = wait_for(
+                                Duration::from_millis(1800),
+                                Duration::from_millis(120),
+                                || {
+                                    let mut b = 1500;
+                                    let t = sw.tree(24, &mut b, &|_| false);
+                                    let fq = ui::parse_usage_limits(sel, &t);
+                                    (fq.error.is_none()
+                                        && (!fq.pools.is_empty() || fq.credits_remaining.is_some()))
+                                    .then_some((t, fq))
+                                },
+                            ) {
+                                snapshot = Some(recovered);
+                            }
+                        }
+                    }
+                }
+            }
+
             // When reusing the persistently parked SettingsWindow (or if cached RPC data is minutes old),
             // press the pure-AX `Reload` button so figures refresh without closing/reopening the window.
             if let Some((ref tree, ref q)) = snapshot {
                 let is_just_now =
                     q.source_updated_text.as_deref() == Some(sel.usage_updated_just_now.as_str());
-                let should_reload = (already_open && !is_just_now)
-                    || q.source_updated_text
-                        .as_deref()
-                        .map(|s| sel.usage_updated_min_ago.is_match(s))
-                        .unwrap_or(false);
+                let should_reload = q.error.is_none()
+                    && ((already_open && !is_just_now)
+                        || q.source_updated_text
+                            .as_deref()
+                            .map(|s| sel.usage_updated_min_ago.is_match(s))
+                            .unwrap_or(false));
                 if should_reload {
                     if let Some(reload_btn) = tree.find(&|n| {
                         n.role == "AXButton"
@@ -657,7 +694,9 @@ impl Driver {
                                     let fq = ui::parse_usage_limits(sel, &t);
                                     let just_now = fq.source_updated_text.as_deref()
                                         == Some(sel.usage_updated_just_now.as_str());
-                                    (just_now && !fq.pools.is_empty()).then_some((t, fq))
+                                    (just_now
+                                        && (!fq.pools.is_empty() || fq.credits_remaining.is_some()))
+                                    .then_some((t, fq))
                                 },
                             ) {
                                 snapshot = Some(fresh);

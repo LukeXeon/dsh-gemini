@@ -29,6 +29,13 @@ export interface ImageRequestTarget {
 
 export interface AttachmentStoreLike {
   readImage(ref: ImageAttachmentRef, signal?: AbortSignal): Promise<StoredImageAttachment>
+  readImageRequest?(ref: ImageAttachmentRef, target: ImageRequestTarget, signal?: AbortSignal): Promise<StoredImageAttachment>
+  imageHostPath?(ref: ImageAttachmentRef): string | undefined
+}
+
+export interface LlmRetryPolicyLike {
+  readonly maxRetries?: number
+  readonly retryableCodes?: readonly string[]
 }
 
 export type ContentBlock =
@@ -111,7 +118,7 @@ export type StreamChunk =
       | { kind: 'stop' }
       | { kind: 'tool-calls' }
       | { kind: 'aborted'; failure: { message: string; code: string } }
-      | { kind: 'error'; failure: { message: string; code: string } }
+      | { kind: 'error'; failure: { message: string; code: string; offloadImages?: number } }
     replayState?: { response: unknown; blocks?: readonly unknown[] }
   }
 
@@ -133,6 +140,19 @@ export interface AgentPresetScopeLease {
 
 export interface AgentPresetRegistryLike {
   acquireScope(id?: string): Promise<AgentPresetScopeLease>
+  list?(): ReadonlyArray<{ readonly id: string }>
+}
+
+export interface ApprovalServiceLike {
+  overrideOf?(session: SessionLike): 'ask' | 'never' | null
+  effectivePolicy?(session: SessionLike): 'ask' | 'never'
+  request?(req: {
+    agent: unknown
+    toolName: string
+    summary?: string
+    reason?: string
+    signal?: AbortSignal
+  }): Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>
 }
 
 export interface SessionEventLike {
@@ -227,6 +247,7 @@ export interface DshContext {
   agentPresets?: AgentPresetRegistryLike
   agentDefaultModel?: AgentDefaultModelLike
   webServer?: WebServerLike
+  approval?: ApprovalServiceLike
   tools: {
     get?(name: string, scope?: unknown): DshToolDefinition | undefined
     getAll(scope?: unknown): readonly DshToolDefinition[]
@@ -234,6 +255,7 @@ export interface DshContext {
       calls: Array<{ type: 'tool-call'; id: string; name: string; arguments: string }>
       signal: AbortSignal
       agent?: unknown
+      toolStep?: unknown
       log?: { turn: number; step: number }
     }): Promise<{
       results: Array<{

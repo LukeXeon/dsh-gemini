@@ -4,7 +4,3 @@
 - insert:
     - id: dsh-gemini
       name: '@dsh-gemini/plugin'
-      config:
-        provider: 'gemini-desktop'
-        mcpServerName: 'dsh'
-        autoRegisterMcp: true

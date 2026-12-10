@@ -366,7 +366,7 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
       assert.equal(id, 'react')
       return fakeReact
     })
-    let slotReg = null
+    const slotRegs = new Map()
     const localeRegs = []
     const clientCleanups = []
     clientPlugin.apply({
@@ -388,17 +388,41 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
       },
       slots: {
         inject(target, cb) {
-          assert.equal(target, 'conversation.composer.dock')
+          assert.ok(
+            target === 'conversation.composer.dock' || target === 'shell.quota-notice',
+            `Unexpected slot target: ${target}`,
+          )
           cb()
         },
         register(spec, component) {
-          slotReg = { spec, component }
+          slotRegs.set(spec.name, { spec, component })
         },
       },
     })
-    assert.equal(slotReg.spec.name, 'conversation.composer.dock')
-    assert.equal(slotReg.spec.id, 'dsh-gemini-status')
+    assert.equal(slotRegs.get('conversation.composer.dock')?.spec.id, 'dsh-gemini-status')
+    assert.equal(slotRegs.get('shell.quota-notice')?.spec.id, 'dsh-gemini-quota-notice')
+    assert.equal(typeof slotRegs.get('shell.quota-notice')?.spec.select, 'function')
     assert.deepEqual(localeRegs, ['dsh-gemini:en', 'dsh-gemini:zh'])
+
+    // Verify SSE negotiation on `/dsh-gemini/status` when Accept: text/event-stream is sent
+    let sseCode = 0
+    let sseChunks = ''
+    let sseCloseCb = null
+    await registeredRoute.handler(
+      { method: 'GET', headers: { accept: 'text/event-stream' } },
+      {
+        writableEnded: false,
+        destroyed: false,
+        writeHead(code) { sseCode = code },
+        write(chunk) { sseChunks += String(chunk ?? '') },
+        end() {},
+        on(ev, cb) { if (ev === 'close') sseCloseCb = cb },
+      },
+    )
+    sseCloseCb?.()
+    assert.equal(sseCode, 200)
+    assert.match(sseChunks, /^data: \{/)
+    assert.ok(!sseChunks.includes(statusNegotiatedToken))
 
     for (const c of clientCleanups) c()
     assert.deepEqual(localeRegs, [], 'Client locale registrations must dispose cleanly')
@@ -478,8 +502,10 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
         inject(_slot, fn) {
           return fn()
         },
-        register(_meta, comp) {
-          registeredComp = comp
+        register(meta, comp) {
+          if (meta && meta.name === 'conversation.composer.dock') {
+            registeredComp = comp
+          }
           return () => {}
         },
       },

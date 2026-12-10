@@ -115,6 +115,10 @@ export class McpBridgeServer {
     return this._clientConnected
   }
 
+  get inFlightCalls(): number {
+    return this._inFlightCalls
+  }
+
   getStats(): McpBridgeStats {
     const currentTools = this.hooks.listTools()
     return {
@@ -304,10 +308,12 @@ export class McpBridgeServer {
 
       const reqAbort = new AbortController()
       this.activeRequestAborts.add(reqAbort)
+      // Bind ONLY to `res` ('close' before `writableFinished`), never `req`: Node's IncomingMessage
+      // readable stream emits 'close' as soon as `for await (const chunk of req)` finishes reading
+      // the POST body, even while the HTTP socket is still open waiting for the tool result.
       const onClose = () => {
         if (!res.writableFinished) reqAbort.abort()
       }
-      req.on('close', onClose)
       res.on('close', onClose)
 
       try {
@@ -391,7 +397,6 @@ export class McpBridgeServer {
         }
       } finally {
         this.activeRequestAborts.delete(reqAbort)
-        req.off('close', onClose)
         res.off('close', onClose)
       }
     } catch {

@@ -146,55 +146,11 @@ export const Config: NativeSchemaNode & {
     'object',
     {
       description: {
-        en: 'Gemini Desktop task-mode LLM adapter and native MCP bridge configuration.',
-        zh: 'Gemini 桌面版任务模式模型适配器与原生 MCP 桥接配置。',
+        en: 'Zero-configuration Gemini Desktop task-mode LLM adapter and native MCP bridge.',
+        zh: '零配置 Gemini 桌面版任务模式模型适配器与原生 MCP 桥接。',
       },
     },
-    {
-      daemonAppPath: node('string', {
-        description: {
-          en: 'Optional path to standalone DSH Gemini.app bundle for auto-launch.',
-          zh: '独立 DSH Gemini.app 应用包路径（用于按需自动拉起）。',
-        },
-      }),
-      autoStartDaemon: node('boolean', {
-        default: true,
-        description: {
-          en: 'Automatically launch DSH Gemini.app when DSH starts if the daemon is offline.',
-          zh: 'DSH 启动时若守护进程未在线，自动后台拉起 DSH Gemini.app。',
-        },
-      }),
-      provider: node('string', {
-        default: 'gemini-desktop',
-        min: 1,
-        description: {
-          en: 'LLM provider route ID registered in DSH model selector.',
-          zh: '注册到 DSH 模型选择器的模型提供方路由标识。',
-        },
-      }),
-      mcpServerName: node('string', {
-        default: 'dsh',
-        min: 1,
-        description: {
-          en: 'MCP server key managed in ~/.gemini/config/mcp_config.json.',
-          zh: '写入 ~/.gemini/config/mcp_config.json 的 MCP 服务名称。',
-        },
-      }),
-      autoRegisterMcp: node('boolean', {
-        default: true,
-        description: {
-          en: 'Automatically register the MCP bridge entry in ~/.gemini/config/mcp_config.json.',
-          zh: '启动时自动将本地 MCP 桥写入 ~/.gemini/config/mcp_config.json。',
-        },
-      }),
-      cleanupChatOnArchive: node('boolean', {
-        default: true,
-        description: {
-          en: 'Automatically delete the bound Gemini sidebar chat when a DSH session is archived.',
-          zh: '在 DSH 中归档会话时，自动回收并删除对应的 Gemini 侧栏对话。',
-        },
-      }),
-    },
+    {},
   ),
   '~standard': {
     version: 1,

@@ -242,6 +242,11 @@ impl Worker {
                     return QuotaState::Low;
                 }
             }
+            if let Some(credits) = qd.credits_remaining {
+                if credits <= 0 {
+                    return QuotaState::Exhausted;
+                }
+            }
         }
         if pane_low {
             QuotaState::Low

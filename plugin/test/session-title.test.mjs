@@ -15,14 +15,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
   assert.ok(!distFiles.includes('opencode-free.js'), 'opencode-free.js must be completely removed from dist/')
   assert.deepEqual(
     Object.keys(Config.dict ?? {}).sort(),
-    [
-      'autoRegisterMcp',
-      'autoStartDaemon',
-      'cleanupChatOnArchive',
-      'daemonAppPath',
-      'mcpServerName',
-      'provider',
-    ],
+    [],
     'Plugin Config must remain strictly free of extra user-config knobs',
   )
 

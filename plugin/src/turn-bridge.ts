@@ -6,6 +6,82 @@ import type { McpToolContentBlock } from './mcp-bridge.js'
 import { appendNewInput, convertToolContentToMcpBlocks } from './adapter-prompt.js'
 
 const MAX_ABORTED_SESSIONS = 200
+export const MAX_CONCURRENT_GEMINI_TURNS = 12
+
+/**
+ * Global FIFO concurrency gate aligned 1-to-1 with the Rust daemon's 12-turn cap (`MAX_CONCURRENT_ACTIVE_TURNS`).
+ * Queues excess concurrent turns smoothly instead of failing immediately when >12 sessions run simultaneously.
+ */
+export class TurnConcurrencyGate {
+  private active = 0
+  private readonly waiters: Array<{ grant: () => void; cancel: () => void }> = []
+
+  constructor(private readonly capacity = MAX_CONCURRENT_GEMINI_TURNS) {}
+
+  async acquire(signal?: AbortSignal): Promise<({ release: () => void; yieldTemporarily: () => () => void }) | 'aborted'> {
+    if (signal?.aborted) return 'aborted'
+    if (this.active < this.capacity) {
+      this.active++
+      return this.makeLease()
+    }
+    return await new Promise((resolve) => {
+      const entry = {
+        grant: () => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve(this.makeLease())
+        },
+        cancel: () => {
+          resolve('aborted')
+        },
+      }
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(entry)
+        if (idx !== -1) this.waiters.splice(idx, 1)
+        entry.cancel()
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.waiters.push(entry)
+    })
+  }
+
+  private grantNextOrDecrement(): void {
+    const next = this.waiters.shift()
+    if (next) {
+      next.grant()
+    } else {
+      this.active = Math.max(0, this.active - 1)
+    }
+  }
+
+  private makeLease(): { release: () => void; yieldTemporarily: () => () => void } {
+    let held = true
+    let closed = false
+    return {
+      release: () => {
+        if (closed) return
+        closed = true
+        if (held) {
+          held = false
+          this.grantNextOrDecrement()
+        }
+      },
+      yieldTemporarily: () => {
+        if (closed || !held) return () => {}
+        held = false
+        this.grantNextOrDecrement()
+        let reclaimed = false
+        return () => {
+          if (reclaimed || closed) return
+          reclaimed = true
+          // Reclaim synchronously without deadlocking active turns; temporary slight over-subscription
+          // upon parent wakeup drains naturally as turns complete.
+          held = true
+          this.active++
+        }
+      },
+    }
+  }
+}
 
 export interface McpToolResult {
   content: McpToolContentBlock[]
@@ -109,6 +185,7 @@ export class ActiveTurnController {
   private settlePromise: Promise<void> | null = null
   private unpark: (() => void) | undefined
   private leaveSession: (() => void) | undefined
+  private concurrencyLease: { release: () => void; yieldTemporarily: () => () => void } | undefined
 
   readonly awaitingResults = new Map<string, PendingToolCall>()
   readonly pressedCards = new Set<string>()
@@ -117,6 +194,7 @@ export class ActiveTurnController {
   emittedStepsCount = 0
   emittedText = ''
   totalReasoning = ''
+  lastToolCallArrivedAt = 0
 
   constructor(
     readonly turnId: number,
@@ -129,8 +207,10 @@ export class ActiveTurnController {
     private releaseWindowLock?: () => void,
     private readonly onDelivered?: (chatId: string | undefined, syncedCount: number) => void,
     private readonly onChatTitle?: (rawTitle: string | null | undefined) => void,
+    concurrencyLease?: { release: () => void; yieldTemporarily: () => () => void },
   ) {
     this.activeChatId = initialChatId
+    this.concurrencyLease = concurrencyLease
     void this.pumpSse(payload)
   }
 
@@ -138,6 +218,12 @@ export class ActiveTurnController {
     const fn = this.releaseWindowLock
     this.releaseWindowLock = undefined
     return fn
+  }
+
+  detachConcurrencyLease(): { release: () => void; yieldTemporarily: () => () => void } | undefined {
+    const lease = this.concurrencyLease
+    this.concurrencyLease = undefined
+    return lease
   }
 
   attachSessionLeave(fn: (() => void) | undefined): void {
@@ -198,19 +284,60 @@ export class ActiveTurnController {
     }
   }
 
-  enqueueToolCall(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
+  enqueueToolCall(
+    name: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<McpToolResult> {
     if (this.disposed) {
       return Promise.resolve({
         content: [{ type: 'text', text: 'Turn already ended' }],
         isError: true,
       })
     }
+    if (signal?.aborted) {
+      return Promise.resolve({
+        content: [{ type: 'text', text: 'MCP client disconnected before dispatch' }],
+        isError: true,
+      })
+    }
+    this.lastToolCallArrivedAt = Date.now()
     const callId = `gemini-mcp-${randomUUID()}`
     const argumentsJson = JSON.stringify(args)
     return new Promise<McpToolResult>((resolve, reject) => {
+      let settled = false
+      const cleanupAbort = () => {
+        signal?.removeEventListener('abort', onClientAbort)
+      }
+      const wrappedResolve = (res: McpToolResult) => {
+        if (settled) return
+        settled = true
+        cleanupAbort()
+        resolve(res)
+      }
+      const wrappedReject = (err: Error) => {
+        if (settled) return
+        settled = true
+        cleanupAbort()
+        reject(err)
+      }
+      const onClientAbort = () => {
+        // Remove from queue if not yet yielded to DSH, or drop from awaitingResults so a client
+        // HTTP timeout (`REMOTE_TOOL_TIMEOUT`) never leaves a zombie entry blocking the turn.
+        const qIdx = this.queue.findIndex(item => item.kind === 'tool-call' && item.call.callId === callId)
+        if (qIdx !== -1) {
+          this.queue.splice(qIdx, 1)
+        }
+        this.awaitingResults.delete(callId)
+        wrappedResolve({
+          content: [{ type: 'text', text: 'Tool call cancelled because MCP client disconnected' }],
+          isError: true,
+        })
+      }
+      signal?.addEventListener('abort', onClientAbort, { once: true })
       this.push({
         kind: 'tool-call',
-        call: { callId, name, arguments: argumentsJson, resolve, reject },
+        call: { callId, name, arguments: argumentsJson, resolve: wrappedResolve, reject: wrappedReject },
       })
     })
   }
@@ -353,15 +480,21 @@ export class ActiveTurnController {
    */
   async disposeAndSettle(abortGemini: boolean, releaseWindow = true): Promise<void> {
     this.teardownLocalState()
-    if (!abortGemini) {
-      if (this.settlePromise) {
-        await this.settlePromise
-      }
+    const releaseLocks = () => {
       if (releaseWindow) {
+        const lease = this.concurrencyLease
+        this.concurrencyLease = undefined
+        lease?.release()
         const rel = this.releaseWindowLock
         this.releaseWindowLock = undefined
         rel?.()
       }
+    }
+    if (!abortGemini) {
+      if (this.settlePromise) {
+        await this.settlePromise
+      }
+      releaseLocks()
       return
     }
 
@@ -385,11 +518,7 @@ export class ActiveTurnController {
     try {
       await this.settlePromise
     } finally {
-      if (releaseWindow) {
-        const rel = this.releaseWindowLock
-        this.releaseWindowLock = undefined
-        rel?.()
-      }
+      releaseLocks()
     }
   }
 
@@ -400,6 +529,9 @@ export class ActiveTurnController {
     }
     this.teardownLocalState()
     if (releaseWindow) {
+      const lease = this.concurrencyLease
+      this.concurrencyLease = undefined
+      lease?.release()
       const rel = this.releaseWindowLock
       this.releaseWindowLock = undefined
       rel?.()
@@ -503,13 +635,14 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     sid: string | undefined,
     toolName: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<McpToolResult> | undefined {
     if (sid) {
       const exact = this.turns.get(sid)
-      return exact ? exact.enqueueToolCall(toolName, args) : undefined
+      return exact ? exact.enqueueToolCall(toolName, args, signal) : undefined
     }
     if (this.turns.size === 1) {
-      return this.turns.values().next().value?.enqueueToolCall(toolName, args)
+      return this.turns.values().next().value?.enqueueToolCall(toolName, args, signal)
     }
     return undefined
   }

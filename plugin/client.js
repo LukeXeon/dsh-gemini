@@ -28,6 +28,8 @@ window.__ModuleLoader__.load({
       'dialog.noticeError': 'Gemini desktop encountered an error.',
       'pool.fiveHour': '5-hour limit',
       'pool.weekly': 'Weekly limit',
+      'quotaToast.heading': 'Gemini Quota Reached',
+      'quotaToast.dismiss': 'Dismiss',
     }
 
     const ZH_DICT = {
@@ -52,6 +54,8 @@ window.__ModuleLoader__.load({
       'dialog.noticeError': 'Gemini 桌面端出现异常。',
       'pool.fiveHour': '5 小时额度',
       'pool.weekly': '每周额度',
+      'quotaToast.heading': 'Gemini 额度已达上限',
+      'quotaToast.dismiss': '知道了',
     }
 
     const STYLES = [
@@ -84,7 +88,23 @@ window.__ModuleLoader__.load({
       '.dsh-gemini-meta{margin:8px 0 0;padding:8px 0 0;border-top:0.5px solid var(--dsw-alias-border-l2);display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;}',
       '.dsh-gemini-meta dt{color:var(--dsw-alias-label-tertiary);font-weight:400;}',
       '.dsh-gemini-meta dd{margin:0;text-align:right;color:var(--dsw-alias-label-primary);font-weight:500;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.dsh-gemini-quota-overlay{position:fixed;z-index:1200;top:max(16px,var(--dsh-frame-overlay-top,16px));right:16px;width:min(320px,calc(100vw - 32px));box-sizing:border-box;padding:12px 14px;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;}',
+      '.dsh-gemini-quota-close{border:none;border-radius:var(--dsw-radius-sm,6px);padding:2px 8px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:11px;line-height:18px;cursor:pointer;}',
+      '.dsh-gemini-quota-close:hover{opacity:0.88;}',
     ].join('\n')
+
+    function resolveEndpoint(relPath) {
+      const clean = String(relPath || '').replace(/^\/+/, '')
+      try {
+        const base = (typeof document !== 'undefined' && document.baseURI)
+          ? document.baseURI
+          : (typeof window !== 'undefined' && window.location && window.location.href ? window.location.href : '')
+        if (!base) return `/${clean}`
+        return new URL(clean, base).toString()
+      } catch {
+        return `/${clean}`
+      }
+    }
 
     function formatTemplate(template, vars) {
       if (!vars) return template
@@ -136,9 +156,160 @@ window.__ModuleLoader__.load({
       return String(v)
     }
 
+    /**
+     * Shared live status store backed by `/dsh-gemini/status` (SSE via `Accept: text/event-stream`
+     * with automatic 10s JSON fallback polling). Starts lazily on first active React subscriber
+     * and tears down cleanly when subscribers unmount or the plugin disposes.
+     */
+    function createLiveStatusStore() {
+      let snapshot = null
+      let lastSelectedProvider = null
+      const listeners = new Set()
+      let eventSource = null
+      let pollTimer = null
+      let sseConnected = false
+      let disposed = false
+
+      const emit = (next) => {
+        snapshot = next
+        listeners.forEach((fn) => {
+          try { fn(next) } catch {}
+        })
+      }
+
+      const fetchOnce = async () => {
+        if (disposed || typeof fetch !== 'function') return
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return
+        }
+        try {
+          const res = await fetch(resolveEndpoint('dsh-gemini/status'), {
+            credentials: 'same-origin',
+            cache: 'no-store',
+          })
+          if (!res.ok) {
+            if (res.status !== 401 && snapshot) {
+              emit({ ...snapshot, online: false, phase: 'offline' })
+            }
+            return
+          }
+          const json = await res.json()
+          if (!disposed) emit(json)
+        } catch {
+          if (!disposed && snapshot) {
+            emit({ ...snapshot, online: false, phase: 'offline' })
+          }
+        }
+      }
+
+      const closeSse = () => {
+        sseConnected = false
+        if (eventSource) {
+          try { eventSource.close() } catch {}
+          eventSource = null
+        }
+      }
+
+      const openSse = () => {
+        if (disposed || eventSource || typeof EventSource === 'undefined') return
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+        try {
+          const es = new EventSource(resolveEndpoint('dsh-gemini/status'), { withCredentials: true })
+          eventSource = es
+          es.onopen = () => {
+            sseConnected = true
+          }
+          es.onmessage = (ev) => {
+            if (disposed || !ev || !ev.data) return
+            try {
+              const parsed = JSON.parse(ev.data)
+              sseConnected = true
+              emit(parsed)
+            } catch {}
+          }
+          es.onerror = () => {
+            sseConnected = false
+            closeSse()
+          }
+        } catch {
+          sseConnected = false
+        }
+      }
+
+      const onVisibilityChange = () => {
+        if (disposed || typeof document === 'undefined') return
+        if (document.visibilityState === 'hidden') {
+          closeSse()
+        } else {
+          void fetchOnce()
+          openSse()
+        }
+      }
+
+      const startTransport = () => {
+        if (disposed || pollTimer) return
+        void fetchOnce()
+        openSse()
+        pollTimer = setInterval(() => {
+          if (!sseConnected) {
+            void fetchOnce()
+            openSse()
+          }
+        }, 10000)
+        if (pollTimer && typeof pollTimer.unref === 'function') {
+          pollTimer.unref()
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibilityChange)
+        }
+      }
+
+      const pauseTransport = () => {
+        closeSse()
+        if (pollTimer) {
+          clearInterval(pollTimer)
+          pollTimer = null
+        }
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onVisibilityChange)
+        }
+      }
+
+      return {
+        dispose() {
+          disposed = true
+          listeners.clear()
+          pauseTransport()
+        },
+        subscribe(fn) {
+          if (disposed) return () => {}
+          listeners.add(fn)
+          if (listeners.size === 1) startTransport()
+          return () => {
+            listeners.delete(fn)
+            if (listeners.size === 0) pauseTransport()
+          }
+        },
+        getSnapshot() {
+          return snapshot
+        },
+        setSelectedProvider(p) {
+          lastSelectedProvider = p || null
+        },
+        isGeminiQuotaClaimable(owner) {
+          if (!owner || owner.code !== 'QUOTA' || !snapshot) return false
+          const activeProv = lastSelectedProvider || snapshot.defaultProvider
+          return activeProv === snapshot.provider || snapshot.quota === 'exhausted'
+        },
+      }
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
+        const statusStore = createLiveStatusStore()
+        ctx.effect(() => () => statusStore.dispose())
+
         const localeSvc = ctx.get ? ctx.get('locale') : ctx.locale
         let translate = (key, vars) => {
           const lang = (typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')) ? 'zh' : 'en'
@@ -164,7 +335,37 @@ window.__ModuleLoader__.load({
           : null
         const getLocaleSnapshot = (localeSvc && typeof localeSvc.getSnapshot === 'function')
           ? () => localeSvc.getSnapshot()
-          : null
+          : (localeSvc && typeof localeSvc.snapshot === 'function')
+              ? () => localeSvc.snapshot()
+              : null
+
+        function renderQuotaPools(pools) {
+          if (!Array.isArray(pools) || pools.length === 0) {
+            return h('div', { className: 'dsh-gemini-pool-sub' }, translate('dialog.quotaEmpty'))
+          }
+          return pools.map((pool, idx) => {
+            const rem = typeof pool.percentRemaining === 'number' ? pool.percentRemaining : 0
+            return h(
+              'div',
+              { key: `${pool.kind || idx}`, className: 'dsh-gemini-pool' },
+              h(
+                'div',
+                { className: 'dsh-gemini-pool-head' },
+                h('span', { className: 'dsh-gemini-pool-name' }, poolLabel(pool, translate)),
+                h('span', { className: 'dsh-gemini-pool-val' }, `${rem}%`),
+              ),
+              h(
+                'div',
+                { className: 'dsh-gemini-bar-track' },
+                h('div', {
+                  className: 'dsh-gemini-bar-fill',
+                  style: { width: `${Math.max(0, Math.min(100, rem))}%`, background: barColor(rem) },
+                }),
+              ),
+              pool.resetText ? h('div', { className: 'dsh-gemini-pool-sub' }, pool.resetText) : null,
+            )
+          })
+        }
 
         function GeminiComposerPill(props) {
           if (subscribeLocale && getLocaleSnapshot) {
@@ -178,7 +379,7 @@ window.__ModuleLoader__.load({
             ? props.useDocumentPortal()
             : null
 
-          const [status, setStatus] = React.useState(null)
+          const [status, setStatus] = React.useState(statusStore.getSnapshot())
           const [open, setOpen] = React.useState(false)
           const [fallbackCoords, setFallbackCoords] = React.useState(null)
           const btnRef = React.useRef(null)
@@ -205,34 +406,11 @@ window.__ModuleLoader__.load({
           }
 
           React.useEffect(() => {
-            let cancelled = false
-            const load = async () => {
-              if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-                return
-              }
-              try {
-                const res = await fetch('/dsh-gemini/status', { credentials: 'same-origin', cache: 'no-store' })
-                if (!res.ok) {
-                  if (!cancelled && res.status !== 401) {
-                    setStatus(prev => (prev ? { ...prev, online: false, phase: 'offline' } : prev))
-                  }
-                  return
-                }
-                const json = await res.json()
-                if (!cancelled) setStatus(json)
-              } catch {
-                if (!cancelled) {
-                  setStatus(prev => (prev ? { ...prev, online: false, phase: 'offline' } : prev))
-                }
-              }
-            }
-            void load()
-            const timer = setInterval(load, 10000)
-            return () => {
-              cancelled = true
-              clearInterval(timer)
-            }
-          }, [])
+            statusStore.setSelectedProvider(selectedProvider)
+            const current = statusStore.getSnapshot()
+            if (current) setStatus(current)
+            return statusStore.subscribe(next => setStatus(next))
+          }, [selectedProvider])
 
           React.useEffect(() => {
             if (!open) return undefined
@@ -343,30 +521,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'dsh-gemini-section' },
-              pools.length > 0
-                ? pools.map((pool, idx) => {
-                    const rem = typeof pool.percentRemaining === 'number' ? pool.percentRemaining : 0
-                    return h(
-                      'div',
-                      { key: `${pool.kind || idx}`, className: 'dsh-gemini-pool' },
-                      h(
-                        'div',
-                        { className: 'dsh-gemini-pool-head' },
-                        h('span', { className: 'dsh-gemini-pool-name' }, poolLabel(pool, translate)),
-                        h('span', { className: 'dsh-gemini-pool-val' }, `${rem}%`),
-                      ),
-                      h(
-                        'div',
-                        { className: 'dsh-gemini-bar-track' },
-                        h('div', {
-                          className: 'dsh-gemini-bar-fill',
-                          style: { width: `${Math.max(0, Math.min(100, rem))}%`, background: barColor(rem) },
-                        }),
-                      ),
-                      pool.resetText ? h('div', { className: 'dsh-gemini-pool-sub' }, pool.resetText) : null,
-                    )
-                  })
-                : h('div', { className: 'dsh-gemini-pool-sub' }, translate('dialog.quotaEmpty')),
+              renderQuotaPools(pools),
             ),
             hasMeta ? h(
               'dl',
@@ -401,10 +556,91 @@ window.__ModuleLoader__.load({
           )
         }
 
+        function GeminiQuotaNotice(props) {
+          if (subscribeLocale && getLocaleSnapshot) {
+            React.useSyncExternalStore(subscribeLocale, getLocaleSnapshot)
+          }
+          const [status, setStatus] = React.useState(statusStore.getSnapshot())
+          React.useEffect(() => statusStore.subscribe(next => setStatus(next)), [])
+
+          const matched = props && props.matched ? props.matched : props
+          const dismiss = matched && typeof matched.dismiss === 'function' ? matched.dismiss : () => {}
+          const keepOpen = matched && typeof matched.keepOpen === 'function' ? matched.keepOpen : null
+          const fallbackMsg = (matched && matched.message) || translate('dialog.noticeExhausted')
+
+          React.useEffect(() => {
+            const release = keepOpen ? keepOpen() : null
+            const timer = setTimeout(() => {
+              dismiss()
+            }, 12000)
+            if (timer && typeof timer.unref === 'function') timer.unref()
+            return () => {
+              clearTimeout(timer)
+              if (typeof release === 'function') release()
+            }
+          }, [dismiss, keepOpen])
+
+          const pools = (status && Array.isArray(status.quotaPools)) ? status.quotaPools : []
+          const detailText = (status && status.message) || fallbackMsg
+
+          return h(
+            'div',
+            {
+              role: 'alert',
+              className: 'dsh-gemini-quota-overlay',
+              'data-dsh-gemini-quota-notice': 'true',
+            },
+            h('style', null, STYLES),
+            h(
+              'div',
+              { className: 'dsh-gemini-pop-head' },
+              h('span', { className: 'dsh-gemini-pop-title' }, translate('quotaToast.heading')),
+              h(
+                'div',
+                { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+                status && status.accountTier
+                  ? h('span', { className: 'dsh-gemini-pop-tier' }, status.accountTier)
+                  : null,
+                h(
+                  'button',
+                  { type: 'button', className: 'dsh-gemini-quota-close', onClick: dismiss },
+                  translate('quotaToast.dismiss'),
+                ),
+              ),
+            ),
+            h('div', { className: 'dsh-gemini-notice', 'data-tone': 'error' }, detailText),
+            pools.length > 0
+              ? h('div', { className: 'dsh-gemini-section' }, renderQuotaPools(pools))
+              : null,
+            status && status.creditsText
+              ? h(
+                  'dl',
+                  { className: 'dsh-gemini-meta' },
+                  h('dt', null, translate('dialog.credits')),
+                  h('dd', { title: status.creditsText }, status.creditsText),
+                )
+              : null,
+          )
+        }
+
         ctx.slots.inject('conversation.composer.dock', () =>
           ctx.slots.register(
             { name: 'conversation.composer.dock', id: 'dsh-gemini-status', order: 10 },
             GeminiComposerPill,
+          ),
+        )
+
+        ctx.slots.inject('shell.quota-notice', () =>
+          ctx.slots.register(
+            {
+              name: 'shell.quota-notice',
+              id: 'dsh-gemini-quota-notice',
+              order: 20,
+              select(owner) {
+                return statusStore.isGeminiQuotaClaimable(owner) ? owner : null
+              },
+            },
+            GeminiQuotaNotice,
           ),
         )
       },

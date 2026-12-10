@@ -2,6 +2,10 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { RequestMessage } from './dsh-types.js'
 import {
+  computeLatestCompactionHash,
+  findAnchorIndexInMessages,
+  findCurrentTurnSplitIndex,
+  findLastCompactionIndex,
   findLastReplayState,
   isCompactionCheckpointMessage,
   isGeminiReplayState,
@@ -196,13 +200,21 @@ export class SessionSyncStore {
     sid: string | undefined,
     chatId: string | undefined,
     syncedCount: number,
+    meta?: { systemHash?: string; lastSyncedAnchor?: string; compactionHash?: string },
   ): boolean {
     if (!sid || syncedCount <= 0) return false
     if (chatId && !this.deletedChatIds.has(chatId)) {
+      const prev = this.sessionSyncState.get(sid)
+      const systemHash = meta?.systemHash ?? prev?.systemHash
+      const lastSyncedAnchor = meta?.lastSyncedAnchor ?? prev?.lastSyncedAnchor
+      const compactionHash = meta?.compactionHash ?? prev?.compactionHash
       this.setSessionSync(sid, {
         geminiChatId: chatId,
         syncedCount,
         sessionId: sid,
+        ...(systemHash ? { systemHash } : {}),
+        ...(lastSyncedAnchor ? { lastSyncedAnchor } : {}),
+        ...(compactionHash ? { compactionHash } : {}),
       })
       return true
     }
@@ -216,10 +228,12 @@ export class SessionSyncStore {
     messages: readonly RequestMessage[],
   ): { replay: GeminiReplayState | undefined; deliveredCount: number } {
     const hasCompaction = messages.some(isCompactionCheckpointMessage)
+    const currentCompactionHash = hasCompaction ? computeLatestCompactionHash(messages) : undefined
     const rawPersisted = findLastReplayState(messages, sid)
     let deliveredCount = 0
     if (
       rawPersisted
+      && (!hasCompaction || rawPersisted.compactionHash === currentCompactionHash)
       && rawPersisted.syncedCount > 0
       && rawPersisted.syncedCount < messages.length
     ) {
@@ -238,13 +252,60 @@ export class SessionSyncStore {
       }
       const mem = this.sessionSyncState.get(sid)
       if (mem && !this.deletedChatIds.has(mem.geminiChatId)) {
-        if (mem.syncedCount > 0 && mem.syncedCount < messages.length) {
+        const memSameEpoch = !hasCompaction || mem.compactionHash === currentCompactionHash
+        if (memSameEpoch && mem.syncedCount > 0 && mem.syncedCount < messages.length) {
           deliveredCount = Math.max(deliveredCount, mem.syncedCount)
           if (!candidate || (mem.geminiChatId === candidate.geminiChatId && mem.syncedCount > candidate.syncedCount)) {
             candidate = mem
           }
-        } else if (hasCompaction && !candidate) {
+        } else if (
+          hasCompaction
+          && (
+            !candidate
+            || (
+              mem.geminiChatId === candidate.geminiChatId
+              && (mem.compactionHash === currentCompactionHash || mem.syncedCount >= candidate.syncedCount)
+            )
+          )
+        ) {
           candidate = mem
+        }
+      }
+    }
+
+    // Re-anchor across DSH `compaction-basic` array folding whenever a new `<compacted-summary>`
+    // epoch arrived since `candidate` was last saved (or whenever `syncedCount` exceeds array length),
+    // ensuring retained verbatim-tail messages are never re-sent and post-compaction messages are never skipped.
+    const needsCompactionReanchor = Boolean(
+      candidate
+      && (
+        (hasCompaction && candidate.compactionHash !== currentCompactionHash)
+        || candidate.syncedCount >= messages.length
+      ),
+    )
+    if (candidate && needsCompactionReanchor) {
+      const anchorIdx = findAnchorIndexInMessages(messages, candidate.lastSyncedAnchor)
+      if (anchorIdx >= 0 && anchorIdx + 1 < messages.length) {
+        const reanchored = anchorIdx + 1
+        candidate = {
+          ...candidate,
+          syncedCount: reanchored,
+          ...(currentCompactionHash ? { compactionHash: currentCompactionHash } : {}),
+        }
+        deliveredCount = reanchored
+      } else if (hasCompaction) {
+        const compactIdx = findLastCompactionIndex(messages)
+        if (compactIdx >= 0 && compactIdx + 1 < messages.length) {
+          const splitAfterCompact = findCurrentTurnSplitIndex(messages, compactIdx + 1)
+          const reanchored = splitAfterCompact > compactIdx ? splitAfterCompact : (compactIdx + 1)
+          if (reanchored < messages.length) {
+            candidate = {
+              ...candidate,
+              syncedCount: reanchored,
+              ...(currentCompactionHash ? { compactionHash: currentCompactionHash } : {}),
+            }
+            deliveredCount = reanchored
+          }
         }
       }
     }

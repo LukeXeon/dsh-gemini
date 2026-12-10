@@ -67,7 +67,10 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
       chunks1.push(ch)
     }
     assert.equal(chunks1.at(-1).reason.kind, 'aborted')
-    assert.deepEqual(chunks1.at(-1).replayState?.response, { geminiChatId: 'chat_abort_1', syncedCount: 1, sessionId: 'sess_abort' })
+    assert.equal(chunks1.at(-1).replayState?.response.geminiChatId, 'chat_abort_1')
+    assert.equal(chunks1.at(-1).replayState?.response.syncedCount, 1)
+    assert.equal(chunks1.at(-1).replayState?.response.sessionId, 'sess_abort')
+    assert.match(chunks1.at(-1).replayState?.response.lastSyncedAnchor, /^user:[0-9a-f]{20}$/)
 
     // Turn 2: DSH history has [user(A), user(B)] with NO persisted replayState.
     // Must reuse chat_abort_1 and send ONLY B (never concatenate A).
@@ -450,8 +453,8 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     assert.equal(childChunks.at(-1).replayState.response.geminiChatId, 'chat_gen_2')
     assert.equal(childChunks.at(-1).replayState.response.sessionId, 'sess_fork_child')
 
-    // 3a. DSH compaction request (`purpose: 'compaction'`) returns a local no-op summary
-    // without hitting the daemon or touching any Gemini chat.
+    // 3a. Bound session compaction (`purpose: 'compaction'`) injects a tool-free checkpoint turn
+    // directly into the EXISTING `chat_gen_1` (zero background chats, zero chat deletions).
     const compactionCallChunks = []
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
@@ -460,22 +463,24 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
       purpose: 'compaction',
       messages: [
         { role: 'user', content: '父会话初始问题' },
-        { role: 'user', content: 'Create a handoff summary.' },
+        { role: 'user', content: 'CONTEXT CHECKPOINT COMPACTION: Create a handoff summary.' },
       ],
     })) {
       compactionCallChunks.push(ch)
     }
-    assert.equal(turnPayloads.length, 2, 'Compaction request must not invoke Gemini daemon')
+    assert.equal(turnPayloads.length, 3, 'Bound-session compaction must run in-thread on the existing chat')
+    assert.equal(turnPayloads[2].chatId, 'chat_gen_1', 'Compaction must inject into existing chat_gen_1 (never a new background chat)')
+    assert.match(turnPayloads[2].text, /^\[DSH compact turn=[0-9a-f]+\]/)
     assert.equal(deletedChats.length, 0, 'Compaction request must not delete any Gemini chat')
     const summaryText = compactionCallChunks
       .filter(ch => ch.type === 'text-delta')
       .map(ch => ch.text)
       .join('')
-    assert.ok(summaryText.trim().length > 0, 'Compaction request must emit non-empty placeholder text')
+    assert.equal(summaryText, 'ok_3', 'Compaction must stream Gemini real checkpoint summary back to DSH')
     assert.equal(compactionCallChunks.at(-1).reason.kind, 'stop')
 
-    // 3b. Next turn after DSH commits <compacted-summary> (shrinking `messages`):
-    // Must keep reusing existing chat_gen_1, send only the new user prompt, and NOT delete chat_gen_1!
+    // 3b. Next turn after DSH commits <compacted-summary> (shrinking `messages` and retaining tail):
+    // Must keep reusing existing chat_gen_1, re-anchor past retained messages, and send ONLY the new prompt!
     const compactChunks = []
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
@@ -483,19 +488,42 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
       sessionId: 'sess_parent',
       messages: [
         { role: 'system', content: 'system instructions' },
-        { role: 'user', content: '<compacted-summary>\n已完成的架构重构摘要\n</compacted-summary>' },
+        { role: 'user', content: '<compacted-summary>\nok_3\n</compacted-summary>' },
+        // Retained assistant message from Turn 1 (`ok_1`) whose anchor matches `lastSyncedAnchor`:
+        { role: 'assistant', content: [{ type: 'text', text: 'ok_1' }] },
         { role: 'user', content: '压缩后的下一步开发指令' },
       ],
     })) {
       compactChunks.push(ch)
     }
     await new Promise(r => setTimeout(r, 40))
-    assert.equal(turnPayloads[2].chatId, 'chat_gen_1', 'Post-compaction turn must keep reusing existing Gemini chat')
-    assert.doesNotMatch(turnPayloads[2].text, /<compacted-summary>/, 'Post-compaction reused turn must not resend synthetic summary')
-    assert.match(turnPayloads[2].text, /压缩后的下一步开发指令/)
+    assert.equal(turnPayloads[3].chatId, 'chat_gen_1', 'Post-compaction turn must keep reusing existing Gemini chat')
+    assert.doesNotMatch(turnPayloads[3].text, /<compacted-summary>/, 'Post-compaction reused turn must not resend summary')
+    assert.doesNotMatch(turnPayloads[3].text, /ok_1/, 'Post-compaction reused turn must not resend retained tail')
+    assert.match(turnPayloads[3].text, /压缩后的下一步开发指令/)
     assert.equal(deletedChats.length, 0, 'Pre-compaction Gemini chat must not be deleted')
     assert.equal(compactChunks.at(-1).replayState.response.geminiChatId, 'chat_gen_1')
-    assert.equal(compactChunks.at(-1).replayState.response.syncedCount, 4)
+    assert.equal(compactChunks.at(-1).replayState.response.syncedCount, 5)
+    assert.ok(compactChunks.at(-1).replayState.response.compactionHash)
+
+    // 3c. Unbound session compaction NEVER spins up a silent background chat; falls back in-memory.
+    const countBeforeUnbound = turnPayloads.length
+    const unboundCompactChunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_unbound_never_started',
+      purpose: 'compaction',
+      messages: [
+        { role: 'user', content: '离线会话历史需求' },
+        { role: 'assistant', content: [{ type: 'text', text: '已完成初步设计' }] },
+      ],
+    })) {
+      unboundCompactChunks.push(ch)
+    }
+    assert.equal(turnPayloads.length, countBeforeUnbound, 'Unbound compaction must never open a background Gemini chat')
+    const unboundSummary = unboundCompactChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+    assert.match(unboundSummary, /离线会话历史需求/)
 
     // 4. Canonical BuiltinLlmFailureCode classification
     assert.equal(classifyGeminiFailureCode('当前 5 小时额度已用完，请稍后重试'), 'QUOTA')

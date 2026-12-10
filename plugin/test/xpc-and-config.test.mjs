@@ -130,18 +130,12 @@ test('TokenUsageTracker.reset clears counters and McpBridgeServer.getStats expos
   assert.deepEqual(srv.getStats().toolNames, ['read', 'edit'])
 })
 
-test('Config exports both native Schemastery AST for cordis_inspect and Standard Schema v1 validation', () => {
+test('Config exports zero-knob native Schemastery AST for cordis_inspect and Standard Schema v1 validation', () => {
   // 1. Native Schemastery AST protocol checked by @deepseek-ai/dsh-app-boot isNativeConfigSchema()
+  // Strict zero-configuration contract: zero user-facing config fields in Config.dict.
   assert.equal(Config[Symbol.for('schemastery')], true)
   assert.equal(Config.type, 'object')
-  assert.ok(Config.dict)
-  assert.equal(Config.dict.provider[Symbol.for('schemastery')], true)
-  assert.equal(Config.dict.provider.type, 'string')
-  assert.equal(Config.dict.mcpServerName[Symbol.for('schemastery')], true)
-  assert.equal(Config.dict.autoRegisterMcp.type, 'boolean')
-  assert.equal(Config.dict.cleanupChatOnArchive.meta.default, true)
-  assert.equal(Config.dict.mcpPort, undefined)
-  assert.equal(Config.dict.mcpToken, undefined)
+  assert.deepEqual(Config.dict, {})
 
   // 2. Standard Schema v1 runtime validation used by Cordis resolveConfig()
   assert.equal(Config['~standard'].version, 1)
@@ -152,9 +146,8 @@ test('Config exports both native Schemastery AST for cordis_inspect and Standard
   assert.equal(defaults.value.cleanupChatOnArchive, true)
   assert.equal(defaults.value.autoRegisterMcp, true)
 
-  const badProvider = Config['~standard'].validate({ provider: '   ' })
-  assert.ok(Array.isArray(badProvider.issues) && badProvider.issues.length === 1)
-  assert.deepEqual(badProvider.issues[0].path, ['provider'])
+  const badInput = Config['~standard'].validate('not-an-object')
+  assert.ok(Array.isArray(badInput.issues) && badInput.issues.length === 1)
 })
 
 test('Plugin manifest declares darwin-only bundle platform and ships package README.md for Plugin Manager detail page', async () => {
@@ -190,7 +183,11 @@ test('apply() negotiates ephemeral loopback port + in-memory token over XPC and 
     llm: { registerAdapter: () => () => {} },
     agents: { get: () => undefined },
     tools: {
-      getAll: () => [{ name: 'read', description: 'Read file', parameters: {} }],
+      getAll: () => [
+        { name: 'read', description: 'Read file', parameters: {} },
+        { name: 'web_fetch', description: 'Fetch URL', parameters: {} },
+        { name: 'web_search', description: 'DSH web search (must not be exposed to Gemini)', parameters: {} },
+      ],
       execute: async () => ({ results: [{ result: { content: [{ type: 'text', text: 'ok' }] } }] }),
     },
     effect(fn) {
@@ -221,6 +218,18 @@ test('apply() negotiates ephemeral loopback port + in-memory token over XPC and 
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     })
     assert.equal(unauth.status, 401)
+
+    const toolsListRes = await fetch(first.serverUrl, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${first.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/list', params: {} }),
+    })
+    assert.equal(toolsListRes.status, 200)
+    const toolsListJson = await toolsListRes.json()
+    const listedToolNames = toolsListJson.result.tools.map(t => t.name)
+    assert.ok(listedToolNames.includes('read'))
+    assert.ok(listedToolNames.includes('web_fetch'))
+    assert.ok(!listedToolNames.includes('web_search'), 'web_search must never be exposed to Gemini MCP')
 
     // Simulate daemon restart: next telemetry push returns mcpPeerRegistered: false -> plugin re-registers
     simulateDaemonRestart = true

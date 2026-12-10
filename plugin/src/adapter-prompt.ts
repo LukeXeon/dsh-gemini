@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,223 +8,58 @@ import type {
   ContentBlock,
   GenerateOptions,
   ImageAttachmentRef,
+  ImageRequestTarget,
   RequestMessage,
 } from './dsh-types.js'
 import type { McpToolContentBlock } from './mcp-bridge.js'
 import type { McpToolResult } from './turn-bridge.js'
 
+export {
+  buildCanonicalMcpDescription,
+  classifyGeminiFailureCode,
+  deriveFallbackSessionTitle,
+  extractCleanGeminiSidebarTitle,
+  isOwnMcpConfirmationCard,
+  pickDenyCardButton,
+  pickSafeAllowCardButton,
+} from './adapter-classifiers.js'
+
 const ANCHOR_SIZES = [32, 20, 12, 8] as const
 const MAX_REPLAY_TOOL_CHARS = 1_500
 const MAX_REPLAY_HISTORY_CHARS = 24_000
+const MAX_SYSTEM_INSTRUCTIONS_CHARS = 16_000
+
+export const MAX_GEMINI_IMAGES_PER_TURN = 10
+
+export const DEFAULT_IMAGE_REQUEST_TARGET: ImageRequestTarget = {
+  width: 2048,
+  height: 2048,
+  maxImageBytes: 10 * 1024 * 1024,
+  imageTargetBytes: 4 * 1024 * 1024,
+}
 
 export const FAKE_COMPACTION_SUMMARY =
   'Gemini Desktop manages conversation context natively in the existing chat session; history compaction is a no-op.'
 
-const PLACEHOLDER_SIDEBAR_TITLES = new Set([
-  'gemini',
-  'new chat',
-  'untitled',
-  'loading',
-  'loading...',
-  '新对话',
-  '新建对话',
-  '未命名',
-  '加载中',
-  '加载中...',
-  '正在加载',
-])
-
-const PINNED_REMINDER_KINDS = new Set([
-  'agent-instructions',
-  'runtime-context',
-  'skill-catalog',
-  'tmux-context',
-])
-
-const TRAILING_TURN_REMINDER_KINDS = new Set([
-  ...PINNED_REMINDER_KINDS,
-  'time-context',
-  'repeat-tool-reminder',
-  'ptc-mode',
-])
-
-const PRE_PROMPT_STATUS_KINDS = new Set([
-  'user-approval',
-  'plan-mode',
-  'working-directory',
-  'model-selection',
-  'skill-invocation',
-  'session-reference',
+const TURN_TRIGGER_SOURCE_KINDS = new Set([
+  'user',
+  'agent-message',
+  'scheduled',
 ])
 
 export interface GeminiReplayState {
   geminiChatId: string
   syncedCount: number
   sessionId?: string
+  systemHash?: string
+  lastSyncedAnchor?: string
+  compactionHash?: string
 }
 
 export function isGeminiReplayState(v: unknown): v is GeminiReplayState {
   if (!v || typeof v !== 'object') return false
   const r = v as Record<string, unknown>
   return typeof r.geminiChatId === 'string' && typeof r.syncedCount === 'number'
-}
-
-/**
- * Extracts a finalized Gemini-generated sidebar title, rejecting initial raw prompt
- * previews (`[DSH sid=...]`, `[GCode sid=...]`) and zero-state placeholders.
- */
-export function extractCleanGeminiSidebarTitle(rawTitle: string | null | undefined): string | undefined {
-  if (typeof rawTitle !== 'string') return undefined
-  const compact = rawTitle.replace(/\s+/g, ' ').trim()
-  if (!compact) return undefined
-  if (/\[(?:DSH|GCode)\s+sid=/i.test(compact)) return undefined
-  if (PLACEHOLDER_SIDEBAR_TITLES.has(compact.toLowerCase())) return undefined
-  return compact
-}
-
-function isAsciiWordChar(ch: string | undefined): boolean {
-  return Boolean(ch && /[A-Za-z0-9_.-]/.test(ch))
-}
-
-function truncateAtWordBoundary(input: string, maxLen: number): string {
-  if (input.length <= maxLen) return input
-  if (!isAsciiWordChar(input[maxLen - 1]) || !isAsciiWordChar(input[maxLen])) {
-    return input.slice(0, maxLen).trim()
-  }
-  let wordStart = maxLen - 1
-  while (wordStart > 0 && isAsciiWordChar(input[wordStart - 1])) {
-    wordStart--
-  }
-  let wordEnd = maxLen
-  while (wordEnd < input.length && isAsciiWordChar(input[wordEnd])) {
-    wordEnd++
-  }
-  if (wordEnd <= maxLen + 6) {
-    return input.slice(0, wordEnd).trim()
-  }
-  if (wordStart > 0) {
-    return input.slice(0, wordStart).trim()
-  }
-  return input.slice(0, maxLen).trim()
-}
-
-/**
- * Local deterministic title fallback used only when a first turn is aborted before
- * Gemini.app renames its sidebar chat or when running offline without a live sidebar.
- */
-export function deriveFallbackSessionTitle(messages: readonly RequestMessage[]): string {
-  let candidate = ''
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]
-    if (!m || m.role !== 'user') continue
-    const raw = extractTextFromMessage(m).trim()
-    if (!raw) continue
-
-    const jsonIdx = raw.indexOf('[{')
-    if (jsonIdx >= 0) {
-      try {
-        const arr = JSON.parse(raw.slice(jsonIdx)) as Array<{ text?: unknown }>
-        if (Array.isArray(arr)) {
-          for (let j = arr.length - 1; j >= 0; j--) {
-            const t = arr[j]?.text
-            if (typeof t === 'string' && t.trim().length > 0) {
-              candidate = t.trim()
-              break
-            }
-          }
-        }
-      } catch {
-        // Fall back to raw message text below.
-      }
-    }
-    if (!candidate) {
-      candidate = raw
-    }
-    if (candidate) break
-  }
-
-  const cleaned = candidate
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ')
-    .replace(/^\[(?:DSH|GCode)\s+sid=[^\]]*\]\s*/gim, ' ')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/https?:\/\/\S+/g, ' ')
-    .replace(/(?<![0-9A-Za-z])([0-9a-fA-F]{7})[0-9a-fA-F]{5,33}(?![0-9A-Za-z])/g, '$1')
-    .replace(/(?:\/[\w.-]+){2,}\/([\w.-]+)/g, '$1')
-    .replace(/^[#>*\-\d.\s]+/gm, ' ')
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .find(line => line.length > 0) ?? ''
-
-  const clause = (cleaned.split(/[。！？!?；;\n]/)[0] ?? cleaned)
-    .replace(/[\s"'“”‘’【】[\]()（）]+/g, ' ')
-    .trim()
-
-  if (!clause) return 'New Session'
-
-  const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/.test(clause)
-  if (hasCjk) {
-    const compact = clause.replace(/\s+/g, ' ').trim()
-    return truncateAtWordBoundary(compact, 24) || 'New Session'
-  }
-
-  const words = clause.split(/\s+/).filter(Boolean).slice(0, 7).join(' ')
-  return truncateAtWordBoundary(words, 48) || 'New Session'
-}
-
-/**
- * Maps Gemini daemon / UI failure strings onto canonical DSH `BuiltinLlmFailureCode`s
- * so DSH's native `QuotaNoticeHost` (`QUOTA`), auto-compaction (`CONTEXT_WINDOW_EXCEEDED`),
- * and retry/auth flows (`CONTINUABLE_FAILURES`) trigger automatically.
- */
-export function classifyGeminiFailureCode(message: string | undefined): string {
-  if (!message) return 'SERVER'
-  if (/额度已用完|额度不足|配额已用|quota.*exhausted|usage limit|reached your.*limit|out of quota/i.test(message)) {
-    return 'QUOTA'
-  }
-  if (/需要登录|退出登录|重新登录|未登录|needs?_?login|sign[- ]?in required/i.test(message)) {
-    return 'AUTH'
-  }
-  if (/rate[- ]?limit|too many requests|请求过于频繁/i.test(message)) {
-    return 'RATE_LIMIT'
-  }
-  if (/context[\s_-]*(?:length|window)|内容过长|超出.*上下文|token limit exceeded/i.test(message)) {
-    return 'CONTEXT_WINDOW_EXCEEDED'
-  }
-  if (/超时|timed? out/i.test(message)) {
-    return 'TIMEOUT'
-  }
-  if (/xpc|daemon|disconnect|econnrefused|stream closed|守护进程|连接已断开/i.test(message)) {
-    return 'TRANSPORT'
-  }
-  return 'SERVER'
-}
-
-const CARD_DENY_RE = /cancel|deny|reject|decline|dismiss|block|stop|\bno\b|取消|拒绝|不允许|阻止|放弃/i
-const CARD_ALWAYS_ALLOW_RE = /always|forever|remember|all\s+future|don'?t\s+ask|never\s+ask|permanently|auto[- ]?approve|始终|永久|总是|全部允许|不再询问|一律允许/i
-const CARD_ONE_TIME_ALLOW_RE = /allow\s*(?:once|this|now)?|run\s*(?:once|this|now)?|approve|confirm|continue|accept|proceed|\bok\b|\byes\b|允许(?:一次|本次)?|仅此次允许|运行|确认|同意|继续|确定/i
-
-/**
- * Selects a safe one-time allow button from a Gemini confirmation card.
- *
- * Never selects deny/cancel buttons or scope-escalating buttons ("Always allow" / "始终允许"),
- * and never blindly falls back to `buttons[0]`.
- */
-export function pickSafeAllowCardButton(
-  buttons: ReadonlyArray<{ id: string; title: string }>,
-): { id: string; title: string } | undefined {
-  const candidates = buttons.filter((b) => {
-    const label = `${b.title} ${b.id}`.trim()
-    if (!label) return false
-    if (CARD_DENY_RE.test(label)) return false
-    if (CARD_ALWAYS_ALLOW_RE.test(label)) return false
-    return CARD_ONE_TIME_ALLOW_RE.test(label)
-  })
-  if (candidates.length === 0) return undefined
-  const explicitOnce = candidates.find(b =>
-    /once|this\s+time|一次|本次|此次/i.test(`${b.title} ${b.id}`),
-  )
-  return explicitOnce ?? candidates[0]
 }
 
 /**
@@ -261,23 +96,32 @@ export async function convertToolContentToMcpBlocks(
     }
     if (block.type === 'image' && block.attachment && 'attachmentId' in block.attachment) {
       const ref = block.attachment
+      const hostPath = attachments?.imageHostPath?.(ref)
+      const label = ref.name ?? ref.attachmentId
       if (!block.offloaded && attachments) {
         try {
-          const stored = await attachments.readImage(ref, signal)
+          const stored = typeof attachments.readImageRequest === 'function'
+            ? await attachments.readImageRequest(ref, DEFAULT_IMAGE_REQUEST_TARGET, signal)
+            : await attachments.readImage(ref, signal)
           out.push({
             type: 'image',
             data: Buffer.from(stored.data).toString('base64'),
             mimeType: stored.ref.mediaType,
           })
+          if (hostPath) {
+            out.push({
+              type: 'text',
+              text: `[图片附件已加载: ${label} (${stored.ref.mediaType}, ${stored.ref.width}x${stored.ref.height})，本地只读路径: ${hostPath}]`,
+            })
+          }
           continue
         } catch {
           // Fall through to descriptive text fallback if attachment bytes cannot be read.
         }
       }
-      const label = ref.name ?? ref.attachmentId
       out.push({
         type: 'text',
-        text: `[图片附件: ${label} (${ref.mediaType}, ${ref.width}x${ref.height})]`,
+        text: `[图片附件${block.offloaded ? '已卸载' : ''}: ${label} (${ref.mediaType}, ${ref.width}x${ref.height})${hostPath ? `，本地只读路径: ${hostPath}` : ''}]`,
       })
       continue
     }
@@ -377,24 +221,14 @@ function getHumanRpcId(msg: RequestMessage): string | undefined {
   return typeof rpcId === 'string' && rpcId.length > 0 ? rpcId : undefined
 }
 
-function isUntaggedSystemReminderBlock(msg: RequestMessage): boolean {
+function isSystemReminderBlock(msg: RequestMessage): boolean {
   const trimmed = extractTextFromMessage(msg)
   return trimmed.startsWith('<system-reminder>') && trimmed.endsWith('</system-reminder>')
 }
 
 function isTurnTrailingSystemReminder(msg: RequestMessage): boolean {
   if (msg.role !== 'user' || isCompactionCheckpointMessage(msg)) return false
-  const kind = getMessageSourceKind(msg)
-  if (kind !== undefined) {
-    return TRAILING_TURN_REMINDER_KINDS.has(kind)
-  }
-  return isUntaggedSystemReminderBlock(msg)
-}
-
-function isPrePromptStatusReminder(msg: RequestMessage): boolean {
-  if (msg.role !== 'user' || isCompactionCheckpointMessage(msg)) return false
-  const kind = getMessageSourceKind(msg)
-  return kind !== undefined && PRE_PROMPT_STATUS_KINDS.has(kind)
+  return isSystemReminderBlock(msg)
 }
 
 function isEphemeralTimeReminder(msg: RequestMessage): boolean {
@@ -406,16 +240,22 @@ function isEphemeralTimeReminder(msg: RequestMessage): boolean {
 
 function isPinnedWorkspaceReminder(msg: RequestMessage): boolean {
   if (!isTurnTrailingSystemReminder(msg) || isEphemeralTimeReminder(msg)) return false
-  const kind = getMessageSourceKind(msg)
-  if (kind !== undefined) {
-    return PINNED_REMINDER_KINDS.has(kind)
-  }
   return true
 }
 
 function isEmptyRetryMarker(msg: RequestMessage): boolean {
   if (msg.role !== 'user' || getMessageSourceKind(msg) !== 'retry') return false
   return extractTextFromMessage(msg) === '' && extractImageRefs([msg]).length === 0
+}
+
+function isPrePromptStatusReminder(msg: RequestMessage): boolean {
+  if (msg.role !== 'user' || isCompactionCheckpointMessage(msg) || isSystemReminderBlock(msg) || isEmptyRetryMarker(msg)) {
+    return false
+  }
+  const kind = getMessageSourceKind(msg)
+  if (kind === undefined) return false
+  if (TURN_TRIGGER_SOURCE_KINDS.has(kind)) return false
+  return getHumanRpcId(msg) === undefined
 }
 
 function isTurnTriggerUserPrompt(msg: RequestMessage): boolean {
@@ -448,7 +288,7 @@ function dedupeTailReminders(userMessages: readonly RequestMessage[]): RequestMe
  * Determines where the current turn's trailing user messages start when building a fresh
  * Gemini chat prompt (`canReuse === false`) or recovering an empty retry turn.
  */
-function findCurrentTurnSplitIndex(
+export function findCurrentTurnSplitIndex(
   messages: readonly RequestMessage[],
   deliveredCount: number,
 ): number {
@@ -524,27 +364,153 @@ export function findLastReplayState(
   return undefined
 }
 
-function extractTextFromMessage(msg: RequestMessage): string {
+function extractTextFromMessage(msg: RequestMessage, attachments?: AttachmentStoreLike): string {
   const parts: string[] = []
   const content = msg.content
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
+  let imageIndex = 0
   for (const block of content) {
     if (!block || typeof block !== 'object') continue
     if (block.type === 'text' && typeof block.text === 'string') {
       parts.push(block.text)
     } else if (block.type === 'file' && block.attachment?.name) {
       parts.push(`[附带文件] ${block.attachment.name}`)
+    } else if (block.type === 'image' && block.attachment && 'attachmentId' in block.attachment) {
+      imageIndex++
+      const ref = block.attachment
+      const label = ref.name ?? ref.attachmentId
+      const hostPath = attachments?.imageHostPath?.(ref)
+      if (block.offloaded) {
+        parts.push(
+          `[历史图片 #${imageIndex} 已卸载以释放上下文: ${label} (${ref.mediaType}, ${ref.width}x${ref.height})`
+          + `${hostPath ? `；如需查看原图请调用 dsh 的 read_image 工具读取本地只读路径: ${hostPath}` : ''}]`,
+        )
+      } else if (hostPath) {
+        parts.push(`[附带图片 #${imageIndex}: ${label}，宿主机本地只读路径: ${hostPath}]`)
+      }
     }
   }
   return parts.join('\n').trim()
 }
 
+const DEFAULT_PERSONA_PREFIX_RE = /^You are a coding agent powered by the .+ model\.?$/i
+
+export function extractSystemAndDeveloperInstructions(
+  options: GenerateOptions,
+): { text: string; hash: string } {
+  const chunks: string[] = []
+  if (typeof options.system === 'string' && options.system.trim()) {
+    const clean = options.system.trim()
+    if (!DEFAULT_PERSONA_PREFIX_RE.test(clean)) {
+      chunks.push(clean)
+    }
+  }
+  for (const m of options.messages) {
+    if (!m || (m.role !== 'system' && m.role !== 'developer')) continue
+    const raw = extractTextFromMessage(m).trim()
+    if (!raw) continue
+    // Strip the single-line generic persona header when no extra instructions accompany it,
+    // while keeping Plan Mode, PTC SDK declarations, custom presets, and developer updates intact.
+    const filteredLines = raw
+      .split(/\r?\n/)
+      .filter((line, idx, arr) => !(idx === 0 && arr.length === 1 && DEFAULT_PERSONA_PREFIX_RE.test(line.trim())))
+    const body = filteredLines.join('\n').trim()
+    if (!body) continue
+    const tag = m.role === 'developer' ? '[developer]' : '[system]'
+    chunks.push(`${tag}\n${body}`)
+  }
+  if (chunks.length === 0) {
+    return { text: '', hash: '' }
+  }
+  let combined = chunks.join('\n\n').trim()
+  if (combined.length > MAX_SYSTEM_INSTRUCTIONS_CHARS) {
+    combined = `${combined.slice(0, MAX_SYSTEM_INSTRUCTIONS_CHARS)}\n...[truncated]`
+  }
+  const hash = createHash('sha256').update(combined).digest('hex').slice(0, 16)
+  return { text: combined, hash }
+}
+
+/**
+ * Computes a deterministic anchor fingerprint for a conversation message so sync watermarks
+ * can re-anchor accurately after DSH `compaction-basic` folds leading messages.
+ */
+export function computeMessageAnchor(msg: RequestMessage | undefined): string | undefined {
+  if (!msg || msg.role === 'system' || msg.role === 'developer') return undefined
+  if (isCompactionCheckpointMessage(msg) || isEphemeralTimeReminder(msg) || isEmptyRetryMarker(msg)) {
+    return undefined
+  }
+  const rpcId = getHumanRpcId(msg) ?? ''
+  const callId = msg.toolCallId ?? ''
+  let body = ''
+  if (typeof msg.content === 'string') {
+    body = msg.content.trim()
+  } else if (Array.isArray(msg.content)) {
+    body = (msg.content as ContentBlock[])
+      .map((b) => {
+        if (!b || typeof b !== 'object') return ''
+        if (b.type === 'text') return b.text.trim()
+        if (b.type === 'tool-call') return `call:${b.id}:${b.name}:${b.arguments}`
+        if (b.type === 'image') return `img:${b.attachment?.attachmentId ?? ''}`
+        return ''
+      })
+      .filter(Boolean)
+      .join('|')
+  }
+  if (!rpcId && !callId && !body) return undefined
+  const digest = createHash('sha256')
+    .update(`${msg.role}\u0000${rpcId}\u0000${callId}\u0000${body}`)
+    .digest('hex')
+    .slice(0, 20)
+  return `${msg.role}:${digest}`
+}
+
+export function computeLastSyncedAnchor(
+  messages: readonly RequestMessage[],
+  uptoExclusive?: number,
+): string | undefined {
+  const end = Math.min(messages.length, uptoExclusive ?? messages.length)
+  for (let i = end - 1; i >= 0; i--) {
+    const anchor = computeMessageAnchor(messages[i])
+    if (anchor) return anchor
+  }
+  return undefined
+}
+
+export function findAnchorIndexInMessages(
+  messages: readonly RequestMessage[],
+  anchor: string | undefined,
+): number {
+  if (!anchor) return -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (computeMessageAnchor(messages[i]) === anchor) {
+      return i
+    }
+  }
+  return -1
+}
+
+export function findLastCompactionIndex(messages: readonly RequestMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m && isCompactionCheckpointMessage(m)) return i
+  }
+  return -1
+}
+
+export function computeLatestCompactionHash(messages: readonly RequestMessage[]): string | undefined {
+  const idx = findLastCompactionIndex(messages)
+  if (idx < 0) return undefined
+  const m = messages[idx]
+  if (!m) return undefined
+  const raw = extractTextFromMessage(m)
+  if (!raw) return undefined
+  return createHash('sha256').update(raw).digest('hex').slice(0, 16)
+}
+
 function isAmbientRuntimeReminder(msg: RequestMessage): boolean {
-  const kind = getMessageSourceKind(msg)
-  if (kind === 'runtime-context') return true
-  if (kind !== undefined) return false
-  return isUntaggedSystemReminderBlock(msg)
+  if (getMessageSourceKind(msg) === 'runtime-context') return true
+  return isSystemReminderBlock(msg)
 }
 
 /**
@@ -565,7 +531,7 @@ export async function appendNewInput(
   for (const m of messages.slice(start)) {
     if (m.role !== 'user' || isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m)) continue
     if (isAmbientRuntimeReminder(m)) {
-      const reminderText = extractTextFromMessage(m)
+      const reminderText = extractTextFromMessage(m, attachments)
       if (reminderText) runtimeReminders.push(reminderText)
       continue
     }
@@ -596,10 +562,10 @@ export async function appendNewInput(
   }
 }
 
-function summarizeHistoryMessage(msg: RequestMessage): string | undefined {
+function summarizeHistoryMessage(msg: RequestMessage, attachments?: AttachmentStoreLike): string | undefined {
   if (msg.role === 'system' || msg.role === 'developer') return undefined
   if (msg.role === 'user') {
-    const text = extractTextFromMessage(msg)
+    const text = extractTextFromMessage(msg, attachments)
     return text ? `[user]\n${text}` : undefined
   }
   if (msg.role === 'assistant') {
@@ -620,7 +586,7 @@ function summarizeHistoryMessage(msg: RequestMessage): string | undefined {
     return parts.length > 0 ? `[assistant]\n${parts.join('\n')}` : undefined
   }
   if (msg.role === 'tool') {
-    const raw = extractTextFromMessage(msg)
+    const raw = extractTextFromMessage(msg, attachments)
     if (!raw) return undefined
     const clipped = raw.length > MAX_REPLAY_TOOL_CHARS
       ? `${raw.slice(0, MAX_REPLAY_TOOL_CHARS)}\n...[truncated]`
@@ -664,7 +630,9 @@ export async function materializeImages(
   const paths: string[] = []
   try {
     for (const ref of refs) {
-      const stored = await attachments.readImage(ref, signal)
+      const stored = typeof attachments.readImageRequest === 'function'
+        ? await attachments.readImageRequest(ref, DEFAULT_IMAGE_REQUEST_TARGET, signal)
+        : await attachments.readImage(ref, signal)
       const safeId = ref.attachmentId.replace(/[^a-zA-Z0-9._-]/g, '_')
       const filePath = join(baseDir, `${nonce}_${safeId}.${extForMediaType(stored.ref.mediaType)}`)
       await writeFile(filePath, stored.data, { mode: 0o600 })
@@ -684,8 +652,10 @@ export function buildDeltaPrompt(
   replay: GeminiReplayState | undefined,
   mcpServerName: string,
   deliveredCount = 0,
-): { text: string; imageRefs: ImageAttachmentRef[]; chatId?: string } {
+  attachments?: AttachmentStoreLike,
+): { text: string; imageRefs: ImageAttachmentRef[]; chatId?: string; systemHash: string } {
   const messages = options.messages
+  const sysInfo = extractSystemAndDeveloperInstructions(options)
   const hasCompaction = messages.some(isCompactionCheckpointMessage)
   const hasDeltaSlice = replay !== undefined && replay.syncedCount > 0 && replay.syncedCount < messages.length
   const canReuse = replay !== undefined && (hasDeltaSlice || hasCompaction)
@@ -693,9 +663,21 @@ export function buildDeltaPrompt(
   let latestText = ''
   let imageRefs: ImageAttachmentRef[] = []
   let historyPrefix = ''
+  let systemPrefix = ''
   let activeUsers: RequestMessage[] = []
 
+  const hasSubstantiveSystem = Boolean(
+    sysInfo.text && (
+      options.messages.some(m => m.role === 'developer')
+      || Boolean(options.system && options.system.trim() && !DEFAULT_PERSONA_PREFIX_RE.test(options.system.trim()))
+      || sysInfo.text.length > 48
+    ),
+  )
+
   if (canReuse) {
+    if (hasSubstantiveSystem && replay.systemHash !== sysInfo.hash) {
+      systemPrefix = `<dsh-mode-update>\n以下是当前会话最新生效的宿主模式与系统约束更新，请严格遵守：\n${sysInfo.text}\n</dsh-mode-update>\n\n`
+    }
     let sliceStart = hasDeltaSlice
       ? ((deliveredCount > replay.syncedCount && deliveredCount < messages.length) ? deliveredCount : replay.syncedCount)
       : findCurrentTurnSplitIndex(messages, 0)
@@ -712,18 +694,22 @@ export function buildDeltaPrompt(
       rawUsers = messages.slice(sliceStart).filter(m => m.role === 'user' && !isCompactionCheckpointMessage(m))
     }
     activeUsers = dedupeTailReminders(rawUsers)
-    latestText = activeUsers.map(extractTextFromMessage).filter(Boolean).join('\n\n').trim()
+    latestText = activeUsers.map(m => extractTextFromMessage(m, attachments)).filter(Boolean).join('\n\n').trim()
     imageRefs = extractImageRefs(activeUsers)
   } else {
+    if (hasSubstantiveSystem) {
+      systemPrefix = `<dsh-system-instructions>\n${sysInfo.text}\n</dsh-system-instructions>\n\n`
+    }
+
     const splitIdx = findCurrentTurnSplitIndex(messages, deliveredCount)
     if (splitIdx <= 0) {
       activeUsers = dedupeTailReminders(messages.filter(m => m.role === 'user'))
-      latestText = activeUsers.map(extractTextFromMessage).filter(Boolean).join('\n\n').trim()
+      latestText = activeUsers.map(m => extractTextFromMessage(m, attachments)).filter(Boolean).join('\n\n').trim()
       imageRefs = extractImageRefs(activeUsers)
     } else {
       const priorSlice = messages.slice(0, splitIdx)
       activeUsers = dedupeTailReminders(messages.slice(splitIdx).filter(m => m.role === 'user'))
-      latestText = activeUsers.map(extractTextFromMessage).filter(Boolean).join('\n\n').trim()
+      latestText = activeUsers.map(m => extractTextFromMessage(m, attachments)).filter(Boolean).join('\n\n').trim()
       imageRefs = extractImageRefs(activeUsers)
 
       const tailHasTimeReminder = activeUsers.some(isEphemeralTimeReminder)
@@ -733,19 +719,26 @@ export function buildDeltaPrompt(
       for (let idx = 0; idx < priorSlice.length; idx++) {
         const m = priorSlice[idx]
         if (!m || m.role === 'system' || m.role === 'developer') continue
-        if (isCompactionCheckpointMessage(m) || isEmptyRetryMarker(m)) continue
+        if (isEmptyRetryMarker(m)) continue
+        if (isCompactionCheckpointMessage(m)) {
+          const compactRaw = extractTextFromMessage(m, attachments)
+          if (compactRaw && !compactRaw.includes(FAKE_COMPACTION_SUMMARY)) {
+            renderedPrior.push({ pinned: true, text: compactRaw })
+          }
+          continue
+        }
         if (isEphemeralTimeReminder(m) && tailHasTimeReminder) continue
         if (getMessageSourceKind(m) === 'runtime-context' && tailHasRuntimeContext) continue
 
         if (isTurnTrailingSystemReminder(m) || isPrePromptStatusReminder(m)) {
-          const rawReminder = extractTextFromMessage(m)
+          const rawReminder = extractTextFromMessage(m, attachments)
           if (rawReminder) {
             renderedPrior.push({ pinned: isPinnedWorkspaceReminder(m), text: rawReminder })
           }
           continue
         }
         if (isTurnTriggerUserPrompt(m)) {
-          const promptText = extractTextFromMessage(m)
+          const promptText = extractTextFromMessage(m, attachments)
           if (!promptText) continue
           let answered = false
           for (let j = idx + 1; j < priorSlice.length; j++) {
@@ -756,7 +749,7 @@ export function buildDeltaPrompt(
               answered = true
               break
             }
-            if (nextMsg.role === 'assistant' && summarizeHistoryMessage(nextMsg) !== undefined) {
+            if (nextMsg.role === 'assistant' && summarizeHistoryMessage(nextMsg, attachments) !== undefined) {
               answered = true
               break
             }
@@ -769,7 +762,7 @@ export function buildDeltaPrompt(
           })
           continue
         }
-        const summary = summarizeHistoryMessage(m)
+        const summary = summarizeHistoryMessage(m, attachments)
         if (summary) {
           renderedPrior.push({ pinned: false, text: summary })
         }
@@ -816,8 +809,9 @@ export function buildDeltaPrompt(
   }
 
   return {
-    text: `${headerLines.join('\n')}\n\n${historyPrefix}${promptBody}`,
+    text: `${headerLines.join('\n')}\n\n${systemPrefix}${historyPrefix}${promptBody}`,
     imageRefs,
     chatId: canReuse ? replay.geminiChatId : undefined,
+    systemHash: sysInfo.hash,
   }
 }
