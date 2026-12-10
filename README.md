@@ -9,7 +9,7 @@
 - **不修改 Gemini.app**：只在 `~/.gemini/config/mcp_config.json` 里维护一个独立的 `dsh` 条目，不动其他 MCP 配置。Gemini 窗口停放在虚拟显示器上，在后台驱动，不抢焦点。
 - **多会话并发**：多个 DSH 会话可以同时运行，每个会话轮流观察 950ms，出现待确认或已完成的会话优先处理。MCP 回调按 `_dsh_sid` 分发到对应会话。
 - **额度保护**：额度用完时，消息不会发给 Gemini，DSH 直接收到 `QUOTA` 错误和重置时间。
-- **菜单栏控制面板**：显示 5 小时额度和周额度、模型目录、侧栏会话、MCP 工具和端到端链路健康巡检，状态在 Gemini 空闲时自动同步。
+- **菜单栏控制面板**：显示 5 小时额度和周额度、Token 活动热力图与趋势、侧栏会话管理，以及统一的「系统与工具看板」（MCP 调用统计、失败记录与健康巡检），状态在 Gemini 空闲时自动同步。
 
 ## 工作原理
 
@@ -45,9 +45,9 @@ flowchart TB
 | 组件 | 目录 | 作用 |
 | --- | --- | --- |
 | `dsh-gemini-xpc` | `crates/xpc/` | 共享 macOS 原生 XPC 传输库（基于 `rama-net-apple-xpc`），实现 Mach 服务 RPC、同 UID 鉴权、对端断连检测与反向匿名端点事件流。 |
-| `DSH Gemini.app` | `crates/daemon/` | Tauri 菜单栏应用与 LaunchAgent XPC 守护进程（`io.dsh.gemini-daemon.xpc`）。通过 macOS Accessibility API 操作 Gemini.app，读取额度和模型列表，提供控制面板。 |
+| `DSH Gemini.app` | `crates/daemon/` | Tauri 菜单栏应用与 LaunchAgent XPC 守护进程（`io.dsh.gemini-daemon.xpc`），前端控制面板位于 `crates/daemon/web/`（React + TypeScript）。通过 macOS Accessibility API 操作 Gemini.app，读取额度和模型列表。 |
 | `dsh-gemini-xpc-napi` | `crates/napi/` | 面向 Node.js 的 `napi-rs` 原生 XPC 客户端绑定（编译产物拷贝至 `plugin/native/dsh-gemini-xpc.node`）。 |
-| `@dsh-gemini/plugin` | `plugin/` | DSH Cordis 插件。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 纯内存 Bearer Token），在输入框底部显示 5 小时 / 周额度，并注册 `/dsh-gemini/status` 页面。运行时只依赖 `ai-tokenizer`，不依赖 `@deepseek-ai/*` 包。 |
+| `@dsh-gemini/plugin` | `plugin/` | DSH Cordis 插件。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 纯内存 Bearer Token），提供 `/dsh-gemini/status` 状态接口并在输入框底部显示 5 小时 / 周额度胶囊及额度用尽提示。运行时只依赖 `ai-tokenizer`，不依赖 `@deepseek-ai/*` 包。 |
 | 脚本 | `scripts/` | 构建、多语言静态检查（`lint.sh`）、启动、窗口控制和接力重启。 |
 
 插件启动时先读取默认 Agent Preset 的工具作用域，在 `127.0.0.1:0` 绑定 OS 分配的动态回环端口并生成纯内存随机 Bearer Token（不落盘），按需拉起 `DSH Gemini.app` 后通过 XPC 将 `{ serverUrl, token }` 协商给 daemon 写入 `mcp_config.json`（`0600`）的 `dsh` 条目，最后注册模型提供方。MCP 桥向 Gemini 暴露的工具是默认 Agent Preset、当前活跃 Agent 和全局 `ctx.tools` 的合集；DSH 的工具列表变化（`tools/change`）时，桥会推送 `notifications/tools/list_changed`。
@@ -124,7 +124,7 @@ flowchart TD
   - Gemini 云端对单次 MCP 调用有约 20 秒超时。MCP 桥会把 `wait_agent`、带 `wait: true` 的 `job_output`，以及能自动转后台的前台 `bash` 的等待上限压到 15 秒以内（`wait_agent` 最少 10 秒），超时后转后台，或由模型再次调用来取结果。
   - Gemini 内置的联网搜索和内部思考不会作为 DSH 工具卡片记录。
   - 模型偶尔会忽略 MCP 工具直接回答；MCP server 的描述会引导它优先使用 `dsh` 工具。
-- **依赖 macOS 和 Gemini 的界面结构**：控件定位依赖 Gemini 的 Accessibility 树和本地化文案。Gemini 大版本改版导致巡检失败时，需要更新 `crates/daemon/src/gemini/ui.rs`。
+- **依赖 macOS 和 Gemini 的界面结构**：控件定位依赖 Gemini 的 Accessibility 树和本地化文案。Gemini 大版本改版导致巡检失败时，需要更新 `crates/daemon/src/gemini/ui.rs` 及 `crates/daemon/src/gemini/ui/`。
 
 > [!IMPORTANT]
 > - 仅支持 macOS，需要在 **系统设置 › 隐私与安全性 › 辅助功能** 中授权 `DSH Gemini.app`。
@@ -162,10 +162,8 @@ dsh plugin --profile web add "link:$PWD/plugin"
 | 分区 | 内容 |
 | --- | --- |
 | 额度与用量 | 在虚拟显示器上读取 5 小时额度、周额度、重置时间和剩余点数；持久化的 Token 活动面板（GitHub 风格每日热力图、24h/7d/30d/全部用量趋势与活跃时段图表、上下文复用率、连续活跃天数及模型占比），自动回填 DSH 历史会话并支持一键清零 |
-| 模型与路由 | 自动同步的任务模式模型列表，点击切换默认模型 |
-| 会话与任务 | 多会话轮流处理的队列；在面板内审批 Gemini 确认卡；停止活跃会话，或批量清理不活跃的临时会话 |
-| MCP 桥接 | `mcp_config.json` 注册状态、暴露给 Gemini 的 DSH 工具列表、最近工具调用及耗时 |
-| 运行时与状态 | 已完成的调度步数、虚拟显示器状态、端到端链路健康巡检（Gemini 未就绪时也会巡检，方便看出卡在哪一项），以及重启 Gemini、在主屏显示 / 隐藏窗口、辅助功能授权入口 |
+| 会话管理 | 多会话轮流处理的后台队列与侧栏对话列表；在面板内直接审批 Gemini 确认卡；停止、删除单个对话，或一键清理不活跃的临时会话 |
+| 设置与状态 | 运行状态与窗口控制（在主屏显示 / 隐藏回后台、重启 Gemini、辅助功能授权入口、一键修复本地 MCP 连接）；统一的「系统与工具看板」（本地 MCP 连接与就绪工具数、调用成功率与失败次数、最近调用失败记录、系统环境自动健康巡检） |
 
 也可以在终端控制 Gemini 窗口：
 
@@ -189,7 +187,7 @@ dsh plugin --profile web add "link:$PWD/plugin"
 ### 测试
 
 ```bash
-# 一键多语言静态检查（Rust rustfmt/clippy + TS/JS oxlint/tsc + Shell bash -n）
+# 一键多语言静态检查（单文件 1000 行上限 + Rust rustfmt/clippy + plugin & daemon/web oxlint/tsc + Shell bash -n）
 ./scripts/lint.sh
 
 # Rust Workspace（crates/xpc + crates/daemon + crates/napi）单元测试

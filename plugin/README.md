@@ -13,7 +13,7 @@
 - **原生模型提供方**：在模型选择器中注册 `Gemini Desktop`（默认路由 `gemini-desktop`），复用 Gemini.app 侧栏对话、思考与回答流式输出及多模态图片输入。
 - **DSH 原生工具桥接**：在本地 `127.0.0.1:0`（OS 动态分配端口）提供纯内存 Bearer Token 认证的 MCP 桥接服务，并通过 XPC 将动态地址与令牌协商给 `DSH Gemini.app` 写入配置，向 Gemini 暴露默认 Agent Preset、活跃 Agent 与全局 `ctx.tools` 工具集，并随 `tools/change` 动态广播更新。
 - **会话生命周期同步**：随 DSH 会话停止、归档、取消归档自动停止或回收对应的 Gemini 侧栏对话；会话标题直接镜像 Gemini 侧栏生成的原生标题。
-- **配额状态胶囊**：通过 `/dsh-gemini/status` 与输入框底部 `conversation.composer.dock` 插槽实时显示 5 小时 / 周额度与运行状态。
+- **配额状态胶囊与提示**：提供 `/dsh-gemini/status` 状态接口，通过 `conversation.composer.dock` 插槽在输入框底部实时显示 5 小时 / 周额度与运行状态，并通过 `shell.quota-notice` 插槽展示额度用尽提示。
 
 ## 凭据与本地文件
 
@@ -23,7 +23,8 @@
 
 ## 已知限制
 
-- **上下文压缩**：Gemini 桌面版在云端管理上下文，不支持原地压缩；触发 `/compact` 或自动压缩时，插件在本地返回占位摘要并继续复用原对话。
+- **上下文压缩区分忙闲路径**：Gemini 桌面版在云端管理上下文，不支持原地截断。会话空闲或溢出恢复触发压缩（`purpose: 'compaction'`）时，插件会在原 Gemini 对话内请求生成结构化检查点摘要并重锚；若压缩触发于某轮对话进行中（会话互斥锁被占用），为避免死锁会自动降级为本地结构化摘要，之后继续复用原对话。
+- **中途切换模型会立即中断当前步**：会话内切换模型或提供方（`model/selection`）时会立即中止当前正在流式或等待工具的 Gemini turn，使新模型立即生效并避免与切换触发的压缩争锁。
 - **Token 用量估算**：客户端不暴露服务端计费 Token，插件使用 `ai-tokenizer` 在本地估算每轮输入、缓存复用、推理与输出 Token。
 - **MCP 单次调用超时**：受 Gemini 云端约 20 秒的 MCP 调用超时限制，桥接层会将 `wait_agent`、阻塞式 `job_output` 与可转后台的前台 `bash` 等待时间控制在 15 秒以内。
 - **依赖界面结构**：守护进程依赖 Gemini.app 的 Accessibility 树定位控件，客户端大版本改版后可能需要同步更新守护进程。
