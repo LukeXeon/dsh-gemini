@@ -80,21 +80,23 @@ function resolveCandidateTargets(configuredAppPath?: string): Array<{ kind: 'app
   return targets
 }
 
-function spawnTarget(target: { kind: 'app' | 'bin'; path: string }): void {
-  if (target.kind === 'app') {
-    const child = spawn(
+export function spawnTarget(
+  target: { kind: 'app' | 'bin'; path: string },
+  logger?: DaemonLaunchOptions['logger'],
+): void {
+  const child = target.kind === 'app'
+    ? spawn(
       '/usr/bin/open',
       ['-g', '-j', '-a', target.path, '--args', '--background'],
       { detached: true, stdio: 'ignore' },
     )
-    child.unref()
-    return
-  }
-
-  const child = spawn(target.path, ['--background'], {
-    detached: true,
-    stdio: 'ignore',
-    env: { ...process.env, DSH_GEMINI_BACKGROUND: '1' },
+    : spawn(target.path, ['--background'], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, DSH_GEMINI_BACKGROUND: '1' },
+    })
+  child.on('error', (err: unknown) => {
+    logger?.warn(`dsh-gemini failed to spawn daemon (${target.kind}: ${target.path}): ${String(err)}`)
   })
   child.unref()
 }
@@ -126,7 +128,7 @@ export async function ensureDaemonRunning(options: DaemonLaunchOptions): Promise
     launchedTarget = target.path
     options.logger?.info(`dsh-gemini auto-starting daemon (${target.kind}): ${target.path}`)
     try {
-      spawnTarget(target)
+      spawnTarget(target, options.logger)
     } catch (err: unknown) {
       options.logger?.warn(`dsh-gemini failed to launch daemon: ${String(err)}`)
       return { online: false, started: false, target: target.path }

@@ -1,3 +1,4 @@
+import { unlink } from 'node:fs/promises'
 import type {
   AttachmentStoreLike,
   DshToolDefinition,
@@ -377,6 +378,19 @@ export class GeminiDesktopAdapter {
     const prevSync = sid ? this.syncStore.getSync(sid) : undefined
     const prevDelivered = sid ? this.syncStore.getDelivered(sid) : undefined
     const model = options.model === 'default' ? undefined : options.model
+    const onTurnDelivered = sid
+      ? (cid: string | undefined, count: number) => {
+        this.syncStore.recordChatSystemParagraphs(cid, currentSysInfo.paragraphs)
+        this.recordTurnDelivered(sid, cid, count, {
+          systemHash: currentSystemHash,
+          lastSyncedAnchor: currentLastAnchor,
+          compactionHash: currentCompactionHash,
+        })
+      }
+      : undefined
+    const onTurnTitle = sid
+      ? (rawTitle: string | null | undefined) => { this.titleTracker.recordNativeTitle(sid, rawTitle, options.model) }
+      : undefined
 
     if (!turn) {
       const queueKey = `session:${sid ?? 'default'}`
@@ -442,19 +456,8 @@ export class GeminiDesktopAdapter {
           initialMsgCount,
           { turnId, chatId: built.chatId, text: built.text, images, model },
           releaseWindowLock,
-          sid
-            ? (cid, count) => {
-              this.syncStore.recordChatSystemParagraphs(cid, currentSysInfo.paragraphs)
-              this.recordTurnDelivered(sid, cid, count, {
-                systemHash: currentSystemHash,
-                lastSyncedAnchor: currentLastAnchor,
-                compactionHash: currentCompactionHash,
-              })
-            }
-            : undefined,
-          sid
-            ? (rawTitle) => { this.titleTracker.recordNativeTitle(sid, rawTitle, options.model) }
-            : undefined,
+          onTurnDelivered,
+          onTurnTitle,
           concurrencyLease,
           options.model,
           built.turnNonce,
@@ -538,51 +541,55 @@ export class GeminiDesktopAdapter {
         return false
       }
       this.syncStore.markChatMissing(reusedChatId, sid)
-      const heldLock = turn!.detachWindowLock()
-      const heldLease = turn!.detachConcurrencyLease()
-      const heldLeave = turn!.detachSessionLeave()
-      if (sid) this.activeRegistry.deleteTurn?.(sid, turn!)
-      turn!.dispose(false, false)
+      const fallbackDelivered = this.syncStore.resolveReplayState(sid, options.messages).deliveredCount
+      const built = buildDeltaPrompt(options, undefined, this.mcpServerName, fallbackDelivered, attachments)
+      if (built.imageRefs.length > MAX_GEMINI_IMAGES_PER_TURN) {
+        return false
+      }
+      const images = await materializeImages(built.imageRefs, attachments, options.signal)
+      if (options.signal?.aborted) {
+        for (const p of images) void unlink(p).catch(() => undefined)
+        return false
+      }
+
+      const prevTurn = turn!
+      const heldLock = prevTurn.detachWindowLock()
+      const heldLease = prevTurn.detachConcurrencyLease()
+      const heldLeave = prevTurn.detachSessionLeave()
+      if (sid) this.activeRegistry.deleteTurn?.(sid, prevTurn)
+      prevTurn.dispose(false, false)
 
       reusedChatId = undefined
       replay = undefined
-      const fallbackDelivered = this.syncStore.resolveReplayState(sid, options.messages).deliveredCount
-      const built = buildDeltaPrompt(options, undefined, this.mcpServerName, fallbackDelivered, attachments)
       currentSystemHash = built.systemHash
-      const images = await materializeImages(built.imageRefs, attachments, options.signal)
       const retryTurnId = allocateClientTurnId()
       const initialMsgCount = options.messages.length
-      turn = new ActiveTurnController(
-        retryTurnId,
-        sid ?? 'default',
-        this.daemon,
-        images,
-        undefined,
-        initialMsgCount,
-        { turnId: retryTurnId, text: built.text, images, model },
-        heldLock,
-        sid
-          ? (cid, count) => {
-            this.syncStore.recordChatSystemParagraphs(cid, currentSysInfo.paragraphs)
-            this.recordTurnDelivered(sid, cid, count, {
-              systemHash: currentSystemHash,
-              lastSyncedAnchor: currentLastAnchor,
-              compactionHash: currentCompactionHash,
-            })
-          }
-          : undefined,
-        sid
-          ? (rawTitle) => { this.titleTracker.recordNativeTitle(sid, rawTitle, options.model) }
-          : undefined,
-        heldLease,
-        options.model,
-        built.turnNonce,
-      )
-      turn.attachSessionLeave(heldLeave)
-      if (sid) {
-        this.activeRegistry.registerTurn?.(sid, turn)
+      try {
+        turn = new ActiveTurnController(
+          retryTurnId,
+          sid ?? 'default',
+          this.daemon,
+          images,
+          undefined,
+          initialMsgCount,
+          { turnId: retryTurnId, text: built.text, images, model },
+          heldLock,
+          onTurnDelivered,
+          onTurnTitle,
+          heldLease,
+          options.model,
+          built.turnNonce,
+        )
+        turn.attachSessionLeave(heldLeave)
+        if (sid) this.activeRegistry.registerTurn?.(sid, turn)
+        return true
+      } catch (err) {
+        heldLease?.release()
+        heldLock?.()
+        heldLeave?.()
+        for (const p of images) void unlink(p).catch(() => undefined)
+        throw err
       }
-      return true
     }
 
     try {
@@ -614,6 +621,7 @@ export class GeminiDesktopAdapter {
           break
         }
         if (item.kind === 'tool-call') {
+          if (item.call.aborted) continue
           if (options.signal?.aborted) {
             turn.awaitingResults.set(item.call.callId, item.call)
             finishedReason = 'aborted'
@@ -625,17 +633,19 @@ export class GeminiDesktopAdapter {
             this.getInFlightMcpCalls,
             options.signal,
           )
+          const activeBatch = batch.filter(c => !c.aborted)
           if (options.signal?.aborted) {
-            for (const c of batch) {
+            for (const c of activeBatch) {
               turn.awaitingResults.set(c.callId, c)
             }
             finishedReason = 'aborted'
             break
           }
+          if (activeBatch.length === 0) continue
 
           for (const chunk of closeOpenBlocks()) yield chunk
 
-          for (const call of batch) {
+          for (const call of activeBatch) {
             const idx = nextBlockIndex++
             yield { type: 'block-start', index: idx, blockType: 'tool-call' }
             yield {
@@ -806,7 +816,7 @@ export class GeminiDesktopAdapter {
       }
     } finally {
       if (finishedReason !== 'tool-calls') {
-        if (hasExplicitTools) {
+        if (sid || hasExplicitTools) {
           this.onActiveToolsChange?.(turnToolsKey, undefined)
         }
         const shouldAbortGemini = finishedReason === 'aborted' || !completedNormally
@@ -849,7 +859,7 @@ export class GeminiDesktopAdapter {
         }
       }
       parked.parkUntilNextStep(options.signal, () => {
-        if (hasExplicitTools) {
+        if (sid || hasExplicitTools) {
           this.onActiveToolsChange?.(turnToolsKey, undefined)
         }
         if (sid && this.activeRegistry.abortTurn) {

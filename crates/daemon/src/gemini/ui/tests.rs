@@ -287,3 +287,82 @@ fn submission_acceptance_rejects_missing_input_and_merges_multi_row_assistant_tu
         Some("c_456")
     );
 }
+
+#[test]
+fn parse_assistant_preserves_bracket_prefixed_answers_and_plain_text_after_steps() {
+    let Some(s) = sel_lang("zh_CN").or_else(|| sel_lang("en")) else {
+        return;
+    };
+    let el = El::app(std::process::id() as i32);
+    let leaf = |role: &str, value: &str, desc: &str| Tree {
+        node: Node {
+            role: role.into(),
+            value: value.into(),
+            desc: desc.into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![],
+    };
+    let row = |kids: Vec<Tree>| {
+        let host = Tree {
+            node: Node {
+                role: "AXGroup".into(),
+                subrole: "AXHostingView".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids,
+        };
+        let cell = Tree {
+            node: Node {
+                role: "AXCell".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![host],
+        };
+        Tree {
+            node: Node {
+                role: "AXRow".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![cell],
+        }
+    };
+
+    let steps_group = Tree {
+        node: Node {
+            role: "AXGroup".into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![leaf("AXStaticText", "正在读取文件", "")],
+    };
+
+    let rows = vec![row(vec![
+        steps_group,
+        leaf("AXStaticText", "[AXPlaceholder]", ""),
+        leaf("AXStaticText", "[object Object]", ""),
+        leaf("AXStaticText", r#"[{"id":1,"ok":true}]"#, ""),
+        leaf("AXStaticText", "[Google](https://google.com)", ""),
+    ])];
+
+    let parsed = parse_rows(&s, &rows);
+    assert_eq!(parsed.len(), 1);
+    match &parsed[0] {
+        Row::Assistant(a) => {
+            assert_eq!(a.steps, vec!["正在读取文件"]);
+            let md = a
+                .markdown
+                .as_deref()
+                .expect("plain text after steps must be preserved");
+            assert!(md.contains(r#"[{"id":1,"ok":true}]"#), "got: {md}");
+            assert!(md.contains("[Google](https://google.com)"), "got: {md}");
+            assert!(!md.contains("[AXPlaceholder]"), "got: {md}");
+            assert!(!md.contains("[object Object]"), "got: {md}");
+        }
+        other => panic!("expected assistant row, got {other:?}"),
+    }
+}

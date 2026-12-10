@@ -1,5 +1,14 @@
 use super::*;
 
+pub(crate) fn is_valid_chat_id(chat_id: &str) -> bool {
+    !chat_id.is_empty()
+        && chat_id.chars().all(|c| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && !matches!(c, '/' | '\\' | '?' | '#' | '&' | '%' | ':')
+        })
+}
+
 impl Driver {
     pub fn has_visible_sidebar(&self) -> bool {
         self.sidebar_outline_tree().is_some()
@@ -592,6 +601,9 @@ impl Driver {
 
     /// Show `chat_id` in the main window.
     pub fn open_chat(&self, chat_id: &str) -> Result<()> {
+        if !is_valid_chat_id(chat_id) {
+            bail!("无效的对话 ID：{chat_id:?}");
+        }
         let focus = app::FocusPreserver::capture_guarded();
         if self.selected_chat().as_deref() == Some(chat_id) {
             return Ok(());
@@ -712,5 +724,30 @@ impl Driver {
             chat_id: Some(chat_id.to_string()),
             stopped: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_chat_id_rejects_url_injection_and_whitespace() {
+        assert!(is_valid_chat_id("c_123"));
+        assert!(is_valid_chat_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_valid_chat_id("chat.abc_123-XYZ"));
+
+        assert!(!is_valid_chat_id(""));
+        assert!(!is_valid_chat_id("   "));
+        assert!(!is_valid_chat_id("chat 123"));
+        assert!(!is_valid_chat_id("chat\n123"));
+        assert!(!is_valid_chat_id("../other"));
+        assert!(!is_valid_chat_id("chat/123"));
+        assert!(!is_valid_chat_id("chat?foo=1"));
+        assert!(!is_valid_chat_id("chat#frag"));
+        assert!(!is_valid_chat_id("chat%2f123"));
+
+        let d = Driver::new();
+        assert!(d.open_chat("bad/id?x=1").is_err());
     }
 }

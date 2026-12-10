@@ -617,14 +617,17 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
     });
 
     // 1. Competing XPC peer cannot hijack an active MCP lease until primary peer disconnects.
-    *state.active_mcp_peer.lock() = Some(10);
-    *state.last_mcp_reg.lock() = Some(RegisterMcpRequest {
-        server_url: "http://127.0.0.1:40001/mcp".into(),
-        token: "tok-owner".into(),
-        server_name: Some("dsh".into()),
-        description: "owner".into(),
-        restart_if_changed: true,
-    });
+    {
+        let mut lease = state.mcp_lease.lock();
+        lease.active_peer = Some(10);
+        lease.last_reg = Some(RegisterMcpRequest {
+            server_url: "http://127.0.0.1:40001/mcp".into(),
+            token: "tok-owner".into(),
+            server_name: Some("dsh".into()),
+            description: "owner".into(),
+            restart_if_changed: true,
+        });
+    }
     assert!(state.has_registered_mcp_peer(10));
     assert!(state.has_other_registered_mcp_peer(20));
     let competing = state
@@ -640,7 +643,7 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
         )
         .unwrap();
     assert!(!competing.changed && !competing.restarted);
-    assert_eq!(*state.active_mcp_peer.lock(), Some(10));
+    assert_eq!(state.mcp_lease.lock().active_peer, Some(10));
     state.on_xpc_peer_disconnect(10);
     assert!(!state.has_any_registered_mcp_peer());
 
@@ -719,4 +722,122 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
     );
 
     let _ = worker_thread.join();
+}
+
+#[test]
+fn failed_mcp_registration_does_not_occupy_lease() {
+    let state = AppState::new(GeminiHandle::detached_for_test());
+    let req = RegisterMcpRequest {
+        server_url: "http://127.0.0.1:40001/mcp".into(),
+        token: "tok-fail".into(),
+        server_name: Some("dsh".into()),
+        description: "fail".into(),
+        restart_if_changed: false,
+    };
+    let err = state
+        .apply_mcp_registration_with(req.clone(), Some(42), |_, _, _, _| {
+            Err("simulated write failure".into())
+        })
+        .unwrap_err();
+    assert!(err.contains("simulated write failure"));
+    assert!(!state.has_any_registered_mcp_peer());
+    assert!(!state.has_registered_mcp_peer(42));
+    assert!(state.mcp_lease.lock().active_peer.is_none());
+    assert!(state.mcp_lease.lock().last_reg.is_none());
+
+    // Subsequent registration from another peer succeeds cleanly because the lease was not occupied.
+    let ok = state
+        .apply_mcp_registration_with(req, Some(43), |_, _, _, _| Ok(false))
+        .unwrap();
+    assert!(!ok.changed);
+    assert!(state.has_registered_mcp_peer(43));
+}
+
+#[test]
+fn ingest_telemetry_ignores_non_object_payloads_without_corrupting_state() {
+    let state = AppState::new(GeminiHandle::detached_for_test());
+    state.ingest_telemetry(json!({
+        "tokenUsage": { "turns": 2, "totalTokens": 500 },
+        "ackResetEpoch": 0,
+    }));
+    for bad in [json!(null), json!([1, 2, 3]), json!(123), json!("oops")] {
+        let ep = state.ingest_telemetry(bad);
+        assert_eq!(ep, 0);
+        assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 500);
+    }
+}
+
+#[tokio::test]
+async fn blank_chat_id_cannot_bypass_concurrency_cap_and_max_turn_id_does_not_wrap() {
+    use crate::gemini::worker::Cmd;
+
+    assert_eq!(routes::normalize_chat_id(Some("   ".into())), None);
+    assert_eq!(routes::normalize_chat_id(Some("".into())), None);
+    assert_eq!(
+        routes::normalize_chat_id(Some(" chat_1 ".into())),
+        Some("chat_1".into())
+    );
+
+    let next_id = AtomicI64::new(1);
+    assert_eq!(routes::allocate_turn_id(&next_id, Some(i64::MAX)), i64::MAX);
+    let allocated = routes::allocate_turn_id(&next_id, None);
+    assert!(allocated > 0, "must not overflow to negative: {allocated}");
+
+    let (gemini, rx) = GeminiHandle::with_receiver_for_test();
+    let state = AppState::new(gemini);
+    let (server, endpoint) = XpcServer::bind_anonymous(
+        tokio::runtime::Handle::current(),
+        xpc_handler(state.clone()),
+    )
+    .unwrap();
+    let client = XpcClient::connect_endpoint(&endpoint).unwrap();
+
+    // Fill active_turns with MAX_CONCURRENT_ACTIVE_TURNS new-chat turns (chat_id == "").
+    for i in 0..MAX_CONCURRENT_ACTIVE_TURNS {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state.active_turns.lock().insert(
+            700 + i as i64,
+            ActiveTurn {
+                tx,
+                chat_id: String::new(),
+                last_chat_title: None,
+                last_markdown: String::new(),
+                last_obs_fingerprint: 0,
+                idle_since: None,
+                finished_since: None,
+                user_seen: false,
+                started_at: Instant::now(),
+            },
+        );
+    }
+
+    let mut cap_stream = client
+        .open_stream(
+            "send_turn",
+            br#"{"turnId":9001,"chatId":"   ","text":"bypass attempt"}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    let cap_ev = cap_stream.next_event().await.unwrap().unwrap();
+    let cap_body = String::from_utf8_lossy(&cap_ev.payload);
+    assert!(cap_body.contains("并发上限"), "got: {cap_body}");
+
+    // Also verify a whitespace chatId when below cap is normalized to None when forwarded to worker.
+    state.active_turns.lock().clear();
+    let _stream2 = client
+        .open_stream(
+            "send_turn",
+            br#"{"turnId":9002,"chatId":"  ","text":"hello"}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    let cmd = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    match cmd {
+        Cmd::SendTurn { chat_id, .. } => assert_eq!(chat_id, None),
+        _ => panic!("expected SendTurn"),
+    }
+
+    server.shutdown();
 }

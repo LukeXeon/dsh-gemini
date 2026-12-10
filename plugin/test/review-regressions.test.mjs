@@ -188,7 +188,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
             busy: true,
             steps: [],
             markdown: '我先读取一下文件内容。',
-            card: { key: 'card_1', title: '确认执行', buttons: [{ id: 'allow_once', title: '允许一次' }] },
+            card: { key: 'card_1', title: '确认执行', toolDisplay: 'dsh:read', buttons: [{ id: 'allow_once', title: '允许一次' }] },
           })}\n\n`)
           await firstCardPressed
           await new Promise(r => setTimeout(r, 25))
@@ -199,7 +199,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
             busy: false,
             steps: [],
             markdown: '文件检查完毕，没有任何语法错误。',
-            card: { key: 'card_1', title: '确认执行', buttons: [{ id: 'allow_once', title: '允许一次' }] },
+            card: { key: 'card_1', title: '确认执行', toolDisplay: 'dsh:read', buttons: [{ id: 'allow_once', title: '允许一次' }] },
           })}\n\n`)
           await secondCardPressed
           res.write(`data: ${JSON.stringify({

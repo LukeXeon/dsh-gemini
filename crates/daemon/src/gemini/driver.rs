@@ -54,8 +54,46 @@ pub fn wait_for<T>(
     }
 }
 
+fn wait_for_cancellable<T>(
+    timeout: Duration,
+    step: Duration,
+    cancel: &AtomicBool,
+    mut f: impl FnMut() -> Option<T>,
+) -> Option<Option<T>> {
+    wait_for(timeout, step, || {
+        if cancel.load(Ordering::Acquire) {
+            return Some(None);
+        }
+        f().map(Some)
+    })
+}
+
 fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn levenshtein_within(a: &str, b: &str, max_dist: usize) -> bool {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.len().abs_diff(b_chars.len()) > max_dist {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            row_min = row_min.min(curr[j + 1]);
+        }
+        if row_min > max_dist {
+            return false;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()] <= max_dist
 }
 
 fn composer_text_matches(cur: &str, want_norm: &str) -> bool {
@@ -68,15 +106,19 @@ fn composer_text_matches(cur: &str, want_norm: &str) -> bool {
     }
     let want_chars = want_norm.chars().count();
     let cur_chars = cur_norm.chars().count();
-    let tol = (want_chars / 50).max(4);
-    if cur_chars < want_chars.saturating_sub(tol) {
-        return false;
-    }
     if want_chars > 32 {
+        let tol = (want_chars / 50).max(4);
+        if cur_chars < want_chars.saturating_sub(tol) {
+            return false;
+        }
         let prefix: String = want_norm.chars().take(24).collect();
         cur_norm.starts_with(&prefix)
     } else {
-        true
+        if want_chars < 6 {
+            return false;
+        }
+        let short_tol = (want_chars / 10).clamp(1, 2);
+        levenshtein_within(&cur_norm, want_norm, short_tol)
     }
 }
 
@@ -729,23 +771,18 @@ impl Driver {
         } else {
             Duration::from_secs(15)
         };
-        let mut cancelled_before_press = false;
-        let send = wait_for(send_wait, Duration::from_millis(80), || {
-            if cancel.load(Ordering::Acquire) {
-                cancelled_before_press = true;
-                return None;
-            }
+        let send = wait_for_cancellable(send_wait, Duration::from_millis(80), cancel, || {
             self.pane()
                 .ok()?
                 .send
                 .filter(|(_, enabled)| *enabled)
                 .map(|(e, _)| e)
         });
-        if cancelled_before_press || cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || matches!(send, Some(None)) {
             let _ = input.set_str("AXValue", "");
             return Ok(false);
         }
-        let send = send.ok_or_else(|| anyhow!("发送按钮不可用"))?;
+        let send = send.flatten().ok_or_else(|| anyhow!("发送按钮不可用"))?;
         send.press()
             .map_err(|e| anyhow!("点击发送失败（AX 错误 {e}）"))?;
         focus.restore_if_stolen();
@@ -847,6 +884,46 @@ mod tests {
         // Empty or truncated draft is rejected.
         assert!(!composer_text_matches("", &want));
         assert!(!composer_text_matches(&format!("{header}short"), &want));
+    }
+
+    #[test]
+    fn composer_text_matches_validates_short_prompts_strictly() {
+        assert!(composer_text_matches("  hello \n ", &norm("hello")));
+        assert!(!composer_text_matches(
+            "completely wrong draft",
+            &norm("hello")
+        ));
+        assert!(!composer_text_matches("world", &norm("hello")));
+        assert!(!composer_text_matches(
+            "completely wrong draft",
+            &norm("short prompt")
+        ));
+        assert!(composer_text_matches("hello world", &norm("hello world!")));
+        assert!(!composer_text_matches(
+            "goodbye mars",
+            &norm("hello world!")
+        ));
+    }
+
+    #[test]
+    fn wait_for_cancellable_exits_in_milliseconds_when_cancelled() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        let res: Option<Option<i32>> = wait_for_cancellable(
+            Duration::from_secs(15),
+            Duration::from_millis(10),
+            &cancel,
+            || None,
+        );
+        let elapsed = start.elapsed();
+        let _ = handle.join();
+        assert_eq!(res, Some(None));
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
     }
 
     #[test]

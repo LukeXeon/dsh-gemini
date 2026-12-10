@@ -214,8 +214,10 @@ export class McpBridgeServer {
     }
     this.sseClients.clear()
     if (!srv) return
+    const closePromise = new Promise<void>(resolve => srv.close(() => resolve()))
     srv.closeIdleConnections?.()
-    await new Promise<void>(resolve => srv.close(() => resolve()))
+    srv.closeAllConnections?.()
+    await closePromise
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -284,7 +286,6 @@ export class McpBridgeServer {
           if (totalBytes > MAX_BODY_BYTES) {
             res.writeHead(413, { 'content-type': 'application/json', connection: 'close' })
             res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload too large' } }))
-            req.destroy()
             return
           }
           chunks.push(buf)
@@ -454,10 +455,29 @@ export class McpBridgeServer {
         this._totalCalls++
         const params = msg.params ?? {}
         const name = typeof params.name === 'string' ? params.name : ''
-        const rawArgs = (params.arguments && typeof params.arguments === 'object')
+        if (
+          params.arguments !== undefined
+          && (params.arguments === null || typeof params.arguments !== 'object' || Array.isArray(params.arguments))
+        ) {
+          this._failedCalls++
+          this.recordCall({
+            toolName: name || '(empty)',
+            argsSummary: '',
+            ok: false,
+            durationMs: 0,
+            error: 'Invalid tool arguments: expected a JSON object',
+            timestamp: Date.now(),
+          })
+          return {
+            content: [{ type: 'text', text: 'Invalid tool arguments: expected a JSON object' }],
+            isError: true,
+          }
+        }
+        const rawArgs = params.arguments
           ? { ...(params.arguments as Record<string, unknown>) }
           : {}
-        const sid = typeof rawArgs._dsh_sid === 'string' ? rawArgs._dsh_sid : undefined
+        const rawSid = typeof rawArgs._dsh_sid === 'string' ? rawArgs._dsh_sid.trim() : ''
+        const sid = rawSid.length > 0 ? rawSid : undefined
         delete rawArgs._dsh_sid
         const turnNonce = typeof rawArgs._dsh_turn === 'string' && rawArgs._dsh_turn.trim().length > 0
           ? rawArgs._dsh_turn.trim()

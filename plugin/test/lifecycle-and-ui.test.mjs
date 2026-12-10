@@ -179,7 +179,9 @@ test('Session lifecycle events stop running chats, clean archived Gemini chats (
         // drain
       }
     })()
-    for (let i = 0; i < 30 && !holdSse; i++) await new Promise(r => setTimeout(r, 15))
+    for (let i = 0; i < 100 && (!holdSse || registeredAdapter.getKnownChatId('sess_live_stop') !== 'chat_live_stop'); i++) {
+      await new Promise(r => setTimeout(r, 15))
+    }
     listeners.get('workspace/session-stop')?.({ sessionId: 'sess_live_stop' })
     await liveTurn
     await new Promise(r => setTimeout(r, 30))

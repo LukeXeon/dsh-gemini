@@ -81,19 +81,20 @@ export async function coalesceIncomingToolCalls(
   getInFlightMcpCalls?: () => number,
   signal?: AbortSignal,
 ): Promise<PendingToolCall[]> {
-  const batch: PendingToolCall[] = [firstCall]
+  const batch: PendingToolCall[] = firstCall.aborted ? [] : [firstCall]
   const deadline = Date.now() + 220
   await new Promise(r => setTimeout(r, 35))
   batch.push(...turn.drainQueuedToolCalls())
 
   while (!signal?.aborted && Date.now() < deadline) {
+    const liveCount = batch.reduce((acc, c) => acc + (c.aborted ? 0 : 1), 0)
     const inFlight = getInFlightMcpCalls?.() ?? 0
     const quietMs = Date.now() - turn.lastToolCallArrivedAt
-    const awaitingMore = inFlight > (turn.awaitingResults.size + batch.length)
-      || (batch.length > 1 && quietMs < 45)
+    const awaitingMore = inFlight > (turn.awaitingResults.size + liveCount)
+      || (liveCount > 1 && quietMs < 45)
     if (!awaitingMore) break
     await new Promise(r => setTimeout(r, 15))
     batch.push(...turn.drainQueuedToolCalls())
   }
-  return batch
+  return batch.filter(c => !c.aborted)
 }

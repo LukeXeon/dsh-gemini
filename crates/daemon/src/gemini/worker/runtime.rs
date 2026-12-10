@@ -382,7 +382,7 @@ impl Worker {
         let slice_elapsed = self.slice_started_at.elapsed();
         let Some((target_cid, rotated)) = pick_round_robin_chat(
             &mut self.watch_order,
-            &self.watches,
+            &mut self.watches,
             &entries,
             slice_elapsed,
             OBSERVE_SLICE_QUANTUM,
@@ -415,6 +415,14 @@ impl Worker {
             self.observe(&target_cid, &entries);
             if rotated {
                 self.emit_status();
+            }
+        } else if let Some(w) = self.watches.get_mut(&target_cid) {
+            if entries
+                .iter()
+                .find(|e| e.chat_id == target_cid)
+                .is_some_and(|e| matches!(e.badge, Some(Badge::NeedsAttention)))
+            {
+                w.last_attention_preempt = Some(Instant::now());
             }
         }
     }
@@ -514,6 +522,13 @@ impl Worker {
             w.ready_harvested = true;
         }
         w.card_seen = row.as_ref().and_then(|r| r.card.as_ref()).map(|c| c.key());
+        if matches!(sidebar_badge, Some(Badge::NeedsAttention)) {
+            if w.card_seen.is_none() {
+                w.last_attention_preempt = Some(Instant::now());
+            }
+        } else {
+            w.last_attention_preempt = None;
+        }
         let finished_settling = !running && row.as_ref().is_some_and(|r| r.finished);
         let min_reemit = if finished_settling {
             Duration::from_millis(250)

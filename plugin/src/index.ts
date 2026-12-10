@@ -479,7 +479,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       listTools(): McpToolSchema[] {
         return collectTools()
       },
-      async executeTool(sid, toolName, args, signal, turnNonce) {
+      async executeTool(rawSid, toolName, args, signal, turnNonce) {
+        const trimmedSid = typeof rawSid === 'string' ? rawSid.trim() : ''
+        const sid = trimmedSid.length > 0 ? trimmedSid : undefined
         const agent = sid ? ctx.agents.get(sid) : undefined
         if (agent && typeof ctx.tools.get === 'function') {
           const globalTool = ctx.tools.get(toolName)
@@ -528,6 +530,17 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           setTimeout(pushTelemetry, 0)
           return {
             content: [{ type: 'text', text: 'Tool call cancelled because the DSH turn was already stopped' }],
+            isError: true,
+          }
+        }
+
+        if (sid && turnBridge.activeTurnCount > 0) {
+          setTimeout(pushTelemetry, 0)
+          return {
+            content: [{
+              type: 'text',
+              text: `No active DSH turn found for _dsh_sid="${sid}"; pass the exact _dsh_sid from the current [DSH sid=...] message header.`,
+            }],
             isError: true,
           }
         }

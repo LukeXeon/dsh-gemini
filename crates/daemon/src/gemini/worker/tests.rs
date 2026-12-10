@@ -134,7 +134,7 @@ fn round_robin_scheduler_rotates_quantum_and_preempts_urgent_badges() {
     // Within quantum (< 950ms): stays on chat_a without unnecessary tab switch.
     let (pick1, rot1) = pick_round_robin_chat(
         &mut order,
-        &watches,
+        &mut watches,
         &entries_in_progress,
         Duration::from_millis(300),
         OBSERVE_SLICE_QUANTUM,
@@ -146,7 +146,7 @@ fn round_robin_scheduler_rotates_quantum_and_preempts_urgent_badges() {
     // Quantum expired (>= 950ms): rotates fairly to chat_b, moving chat_a to tail.
     let (pick2, rot2) = pick_round_robin_chat(
         &mut order,
-        &watches,
+        &mut watches,
         &entries_in_progress,
         Duration::from_millis(1000),
         OBSERVE_SLICE_QUANTUM,
@@ -164,7 +164,7 @@ fn round_robin_scheduler_rotates_quantum_and_preempts_urgent_badges() {
     entries_urgent[0].badge = Some(Badge::NeedsAttention);
     let (pick3, rot3) = pick_round_robin_chat(
         &mut order,
-        &watches,
+        &mut watches,
         &entries_urgent,
         Duration::from_millis(150),
         OBSERVE_SLICE_QUANTUM,
@@ -173,6 +173,227 @@ fn round_robin_scheduler_rotates_quantum_and_preempts_urgent_badges() {
     assert_eq!(pick3, "chat_a");
     assert!(rot3);
     assert_eq!(order.front().map(String::as_str), Some("chat_a"));
+}
+
+#[test]
+fn needs_attention_without_card_respects_preempt_cooldown_preventing_starvation() {
+    let mut watches = HashMap::new();
+    watches.insert("chat_a".to_string(), Watch::new(1, "prompt a".into()));
+    watches.insert("chat_b".to_string(), Watch::new(2, "prompt b".into()));
+    watches.insert("chat_c".to_string(), Watch::new(3, "prompt c".into()));
+
+    let mut order = VecDeque::from([
+        "chat_b".to_string(),
+        "chat_c".to_string(),
+        "chat_a".to_string(),
+    ]);
+    let entries = vec![
+        SidebarEntry {
+            chat_id: "chat_a".into(),
+            title: "A".into(),
+            badge: Some(Badge::NeedsAttention),
+            badge_text: None,
+            selected: false,
+        },
+        SidebarEntry {
+            chat_id: "chat_b".into(),
+            title: "B".into(),
+            badge: Some(Badge::InProgress),
+            badge_text: None,
+            selected: true,
+        },
+        SidebarEntry {
+            chat_id: "chat_c".into(),
+            title: "C".into(),
+            badge: Some(Badge::InProgress),
+            badge_text: None,
+            selected: false,
+        },
+    ];
+
+    // First NeedsAttention preempts chat_a to front.
+    let (p1, r1) = pick_round_robin_chat(
+        &mut order,
+        &mut watches,
+        &entries,
+        Duration::from_millis(100),
+        OBSERVE_SLICE_QUANTUM,
+    )
+    .unwrap();
+    assert_eq!(p1, "chat_a");
+    assert!(r1);
+
+    // Quantum expires without resolving a card -> rotates fairly to chat_b.
+    let (p2, r2) = pick_round_robin_chat(
+        &mut order,
+        &mut watches,
+        &entries,
+        OBSERVE_SLICE_QUANTUM,
+        OBSERVE_SLICE_QUANTUM,
+    )
+    .unwrap();
+    assert_eq!(p2, "chat_b");
+    assert!(r2);
+
+    // Next tick within cooldown: chat_a must NOT immediately re-preempt and starve chat_b.
+    let (p3, r3) = pick_round_robin_chat(
+        &mut order,
+        &mut watches,
+        &entries,
+        Duration::from_millis(100),
+        OBSERVE_SLICE_QUANTUM,
+    )
+    .unwrap();
+    assert_eq!(p3, "chat_b");
+    assert!(!r3);
+
+    // After cooldown elapses, chat_a is allowed to preempt again.
+    watches.get_mut("chat_a").unwrap().last_attention_preempt =
+        Some(Instant::now() - ATTENTION_PREEMPT_COOLDOWN - Duration::from_millis(50));
+    let (p4, r4) = pick_round_robin_chat(
+        &mut order,
+        &mut watches,
+        &entries,
+        Duration::from_millis(100),
+        OBSERVE_SLICE_QUANTUM,
+    )
+    .unwrap();
+    assert_eq!(p4, "chat_a");
+    assert!(r4);
+}
+
+#[test]
+fn merge_quota_details_preserves_existing_valid_pools_on_error_empty_read() {
+    use crate::gemini::worker::bootstrap::merge_quota_details;
+    use crate::gemini::worker::runtime::derive_quota_state;
+    use crate::types::QuotaPool;
+
+    let existing = QuotaDetails {
+        pools: vec![QuotaPool {
+            kind: QuotaPoolKind::FiveHour,
+            title: "当前用量".into(),
+            percent_used: 100,
+            percent_remaining: 0,
+            reset_text: Some("重置时间：20:00".into()),
+        }],
+        synced_at_ms: 1000,
+        ..Default::default()
+    };
+    let failed_empty = QuotaDetails {
+        pools: vec![],
+        error: Some("Settings window timeout".into()),
+        synced_at_ms: 2000,
+        ..Default::default()
+    };
+
+    let (merged, preserved) = merge_quota_details(Some(&existing), failed_empty);
+    assert!(preserved);
+    assert_eq!(merged.pools.len(), 1);
+    assert_eq!(merged.pools[0].percent_used, 100);
+    assert_eq!(merged.error.as_deref(), Some("Settings window timeout"));
+    assert_eq!(
+        derive_quota_state(Some(&merged), false, false),
+        QuotaState::Exhausted
+    );
+}
+
+#[test]
+fn active_card_cleanup_and_login_lost_reset_worker_state() {
+    let (_cmd_tx, cmd_rx) = mpsc::channel();
+    let (ev_tx, mut ev_rx) = tmpsc::unbounded_channel();
+    let now = Instant::now();
+    let mut worker = Worker {
+        d: Driver::new(),
+        rx: cmd_rx,
+        tx: ev_tx,
+        status: GeminiStatus {
+            phase: DriverPhase::Ready,
+            active_card: Some(ActiveCardSnapshot {
+                chat_id: "chat_1".into(),
+                chat_title: Some("T1".into()),
+                key: "k1".into(),
+                title: "Run tool?".into(),
+                tool_display: None,
+                details: String::new(),
+                buttons: vec![],
+            }),
+            ..Default::default()
+        },
+        cache: RuntimeCache::default(),
+        ready: true,
+        restart_needed: false,
+        keep_hidden: true,
+        vdisp: VirtualDisplayHandle::inactive(),
+        hide_guard: Arc::new(AtomicBool::new(false)),
+        saved_window_pos: Arc::new(Mutex::new(None)),
+        observer: None,
+        prompted_trust: false,
+        models_loaded: true,
+        watches: HashMap::from([("chat_1".into(), Watch::new(1, "hello".into()))]),
+        watch_order: VecDeque::from(["chat_1".to_string()]),
+        slice_started_at: now,
+        completed_slices: 0,
+        current_slice_label: "observe:chat_1".into(),
+        cleanup_job: None,
+        ready_since: Some(now),
+        idle_since: None,
+        quota_dirty: false,
+        models_dirty: false,
+        last_status_refresh: now,
+        last_obs_tick: now,
+        last_quota_sync: None,
+        last_quota_attempt: None,
+        last_models_sync: None,
+        last_models_attempt: None,
+        last_launch_attempt: None,
+        last_error_at: None,
+        missing_input_since: None,
+        missing_window_since: None,
+        last_window_reopen: None,
+    };
+
+    // Non-matching chat_id leaves active_card untouched; matching chat_id clears it.
+    worker.clear_active_card_for_chat("chat_other");
+    assert!(worker.status.active_card.is_some());
+    worker.clear_active_card_for_chat("chat_1");
+    assert!(worker.status.active_card.is_none());
+
+    // Re-attach a cleanup job and card, then verify handle_login_lost resets everything and emits DriverReset.
+    let (cleanup_tx, mut cleanup_rx) = oneshot::channel();
+    worker.cleanup_job = Some(CleanupJob {
+        queue: VecDeque::from(["chat_old".to_string()]),
+        deleted: 2,
+        reply: cleanup_tx,
+    });
+    worker.status.active_card = Some(ActiveCardSnapshot {
+        chat_id: "chat_1".into(),
+        chat_title: None,
+        key: "k2".into(),
+        title: "Run?".into(),
+        tool_display: None,
+        details: String::new(),
+        buttons: vec![],
+    });
+
+    worker.handle_login_lost();
+    assert!(!worker.ready);
+    assert!(worker.watches.is_empty());
+    assert!(worker.watch_order.is_empty());
+    assert!(worker.cleanup_job.is_none());
+    assert!(worker.status.active_card.is_none());
+    assert_eq!(worker.status.phase, DriverPhase::NeedsLogin);
+    assert_eq!(cleanup_rx.try_recv().unwrap().unwrap(), 2);
+
+    let mut saw_driver_reset = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, Event::DriverReset { .. }) {
+            saw_driver_reset = true;
+        }
+    }
+    assert!(
+        saw_driver_reset,
+        "handle_login_lost must emit Event::DriverReset"
+    );
 }
 
 #[test]

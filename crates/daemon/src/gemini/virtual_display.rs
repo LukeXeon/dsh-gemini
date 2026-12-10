@@ -5,16 +5,18 @@
 //! accidentally drift into it), and provides thread-safe bounds queries + cursor-free input
 //! helpers for background Gemini.app automation.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use objc2_core_graphics::{
     CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
     CGConfigureDisplayOrigin, CGConfigureOption, CGDisplayBounds, CGError, CGMainDisplayID,
 };
+use parking_lot::Mutex;
 use waterkit_automation::{
     BackingScale, DisplayHost, Input, MainThreadMarker, MouseButton, MouseDown, MouseUp, Point,
     VirtualDisplay, VirtualDisplayConfig,
@@ -73,6 +75,53 @@ extern "C" {
 }
 
 static REARRANGING_DISPLAY: AtomicBool = AtomicBool::new(false);
+static NEXT_RECONFIG_TOKEN: AtomicUsize = AtomicUsize::new(1);
+static RECONFIG_REGISTRY: OnceLock<Mutex<HashMap<usize, VirtualDisplayHandle>>> = OnceLock::new();
+
+fn reconfig_registry() -> &'static Mutex<HashMap<usize, VirtualDisplayHandle>> {
+    RECONFIG_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_reconfig_handle(handle: VirtualDisplayHandle) -> usize {
+    let token = loop {
+        let t = NEXT_RECONFIG_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if t != 0 {
+            break t;
+        }
+    };
+    reconfig_registry().lock().insert(token, handle);
+    token
+}
+
+fn unregister_reconfig_handle(token: usize) {
+    if token != 0 {
+        reconfig_registry().lock().remove(&token);
+    }
+}
+
+fn lookup_reconfig_handle(token: usize) -> Option<VirtualDisplayHandle> {
+    if token == 0 {
+        return None;
+    }
+    reconfig_registry().lock().get(&token).cloned()
+}
+
+struct RearrangeGuard;
+
+impl RearrangeGuard {
+    fn try_acquire() -> Option<Self> {
+        REARRANGING_DISPLAY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for RearrangeGuard {
+    fn drop(&mut self) {
+        REARRANGING_DISPLAY.store(false, Ordering::Release);
+    }
+}
 
 unsafe extern "C" fn on_display_reconfigured(_display: u32, flags: u32, user_info: *mut c_void) {
     if (flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0 || user_info.is_null() {
@@ -81,7 +130,9 @@ unsafe extern "C" fn on_display_reconfigured(_display: u32, flags: u32, user_inf
     if REARRANGING_DISPLAY.load(Ordering::Acquire) {
         return;
     }
-    let handle = &*(user_info as *const VirtualDisplayHandle);
+    let Some(handle) = lookup_reconfig_handle(user_info as usize) else {
+        return;
+    };
     handle.ensure_cursor_safe();
     super::app::on_display_topology_or_wake();
 }
@@ -137,10 +188,10 @@ impl VirtualDisplayHandle {
             .into_iter()
             .any(|pb| vb.intersects(pb));
         if overlapping {
-            REARRANGING_DISPLAY.store(true, Ordering::Release);
-            let res = arrange_cursor_safe(id);
-            REARRANGING_DISPLAY.store(false, Ordering::Release);
-            if let Err(e) = res {
+            let Some(_guard) = RearrangeGuard::try_acquire() else {
+                return;
+            };
+            if let Err(e) = arrange_cursor_safe(id) {
                 log::debug!("virtual display re-arrangement skipped: {e}");
             }
         }
@@ -216,7 +267,7 @@ pub struct VirtualDisplayOwner {
     _display: VirtualDisplay,
     _host: DisplayHost,
     handle: VirtualDisplayHandle,
-    reconfig_ctx: *mut VirtualDisplayHandle,
+    reconfig_token: usize,
 }
 
 impl VirtualDisplayOwner {
@@ -236,9 +287,11 @@ impl VirtualDisplayOwner {
             .map_err(|e| format!("创建虚拟显示器失败：{e}"))?;
         let id = display.id();
 
-        REARRANGING_DISPLAY.store(true, Ordering::Release);
-        let arrange_res = arrange_cursor_safe(id);
-        REARRANGING_DISPLAY.store(false, Ordering::Release);
+        let arrange_res = if let Some(_guard) = RearrangeGuard::try_acquire() {
+            arrange_cursor_safe(id)
+        } else {
+            Ok(())
+        };
         if let Err(e) = arrange_res {
             log::warn!("virtual display cursor-safe arrangement failed (continuing): {e}");
         }
@@ -255,26 +308,26 @@ impl VirtualDisplayOwner {
         let handle = VirtualDisplayHandle {
             display_id: Arc::new(AtomicU32::new(id)),
         };
-        let reconfig_ctx = Box::into_raw(Box::new(handle.clone()));
+        let reconfig_token = register_reconfig_handle(handle.clone());
         let rc = unsafe {
             CGDisplayRegisterReconfigurationCallback(
                 on_display_reconfigured,
-                reconfig_ctx as *mut c_void,
+                reconfig_token as *mut c_void,
             )
         };
-        let reconfig_ctx = if rc == 0 {
-            reconfig_ctx
+        let reconfig_token = if rc == 0 {
+            reconfig_token
         } else {
             log::warn!("CGDisplayRegisterReconfigurationCallback failed (rc={rc})");
-            unsafe { drop(Box::from_raw(reconfig_ctx)) };
-            std::ptr::null_mut()
+            unregister_reconfig_handle(reconfig_token);
+            0
         };
 
         Ok(Self {
             _display: display,
             _host: host,
             handle,
-            reconfig_ctx,
+            reconfig_token,
         })
     }
 
@@ -285,15 +338,16 @@ impl VirtualDisplayOwner {
 
 impl Drop for VirtualDisplayOwner {
     fn drop(&mut self) {
-        if !self.reconfig_ctx.is_null() {
+        if self.reconfig_token != 0 {
+            let token = self.reconfig_token;
+            self.reconfig_token = 0;
+            unregister_reconfig_handle(token);
             unsafe {
                 let _ = CGDisplayRemoveReconfigurationCallback(
                     on_display_reconfigured,
-                    self.reconfig_ctx as *mut c_void,
+                    token as *mut c_void,
                 );
-                drop(Box::from_raw(self.reconfig_ctx));
             }
-            self.reconfig_ctx = std::ptr::null_mut();
         }
         self.handle.display_id.store(0, Ordering::Release);
     }
@@ -446,5 +500,39 @@ mod tests {
         };
         assert!(!vd.intersects(main));
         assert!(!vd.intersects(external_right));
+    }
+
+    #[test]
+    fn reconfig_registry_safely_drops_stale_tokens_without_uaf() {
+        let handle = VirtualDisplayHandle {
+            display_id: Arc::new(AtomicU32::new(42)),
+        };
+        let token = register_reconfig_handle(handle.clone());
+        assert_ne!(token, 0);
+        assert_eq!(
+            lookup_reconfig_handle(token).and_then(|h| h.display_id()),
+            Some(42)
+        );
+
+        unregister_reconfig_handle(token);
+        assert!(lookup_reconfig_handle(token).is_none());
+        assert!(lookup_reconfig_handle(0).is_none());
+
+        // Invoking the C callback with a stale unregistered token must be a safe no-op.
+        unsafe {
+            on_display_reconfigured(42, 0, token as *mut c_void);
+        }
+    }
+
+    #[test]
+    fn rearrange_guard_prevents_concurrent_reentry_and_releases_on_drop() {
+        let guard = RearrangeGuard::try_acquire().expect("first acquire should succeed");
+        assert!(
+            RearrangeGuard::try_acquire().is_none(),
+            "second concurrent acquire must be rejected"
+        );
+        drop(guard);
+        let guard2 = RearrangeGuard::try_acquire().expect("acquire after drop should succeed");
+        drop(guard2);
     }
 }

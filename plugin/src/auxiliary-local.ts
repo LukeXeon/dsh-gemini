@@ -684,6 +684,20 @@ export async function* runEphemeralAuxiliaryStream(
     yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedText } }
   }
 
+  if (timedOut) {
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: {
+          message: errorMessage ?? 'Gemini Desktop auxiliary request timed out waiting for response',
+          code: 'TIMEOUT',
+        },
+      },
+    }
+    return
+  }
+
   if (aborted || options.signal?.aborted) {
     yield {
       type: 'finish',

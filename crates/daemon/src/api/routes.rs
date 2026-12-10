@@ -204,15 +204,48 @@ fn spawn_xpc_stream_pump(mut rx: mpsc::UnboundedReceiver<StreamEvent>, stream: X
     });
 }
 
-fn start_turn_stream(st: Arc<AppState>, req: SendTurnRequest, stream: XpcStreamSender) -> i64 {
-    let turn_id = match req.turn_id {
+pub(super) fn allocate_turn_id(next_turn_id: &AtomicI64, requested: Option<i64>) -> i64 {
+    const MAX_BUMP_TURN_ID: i64 = i64::MAX / 2;
+    match requested {
         Some(tid) => {
-            st.next_turn_id
-                .fetch_max(tid.saturating_add(1), Ordering::Relaxed);
+            if (1..MAX_BUMP_TURN_ID).contains(&tid) {
+                next_turn_id.fetch_max(tid + 1, Ordering::Relaxed);
+            }
             tid
         }
-        None => st.next_turn_id.fetch_add(1, Ordering::Relaxed),
-    };
+        None => {
+            let mut cur = next_turn_id.load(Ordering::Relaxed);
+            loop {
+                let next = if (1..i64::MAX).contains(&cur) {
+                    cur + 1
+                } else {
+                    1
+                };
+                match next_turn_id.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return if cur < 1 { 1 } else { cur },
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn normalize_chat_id(chat_id: Option<String>) -> Option<String> {
+    chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStreamSender) -> i64 {
+    req.chat_id = normalize_chat_id(req.chat_id);
+    let turn_id = allocate_turn_id(&st.next_turn_id, req.turn_id);
     let (tx, rx) = mpsc::unbounded_channel::<StreamEvent>();
     let mut superseded_old_turns: Vec<(i64, ActiveTurn)> = Vec::new();
     let reject_msg: Option<String> = {

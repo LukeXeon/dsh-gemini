@@ -27,6 +27,24 @@ fn is_idempotent_rpc(method: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryAction {
+    RetryThenReconnectOnInvalid,
+    ReconnectAndRetry,
+    ReconnectOnlyAndFail,
+    Fail,
+}
+
+fn classify_xpc_retry(method: &str, err: &XpcError) -> RetryAction {
+    let idempotent = is_idempotent_rpc(method);
+    match err {
+        XpcError::Interrupted(_) if idempotent => RetryAction::RetryThenReconnectOnInvalid,
+        XpcError::Invalid(_) if idempotent => RetryAction::ReconnectAndRetry,
+        XpcError::Invalid(_) => RetryAction::ReconnectOnlyAndFail,
+        _ => RetryAction::Fail,
+    }
+}
+
 #[napi]
 pub fn default_xpc_service_name() -> String {
     DEFAULT_MACH_SERVICE_NAME.to_string()
@@ -140,11 +158,17 @@ impl NativeXpcStream {
                 *guard = None;
                 Ok(None)
             }
-            Some(Ok(ev)) => {
-                let text = String::from_utf8(ev.payload)
-                    .map_err(|e| Error::from_reason(format!("invalid UTF-8 in XPC event: {e}")))?;
-                Ok(Some(text))
-            }
+            Some(Ok(ev)) => match String::from_utf8(ev.payload) {
+                Ok(text) => Ok(Some(text)),
+                Err(e) => {
+                    if let Some(s) = guard.take() {
+                        s.close();
+                    }
+                    Err(Error::from_reason(format!(
+                        "invalid UTF-8 in XPC event: {e}"
+                    )))
+                }
+            },
             Some(Err(err)) => {
                 *guard = None;
                 Err(to_napi_err(err))
@@ -223,25 +247,35 @@ impl NativeXpcClient {
 
         let bytes = match first {
             Ok(b) => b,
-            Err(XpcError::Interrupted(_)) if is_idempotent_rpc(&method) => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                self.current_client()
-                    .request(&method, &payload, timeout)
-                    .await
-                    .map_err(to_napi_err)?
-            }
-            Err(XpcError::Invalid(_)) if is_idempotent_rpc(&method) => {
-                let fresh = self.reconnect_if_same(&used)?;
-                fresh
-                    .request(&method, &payload, timeout)
-                    .await
-                    .map_err(to_napi_err)?
-            }
-            Err(err @ XpcError::Invalid(_)) => {
-                let _ = self.reconnect_if_same(&used);
-                return Err(to_napi_err(err));
-            }
-            Err(err) => return Err(to_napi_err(err)),
+            Err(err) => match classify_xpc_retry(&method, &err) {
+                RetryAction::RetryThenReconnectOnInvalid => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let retry_conn = self.current_client();
+                    match retry_conn.request(&method, &payload, timeout).await {
+                        Ok(b) => b,
+                        Err(XpcError::Invalid(_)) => {
+                            let fresh = self.reconnect_if_same(&retry_conn)?;
+                            fresh
+                                .request(&method, &payload, timeout)
+                                .await
+                                .map_err(to_napi_err)?
+                        }
+                        Err(e) => return Err(to_napi_err(e)),
+                    }
+                }
+                RetryAction::ReconnectAndRetry => {
+                    let fresh = self.reconnect_if_same(&used)?;
+                    fresh
+                        .request(&method, &payload, timeout)
+                        .await
+                        .map_err(to_napi_err)?
+                }
+                RetryAction::ReconnectOnlyAndFail => {
+                    let _ = self.reconnect_if_same(&used);
+                    return Err(to_napi_err(err));
+                }
+                RetryAction::Fail => return Err(to_napi_err(err)),
+            },
         };
 
         String::from_utf8(bytes)
@@ -261,29 +295,35 @@ impl NativeXpcClient {
         let used = self.current_client();
         let opened = match used.open_stream(&method, &payload, timeout).await {
             Ok(s) => s,
-            Err(XpcError::Interrupted(_)) => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let retry_conn = self.current_client();
-                match retry_conn.open_stream(&method, &payload, timeout).await {
-                    Ok(s) => s,
-                    Err(XpcError::Invalid(_)) => {
-                        let fresh = self.reconnect_if_same(&retry_conn)?;
-                        fresh
-                            .open_stream(&method, &payload, timeout)
-                            .await
-                            .map_err(to_napi_err)?
+            Err(err) => match classify_xpc_retry(&method, &err) {
+                RetryAction::RetryThenReconnectOnInvalid => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let retry_conn = self.current_client();
+                    match retry_conn.open_stream(&method, &payload, timeout).await {
+                        Ok(s) => s,
+                        Err(XpcError::Invalid(_)) => {
+                            let fresh = self.reconnect_if_same(&retry_conn)?;
+                            fresh
+                                .open_stream(&method, &payload, timeout)
+                                .await
+                                .map_err(to_napi_err)?
+                        }
+                        Err(e) => return Err(to_napi_err(e)),
                     }
-                    Err(err) => return Err(to_napi_err(err)),
                 }
-            }
-            Err(XpcError::Invalid(_)) => {
-                let fresh = self.reconnect_if_same(&used)?;
-                fresh
-                    .open_stream(&method, &payload, timeout)
-                    .await
-                    .map_err(to_napi_err)?
-            }
-            Err(err) => return Err(to_napi_err(err)),
+                RetryAction::ReconnectAndRetry => {
+                    let fresh = self.reconnect_if_same(&used)?;
+                    fresh
+                        .open_stream(&method, &payload, timeout)
+                        .await
+                        .map_err(to_napi_err)?
+                }
+                RetryAction::ReconnectOnlyAndFail => {
+                    let _ = self.reconnect_if_same(&used);
+                    return Err(to_napi_err(err));
+                }
+                RetryAction::Fail => return Err(to_napi_err(err)),
+            },
         };
 
         let initial_reply = String::from_utf8(opened.initial_reply.clone())
@@ -302,5 +342,76 @@ impl NativeXpcClient {
     #[napi]
     pub fn close(&self) {
         self.client.lock().cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_policy_never_auto_retries_non_idempotent_send_turn() {
+        assert_eq!(
+            classify_xpc_retry("send_turn", &XpcError::Interrupted("interrupted".into())),
+            RetryAction::Fail
+        );
+        assert_eq!(
+            classify_xpc_retry("send_turn", &XpcError::Invalid("invalid".into())),
+            RetryAction::ReconnectOnlyAndFail
+        );
+        assert_eq!(
+            classify_xpc_retry("health", &XpcError::Interrupted("interrupted".into())),
+            RetryAction::RetryThenReconnectOnInvalid
+        );
+        assert_eq!(
+            classify_xpc_retry("health", &XpcError::Invalid("invalid".into())),
+            RetryAction::ReconnectAndRetry
+        );
+        assert_eq!(
+            classify_xpc_retry("health", &XpcError::Timeout("timeout".into())),
+            RetryAction::Fail
+        );
+    }
+
+    #[tokio::test]
+    async fn next_event_invalid_utf8_closes_and_clears_stream() {
+        let handler: dsh_gemini_xpc::XpcRequestHandler = Arc::new(|req| {
+            Box::pin(async move {
+                let stream = req
+                    .stream
+                    .ok_or_else(|| "missing stream endpoint".to_string())?;
+                tokio::spawn(async move {
+                    let _ = stream.send_event(1, &[0xff, 0xfe, 0xfd]);
+                    let _ = stream.send_event(2, br#"{"type":"done"}"#);
+                    stream.finish();
+                });
+                Ok(br#"{"ok":true}"#.to_vec())
+            })
+        });
+        let (server, endpoint) =
+            dsh_gemini_xpc::XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler)
+                .unwrap();
+        let client = XpcClient::connect_endpoint(&endpoint).unwrap();
+        let opened = client
+            .open_stream("stream", b"{}", Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let (close_tx, _close_rx) = watch::channel(false);
+        let raw_cancel = opened.cancel_sender();
+        let native_stream = NativeXpcStream {
+            initial_reply: String::from_utf8_lossy(&opened.initial_reply).into_owned(),
+            stream: Arc::new(Mutex::new(Some(opened))),
+            close_tx,
+            raw_cancel,
+        };
+
+        let err = native_stream.next_event().await.unwrap_err();
+        assert!(err.reason.contains("invalid UTF-8"));
+        assert!(
+            native_stream.stream.lock().await.is_none(),
+            "stream slot must be cleared on invalid UTF-8"
+        );
+        assert!(native_stream.next_event().await.unwrap().is_none());
+        server.shutdown();
     }
 }

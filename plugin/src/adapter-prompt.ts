@@ -61,7 +61,13 @@ export interface GeminiReplayState {
 export function isGeminiReplayState(v: unknown): v is GeminiReplayState {
   if (!v || typeof v !== 'object') return false
   const r = v as Record<string, unknown>
-  return typeof r.geminiChatId === 'string' && typeof r.syncedCount === 'number'
+  return (
+    typeof r.geminiChatId === 'string'
+    && r.geminiChatId.trim().length > 0
+    && typeof r.syncedCount === 'number'
+    && Number.isFinite(r.syncedCount)
+    && r.syncedCount >= 0
+  )
 }
 
 /**

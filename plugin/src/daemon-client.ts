@@ -317,10 +317,23 @@ export class DaemonClient {
     if (signal?.aborted) {
       throw createAbortError(signal)
     }
-    const stream = await raceWithSignal(
-      this.getTransport().openStream('send_turn', JSON.stringify(payload), 15_000),
-      signal,
-    )
+    const openPromise = this.getTransport().openStream('send_turn', JSON.stringify(payload), 15_000)
+    let stream: Awaited<typeof openPromise>
+    try {
+      stream = await raceWithSignal(openPromise, signal)
+    } catch (err) {
+      void openPromise.then(
+        (lateStream) => {
+          try {
+            lateStream.close()
+          } catch {
+            // ignore close errors
+          }
+        },
+        () => undefined,
+      )
+      throw err
+    }
 
     const onAbort = () => {
       try {

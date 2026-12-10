@@ -224,14 +224,16 @@ export function isOwnMcpConfirmationCard(
   const rawDisplay = (card.toolDisplay ?? '').trim()
   const rawDetails = (card.details ?? '').trim()
   const rawTitle = (card.title ?? '').trim()
+  const srv = mcpServerName.trim().toLowerCase()
   if (rawDisplay) {
     const lower = rawDisplay.toLowerCase()
-    const srv = mcpServerName.toLowerCase()
     if (
-      lower === srv
-      || lower.startsWith(`${srv}:`)
-      || lower.startsWith(`${srv}/`)
-      || lower.startsWith(`${srv}.`)
+      (srv.length > 0 && (
+        lower === srv
+        || lower.startsWith(`${srv}:`)
+        || lower.startsWith(`${srv}/`)
+        || lower.startsWith(`${srv}.`)
+      ))
       || lower === 'execute_mcp'
       || lower === 'client:execute_mcp'
     ) {
@@ -243,16 +245,17 @@ export function isOwnMcpConfirmationCard(
     return false
   }
   const combined = `${rawTitle}\n${rawDetails}`.toLowerCase()
-  const srv = mcpServerName.toLowerCase()
   if (
-    combined.includes(`"${srv}"`)
-    || combined.includes(`“${srv}”`)
-    || combined.includes(`${srv}:`)
+    (srv.length > 0 && (
+      combined.includes(`"${srv}"`)
+      || combined.includes(`“${srv}”`)
+      || combined.includes(`'${srv}'`)
+      || combined.includes(`${srv}:`)
+      || combined.includes(`${srv}/`)
+      || combined.includes(`${srv}.`)
+    ))
     || combined.includes('execute_mcp')
   ) {
-    return true
-  }
-  if (!rawDetails && !/run\s+command|folder|browser|apple\s+messages|calendar|gmail|drive|终端|文件夹|浏览器/i.test(rawTitle)) {
     return true
   }
   return false

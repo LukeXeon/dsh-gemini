@@ -1,5 +1,21 @@
 use super::*;
 
+pub(super) fn merge_quota_details(
+    existing: Option<&QuotaDetails>,
+    incoming: QuotaDetails,
+) -> (QuotaDetails, bool) {
+    if incoming.error.is_some() && incoming.pools.is_empty() {
+        if let Some(prev) =
+            existing.filter(|p| !p.pools.is_empty() || p.credits_remaining.is_some())
+        {
+            let mut preserved = prev.clone();
+            preserved.error = incoming.error;
+            return (preserved, true);
+        }
+    }
+    (incoming, false)
+}
+
 impl Worker {
     pub(super) fn bootstrap(&mut self) {
         if let Some(t) = self.last_error_at {
@@ -316,13 +332,18 @@ impl Worker {
                     self.quota_dirty = false;
                     self.last_quota_sync = Some(Instant::now());
                 }
-                self.status.quota_details = Some(details);
+                let (merged, preserved_existing) =
+                    merge_quota_details(self.status.quota_details.as_ref(), details);
+                self.status.quota_details = Some(merged);
                 let (pe, pl) = self
                     .d
                     .pane()
                     .map(|p| (p.quota_exhausted, p.quota_low))
                     .unwrap_or((false, false));
-                self.status.quota = self.compute_quota_state(pe, pl);
+                let computed = self.compute_quota_state(pe, pl);
+                if !preserved_existing || computed != QuotaState::Ok {
+                    self.status.quota = computed;
+                }
                 self.finish_slice("quotaSync");
                 self.park_and_hide_if_needed();
                 self.persist_cache();
@@ -469,14 +490,27 @@ impl Worker {
         self.last_status_refresh = Instant::now();
 
         if login_lost {
-            self.ready = false;
-            self.set_phase(
-                DriverPhase::NeedsLogin,
-                Some("Gemini 已退出登录。请显示 Gemini 窗口重新登录。".into()),
-            );
+            self.handle_login_lost();
             return false;
         }
         changed
+    }
+
+    pub(super) fn handle_login_lost(&mut self) {
+        self.ready = false;
+        self.watches.clear();
+        self.watch_order.clear();
+        if let Some(job) = self.cleanup_job.take() {
+            let _ = job.reply.send(Ok(job.deleted));
+        }
+        self.status.active_card = None;
+        let _ = self.tx.send(Event::DriverReset {
+            reason: "Gemini 已退出登录，请重新登录".into(),
+        });
+        self.set_phase(
+            DriverPhase::NeedsLogin,
+            Some("Gemini 已退出登录。请显示 Gemini 窗口重新登录。".into()),
+        );
     }
 
     /// Gemini keeps running after its last window closes (the user closed it, or it went away

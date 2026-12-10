@@ -172,12 +172,17 @@ pub struct AppState {
     on_show_panel: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     token_reset_epoch: AtomicU64,
     last_reset_at_ms: AtomicI64,
-    last_mcp_reg: Mutex<Option<RegisterMcpRequest>>,
-    active_mcp_peer: Mutex<Option<u64>>,
+    mcp_lease: Mutex<McpLease>,
     active_turns: Mutex<HashMap<i64, ActiveTurn>>,
     turn_controls: Mutex<HashMap<i64, Arc<TurnControl>>>,
     turn_control_order: Mutex<VecDeque<i64>>,
     next_turn_id: AtomicI64,
+}
+
+#[derive(Default)]
+pub(super) struct McpLease {
+    pub(super) active_peer: Option<u64>,
+    pub(super) last_reg: Option<RegisterMcpRequest>,
 }
 
 impl AppState {
@@ -216,8 +221,7 @@ impl AppState {
             on_show_panel: Mutex::new(None),
             token_reset_epoch: AtomicU64::new(initial_epoch),
             last_reset_at_ms: AtomicI64::new(initial_reset_at_ms),
-            last_mcp_reg: Mutex::new(None),
-            active_mcp_peer: Mutex::new(None),
+            mcp_lease: Mutex::new(McpLease::default()),
             active_turns: Mutex::new(HashMap::new()),
             turn_controls: Mutex::new(HashMap::new()),
             turn_control_order: Mutex::new(VecDeque::new()),
@@ -285,10 +289,10 @@ impl AppState {
     }
 
     pub fn reset_token_usage(&self) -> u64 {
-        let next_epoch = self.token_reset_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        let reset_at_ms = now_ms();
-        self.last_reset_at_ms.store(reset_at_ms, Ordering::Relaxed);
         let mut tel = self.telemetry.lock();
+        let next_epoch = self.token_reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let reset_at_ms = now_ms();
+        self.last_reset_at_ms.store(reset_at_ms, Ordering::Release);
         let persisted_zeroed = zeroed_token_usage(tel.get("tokenUsage"), next_epoch, reset_at_ms);
         if let Some(ref path) = self.token_usage_path {
             save_token_usage_file(path, &persisted_zeroed);
@@ -307,18 +311,22 @@ impl AppState {
     }
 
     pub fn ingest_telemetry(&self, mut payload: serde_json::Value) -> u64 {
+        let mut tel = self.telemetry.lock();
+        if !payload.is_object() {
+            return self.token_reset_epoch.load(Ordering::Acquire);
+        }
         let ack = payload
             .get("ackResetEpoch")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let epoch = self
             .token_reset_epoch
-            .fetch_max(ack, Ordering::Relaxed)
+            .fetch_max(ack, Ordering::AcqRel)
             .max(ack);
         if epoch > 0 && ack < epoch {
-            let reset_at_ms = self.last_reset_at_ms.load(Ordering::Relaxed);
+            let reset_at_ms = self.last_reset_at_ms.load(Ordering::Acquire);
             let zeroed = sanitize_token_usage_for_telemetry(zeroed_token_usage(
-                payload.get("tokenUsage"),
+                payload.get("tokenUsage").or_else(|| tel.get("tokenUsage")),
                 epoch,
                 reset_at_ms,
             ));
@@ -326,7 +334,7 @@ impl AppState {
                 obj.insert("tokenUsage".into(), zeroed);
             }
         }
-        *self.telemetry.lock() = payload;
+        *tel = payload;
         epoch
     }
 
@@ -461,31 +469,32 @@ impl AppState {
     }
 
     pub fn has_registered_mcp_peer(&self, peer_id: u64) -> bool {
-        self.active_mcp_peer.lock().is_some_and(|p| p == peer_id)
-            && self.last_mcp_reg.lock().is_some()
+        let lease = self.mcp_lease.lock();
+        lease.active_peer == Some(peer_id) && lease.last_reg.is_some()
     }
 
     pub fn has_any_registered_mcp_peer(&self) -> bool {
-        self.active_mcp_peer.lock().is_some() && self.last_mcp_reg.lock().is_some()
+        let lease = self.mcp_lease.lock();
+        lease.active_peer.is_some() && lease.last_reg.is_some()
     }
 
     pub fn has_other_registered_mcp_peer(&self, peer_id: u64) -> bool {
-        self.active_mcp_peer.lock().is_some_and(|p| p != peer_id)
-            && self.last_mcp_reg.lock().is_some()
+        let lease = self.mcp_lease.lock();
+        lease.active_peer.is_some_and(|p| p != peer_id) && lease.last_reg.is_some()
     }
 
     pub fn on_xpc_peer_disconnect(&self, peer_id: u64) {
         let matched = {
-            let mut slot = self.active_mcp_peer.lock();
-            if *slot == Some(peer_id) {
-                *slot = None;
+            let mut lease = self.mcp_lease.lock();
+            if lease.active_peer == Some(peer_id) {
+                lease.active_peer = None;
+                lease.last_reg = None;
                 true
             } else {
                 false
             }
         };
         if matched {
-            *self.last_mcp_reg.lock() = None;
             if let Some(obj) = self.telemetry.lock().as_object_mut() {
                 obj.remove("mcp");
             }
@@ -498,29 +507,45 @@ impl AppState {
         req: RegisterMcpRequest,
         peer_id: Option<u64>,
     ) -> Result<RegisterMcpResponse, String> {
-        if let Some(pid) = peer_id {
-            if self.has_other_registered_mcp_peer(pid) {
-                log::debug!(
-                    "ignoring competing MCP registration from XPC peer #{pid}; lease already held"
-                );
-                return Ok(RegisterMcpResponse {
-                    changed: false,
-                    restarted: false,
-                });
-            }
-        }
+        self.apply_mcp_registration_with(req, peer_id, |name, url, token, desc| {
+            setup::ensure_registered(name, url, token, desc).map_err(|e| e.to_string())
+        })
+    }
+
+    pub(super) fn apply_mcp_registration_with<F>(
+        &self,
+        req: RegisterMcpRequest,
+        peer_id: Option<u64>,
+        register_fn: F,
+    ) -> Result<RegisterMcpResponse, String>
+    where
+        F: FnOnce(&str, &str, &str, &str) -> Result<bool, String>,
+    {
         let name = req
             .server_name
             .as_deref()
             .unwrap_or(DEFAULT_SERVER_NAME)
             .to_string();
-        if let Some(pid) = peer_id {
-            *self.active_mcp_peer.lock() = Some(pid);
-        }
-        *self.last_mcp_reg.lock() = Some(req.clone());
-        let changed =
-            setup::ensure_registered(&name, &req.server_url, &req.token, &req.description)
-                .map_err(|e| e.to_string())?;
+        let changed = {
+            let mut lease = self.mcp_lease.lock();
+            if let Some(pid) = peer_id {
+                if lease.active_peer.is_some_and(|p| p != pid) && lease.last_reg.is_some() {
+                    log::debug!(
+                        "ignoring competing MCP registration from XPC peer #{pid}; lease already held"
+                    );
+                    return Ok(RegisterMcpResponse {
+                        changed: false,
+                        restarted: false,
+                    });
+                }
+            }
+            let changed = register_fn(&name, &req.server_url, &req.token, &req.description)?;
+            if let Some(pid) = peer_id {
+                lease.active_peer = Some(pid);
+            }
+            lease.last_reg = Some(req.clone());
+            changed
+        };
         self.status.lock().mcp_config = Some(setup::inspect_registration(&name));
         let restarted = changed && req.restart_if_changed;
         if restarted {
@@ -530,7 +555,7 @@ impl AppState {
     }
 
     pub fn repair_mcp_registration(&self) -> Result<RegisterMcpResponse, String> {
-        let mut req = self.last_mcp_reg.lock().clone().ok_or_else(|| {
+        let mut req = self.mcp_lease.lock().last_reg.clone().ok_or_else(|| {
             "尚未收到 DSH 插件的 MCP 端口协商，请确保 dsh web 正在运行".to_string()
         })?;
         req.restart_if_changed = true;

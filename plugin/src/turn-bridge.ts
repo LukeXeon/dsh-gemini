@@ -78,6 +78,7 @@ export interface PendingToolCall {
   callId: string
   name: string
   arguments: string
+  aborted?: boolean
   resolve: (result: McpToolResult) => void
   reject: (err: Error) => void
 }
@@ -423,7 +424,16 @@ export class ActiveTurnController {
         cleanupAbort()
         reject(err)
       }
+      const call: PendingToolCall = {
+        callId,
+        name,
+        arguments: argumentsJson,
+        aborted: false,
+        resolve: wrappedResolve,
+        reject: wrappedReject,
+      }
       const onClientAbort = () => {
+        call.aborted = true
         // Remove from queue if not yet yielded to DSH, or drop from awaitingResults so a client
         // HTTP timeout (`REMOTE_TOOL_TIMEOUT`) never leaves a zombie entry blocking the turn.
         const qIdx = this.queue.findIndex(item => item.kind === 'tool-call' && item.call.callId === callId)
@@ -437,10 +447,7 @@ export class ActiveTurnController {
         })
       }
       signal?.addEventListener('abort', onClientAbort, { once: true })
-      this.push({
-        kind: 'tool-call',
-        call: { callId, name, arguments: argumentsJson, resolve: wrappedResolve, reject: wrappedReject },
-      })
+      this.push({ kind: 'tool-call', call })
     })
   }
 
@@ -527,7 +534,9 @@ export class ActiveTurnController {
     while (i < this.queue.length) {
       const item = this.queue[i]
       if (item && item.kind === 'tool-call') {
-        out.push(item.call)
+        if (!item.call.aborted) {
+          out.push(item.call)
+        }
         this.queue.splice(i, 1)
       } else {
         i++

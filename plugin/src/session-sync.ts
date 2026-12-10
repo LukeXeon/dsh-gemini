@@ -19,6 +19,7 @@ interface PersistedSyncStore {
   version: 1
   sync: Record<string, GeminiReplayState>
   delivered: Record<string, number>
+  deliveredCompaction?: Record<string, string>
   deletedChats: string[]
 }
 
@@ -30,6 +31,7 @@ interface PersistedSyncStore {
 export class SessionSyncStore {
   private readonly sessionSyncState = new Map<string, GeminiReplayState>()
   private readonly sessionDelivered = new Map<string, number>()
+  private readonly sessionDeliveredCompaction = new Map<string, string>()
   private readonly deletedChatIds = new Set<string>()
   private readonly chatSystemParagraphs = new Map<string, Set<string>>()
   private persistTimer: ReturnType<typeof setTimeout> | null = null
@@ -66,6 +68,15 @@ export class SessionSyncStore {
         for (const [sid, wm] of Object.entries(parsed.delivered).slice(-MAX_SYNC_SESSIONS)) {
           if (sid && typeof wm === 'number' && wm > 0) {
             this.sessionDelivered.set(sid, wm)
+            const persistedHash = parsed.deliveredCompaction && typeof parsed.deliveredCompaction === 'object'
+              ? parsed.deliveredCompaction[sid]
+              : undefined
+            const fallbackHash = typeof persistedHash === 'string' && persistedHash.length > 0
+              ? persistedHash
+              : this.sessionSyncState.get(sid)?.compactionHash
+            if (fallbackHash) {
+              this.sessionDeliveredCompaction.set(sid, fallbackHash)
+            }
           }
         }
       }
@@ -88,6 +99,7 @@ export class SessionSyncStore {
         version: 1,
         sync: Object.fromEntries(this.sessionSyncState.entries()),
         delivered: Object.fromEntries(this.sessionDelivered.entries()),
+        deliveredCompaction: Object.fromEntries(this.sessionDeliveredCompaction.entries()),
         deletedChats: [...this.deletedChatIds].slice(-MAX_SYNC_SESSIONS),
       }
       const tmp = `${this.syncStatePath}.tmp.${process.pid}`
@@ -198,7 +210,9 @@ export class SessionSyncStore {
   }
 
   clearDelivered(sid: string): void {
-    if (this.sessionDelivered.delete(sid)) {
+    const deletedWm = this.sessionDelivered.delete(sid)
+    const deletedHash = this.sessionDeliveredCompaction.delete(sid)
+    if (deletedWm || deletedHash) {
       this.persist()
     }
   }
@@ -219,24 +233,45 @@ export class SessionSyncStore {
     }
     if (prevDelivered !== undefined && prevDelivered > 0) {
       this.sessionDelivered.set(sid, prevDelivered)
+      if (prevSync?.compactionHash) {
+        this.sessionDeliveredCompaction.set(sid, prevSync.compactionHash)
+      } else {
+        this.sessionDeliveredCompaction.delete(sid)
+      }
     } else {
       this.sessionDelivered.delete(sid)
+      this.sessionDeliveredCompaction.delete(sid)
     }
     this.persist()
   }
 
-  private setDeliveredWatermark(sid: string, syncedCount: number, force = false): boolean {
+  private setDeliveredWatermark(
+    sid: string,
+    syncedCount: number,
+    force = false,
+    compactionHash?: string,
+  ): boolean {
     if (syncedCount <= 0) return false
     const prev = this.sessionDelivered.get(sid)
+    const prevHash = this.sessionDeliveredCompaction.get(sid)
+    const epochChanged = compactionHash !== undefined && compactionHash !== prevHash
     if (prev !== undefined) {
-      if (!force && syncedCount <= prev) return false
-      if (prev === syncedCount) return false
+      if (!force && !epochChanged && syncedCount <= prev) return false
+      if (prev === syncedCount && !epochChanged) return false
       this.sessionDelivered.delete(sid)
     } else if (this.sessionDelivered.size >= MAX_SYNC_SESSIONS) {
       const oldest = this.sessionDelivered.keys().next().value
-      if (oldest !== undefined) this.sessionDelivered.delete(oldest)
+      if (oldest !== undefined) {
+        this.sessionDelivered.delete(oldest)
+        this.sessionDeliveredCompaction.delete(oldest)
+      }
     }
     this.sessionDelivered.set(sid, syncedCount)
+    if (compactionHash) {
+      this.sessionDeliveredCompaction.set(sid, compactionHash)
+    } else if (force) {
+      this.sessionDeliveredCompaction.delete(sid)
+    }
     return true
   }
 
@@ -266,7 +301,7 @@ export class SessionSyncStore {
       if (oldest !== undefined) this.sessionSyncState.delete(oldest)
     }
     this.sessionSyncState.set(sid, state)
-    this.setDeliveredWatermark(sid, state.syncedCount, true)
+    this.setDeliveredWatermark(sid, state.syncedCount, true, state.compactionHash)
     if (immediate) {
       this.persist()
     } else {
@@ -300,7 +335,7 @@ export class SessionSyncStore {
       }, false)
       return true
     }
-    if (this.setDeliveredWatermark(sid, syncedCount)) {
+    if (this.setDeliveredWatermark(sid, syncedCount, false, meta?.compactionHash)) {
       this.schedulePersist()
     }
     return false
@@ -330,7 +365,9 @@ export class SessionSyncStore {
     let candidate = persisted
     if (sid) {
       const deliv = this.sessionDelivered.get(sid)
-      if (deliv !== undefined && deliv > 0 && deliv < messages.length) {
+      const delivHash = this.sessionDeliveredCompaction.get(sid) ?? this.sessionSyncState.get(sid)?.compactionHash
+      const delivSameEpoch = !hasCompaction || delivHash === currentCompactionHash
+      if (delivSameEpoch && deliv !== undefined && deliv > 0 && deliv < messages.length) {
         deliveredCount = Math.max(deliveredCount, deliv)
       }
       const mem = this.sessionSyncState.get(sid)

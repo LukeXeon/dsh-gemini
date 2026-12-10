@@ -26,6 +26,9 @@ use crate::types::{
 
 /// Fair viewport time slice per active session when 2+ sessions run concurrently.
 const OBSERVE_SLICE_QUANTUM: Duration = Duration::from_millis(950);
+/// Minimum cooldown before a `NeedsAttention` chat without a parsed card may preempt again,
+/// preventing starvation of sibling watched chats when the badge lingers or `open_chat` fails.
+const ATTENTION_PREEMPT_COOLDOWN: Duration = Duration::from_secs(5);
 const PASSIVE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 /// How long Gemini may run without a main window before the daemon reopens one.
 const MISSING_WINDOW_GRACE: Duration = Duration::from_secs(2);
@@ -162,6 +165,9 @@ pub(super) struct Watch {
     card_seen: Option<String>,
     /// True once a background `Ready` transition has been visited and observed.
     ready_harvested: bool,
+    /// Timestamp of the last urgent `NeedsAttention` preemption or unresolved visit,
+    /// rate-limiting repeated preemptions so sibling chats are never starved.
+    last_attention_preempt: Option<Instant>,
 }
 
 impl Watch {
@@ -174,6 +180,7 @@ impl Watch {
             last_emit: Instant::now(),
             card_seen: None,
             ready_harvested: false,
+            last_attention_preempt: None,
         }
     }
 }
@@ -250,7 +257,7 @@ pub(super) fn send_refusal_message(
 /// Returns `(selected_chat_id, rotated)`.
 pub(super) fn pick_round_robin_chat(
     watch_order: &mut VecDeque<String>,
-    watches: &HashMap<String, Watch>,
+    watches: &mut HashMap<String, Watch>,
     entries: &[SidebarEntry],
     slice_elapsed: Duration,
     quantum: Duration,
@@ -280,17 +287,26 @@ pub(super) fn pick_round_robin_chat(
                 .find(|e| e.chat_id == *cid)
                 .and_then(|e| e.badge.as_ref());
             let is_urgent = match badge {
-                Some(Badge::NeedsAttention) => w.card_seen.is_none(),
+                Some(Badge::NeedsAttention) => {
+                    w.card_seen.is_none()
+                        && w.last_attention_preempt
+                            .is_none_or(|t| t.elapsed() >= ATTENTION_PREEMPT_COOLDOWN)
+                }
                 Some(Badge::Ready) => {
                     !w.ready_harvested && w.since.elapsed() >= Duration::from_secs(2)
                 }
                 _ => false,
             };
-            is_urgent.then_some(idx)
+            is_urgent.then_some((idx, matches!(badge, Some(Badge::NeedsAttention))))
         });
 
-    if let Some(idx) = urgent_idx {
+    if let Some((idx, is_attention)) = urgent_idx {
         if let Some(urgent_cid) = watch_order.remove(idx) {
+            if is_attention {
+                if let Some(w) = watches.get_mut(&urgent_cid) {
+                    w.last_attention_preempt = Some(Instant::now());
+                }
+            }
             watch_order.push_front(urgent_cid.clone());
             return Some((urgent_cid, true));
         }

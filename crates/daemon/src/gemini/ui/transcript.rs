@@ -75,6 +75,20 @@ fn is_action_bar(t: &Tree) -> bool {
         .any(|k| k.node.role == "AXButton" && k.node.id.starts_with("thumb-"))
 }
 
+fn is_ax_internal_placeholder(value: &str) -> bool {
+    let t = value.trim();
+    if t.eq_ignore_ascii_case("[object object]") || t.eq_ignore_ascii_case("[placeholder]") {
+        return true;
+    }
+    if let Some(inner) = t.strip_prefix("[AX").and_then(|s| s.strip_suffix(']')) {
+        return !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    }
+    false
+}
+
 pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
     let buttons: Vec<CardButton> = group
         .all(&|n| {
@@ -172,11 +186,12 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
             }
             if !n.desc.is_empty() {
                 md_parts.push(n.desc.clone());
-            } else if !n.value.is_empty() && !n.value.starts_with('[') {
+            } else if !n.value.is_empty()
+                && !is_ax_internal_placeholder(&n.value)
+                && !sel.disclaimers.contains(&n.value)
+            {
                 // Plain answer text without a markdown description.
-                if a.steps.is_empty() || !md_parts.is_empty() {
-                    md_parts.push(n.value.clone());
-                }
+                md_parts.push(n.value.clone());
             }
             continue;
         }

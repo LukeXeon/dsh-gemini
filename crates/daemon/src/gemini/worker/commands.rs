@@ -1,6 +1,17 @@
 use super::*;
 
 impl Worker {
+    pub(super) fn clear_active_card_for_chat(&mut self, chat_id: &str) {
+        if self
+            .status
+            .active_card
+            .as_ref()
+            .is_some_and(|c| c.chat_id == chat_id)
+        {
+            self.status.active_card = None;
+        }
+    }
+
     /// Returns true on shutdown.
     pub(super) fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
@@ -153,15 +164,7 @@ impl Worker {
                     if was_front {
                         self.slice_started_at = Instant::now();
                     }
-                    if self
-                        .status
-                        .active_card
-                        .as_ref()
-                        .map(|c| c.chat_id == chat_id)
-                        .unwrap_or(false)
-                    {
-                        self.status.active_card = None;
-                    }
+                    self.clear_active_card_for_chat(&chat_id);
                     self.quota_dirty = true;
                     if self.watches.is_empty() {
                         self.idle_since = Some(Instant::now());
@@ -187,6 +190,7 @@ impl Worker {
                     let res = self.d.stop(&chat_id).map_err(|e| e.to_string());
                     self.watches.remove(&chat_id);
                     self.watch_order.retain(|c| c != &chat_id);
+                    self.clear_active_card_for_chat(&chat_id);
                     self.quota_dirty = true;
                     self.finish_slice(format!("stop:{chat_id}"));
                     if self.watches.is_empty() {
@@ -342,6 +346,7 @@ impl Worker {
                 let r = if self.ready {
                     self.watches.remove(&chat_id);
                     self.watch_order.retain(|c| c != &chat_id);
+                    self.clear_active_card_for_chat(&chat_id);
                     let res = self.delete_chat_guarded(&chat_id);
                     self.finish_slice(format!("deleteChat:{chat_id}"));
                     self.refresh_passive_snapshot();
