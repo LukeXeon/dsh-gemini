@@ -10,9 +10,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 dsh-gemini-xpc = { path = "../xpc" }
-napi = { version = "2", default-features = false, features = ["napi8", "async", "tokio_rt"] }
-napi-derive = "2"
-parking_lot = "0.12"
+napi = { version = "3", default-features = false, features = ["dyn-symbols", "napi8", "async", "tokio_rt"] }
+napi-derive = "3"
+parking_lot = "0.13"
 tokio = { version = "1", features = ["sync", "time"] }
 
 [build-dependencies]

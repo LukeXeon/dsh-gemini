@@ -21,8 +21,8 @@ chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
-dirs = "6"
-parking_lot = "0.12"
+dirs = "7"
+parking_lot = "0.13"
 libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
@@ -35,7 +35,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "libc", "bitflags", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGSession", "CGWindow"] }
 objc2-application-services = { version = "0.3", default-features = false, features = ["std", "libc", "HIServices", "AXError", "AXUIElement", "AXValue"] }
 objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "pwr_mgt"] }
-waterkit-automation = "0.3"
+waterkit-automation = "0.4"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 
 [build-dependencies]

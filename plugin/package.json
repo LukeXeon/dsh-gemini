@@ -55,10 +55,10 @@
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.11",
     "@types/write-file-atomic": "^4.0.3",
     "oxlint": "^1.97.0",
-    "typescript": "^5.8.0"
+    "typescript": "^7.0.2"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
