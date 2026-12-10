@@ -19,6 +19,7 @@ window.__ModuleLoader__.load({
       'dialog.heading': 'Gemini',
       'dialog.model': 'Model',
       'dialog.credits': 'Credits',
+      'dialog.todayUsage': 'Today',
       'dialog.quotaEmpty': 'Quota syncs automatically while idle.',
       'dialog.noticeOffline': 'Gemini desktop is currently disconnected.',
       'dialog.noticeLogin': 'Sign in to Gemini desktop to continue.',
@@ -42,6 +43,7 @@ window.__ModuleLoader__.load({
       'dialog.heading': 'Gemini',
       'dialog.model': '当前模型',
       'dialog.credits': '剩余点数',
+      'dialog.todayUsage': '今日用量',
       'dialog.quotaEmpty': '额度将在空闲时自动同步。',
       'dialog.noticeOffline': 'Gemini 桌面端当前未连接。',
       'dialog.noticeLogin': '请先登录 Gemini 桌面端。',
@@ -125,6 +127,13 @@ window.__ModuleLoader__.load({
       if (pool.kind === 'fiveHour') return translate('pool.fiveHour')
       if (pool.kind === 'weekly') return translate('pool.weekly')
       return pool.kind || ''
+    }
+
+    function fmtCompactTokens(n) {
+      const v = Number(n || 0)
+      if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`
+      if (v >= 1000) return `${(v / 1000).toFixed(1)}k`
+      return String(v)
     }
 
     return {
@@ -292,7 +301,8 @@ window.__ModuleLoader__.load({
           }
 
           const notice = degradedNotice(status, translate)
-          const hasMeta = Boolean(status.currentModel || status.creditsText)
+          const hasTodayTokens = typeof status.todayTokens === 'number' && status.todayTokens > 0
+          const hasMeta = Boolean(status.currentModel || status.creditsText || hasTodayTokens)
           const useFallback = !supportsCssAnchor() && fallbackCoords
 
           const onToggle = () => {
@@ -363,6 +373,8 @@ window.__ModuleLoader__.load({
               { className: 'dsh-gemini-meta' },
               status.currentModel ? h('dt', { key: 'model-dt' }, translate('dialog.model')) : null,
               status.currentModel ? h('dd', { key: 'model-dd', title: status.currentModel }, status.currentModel) : null,
+              hasTodayTokens ? h('dt', { key: 'today-dt' }, translate('dialog.todayUsage')) : null,
+              hasTodayTokens ? h('dd', { key: 'today-dd' }, `${fmtCompactTokens(status.todayTokens)} tokens`) : null,
               status.creditsText ? h('dt', { key: 'credits-dt' }, translate('dialog.credits')) : null,
               status.creditsText ? h('dd', { key: 'credits-dd', title: status.creditsText }, status.creditsText) : null,
             ) : null,

@@ -138,7 +138,24 @@ export interface AgentPresetRegistryLike {
 export interface SessionEventLike {
   readonly type: string
   readonly seq?: number
+  readonly time?: number
   readonly data?: unknown
+}
+
+export interface SessionPersistenceReadHandleLike {
+  readonly inheritedEventCount?: number
+  read(offset?: number, length?: number): Promise<{ readonly events: readonly SessionEventLike[] }>
+  close(): Promise<void>
+}
+
+export interface SessionPersistenceSnapshotLike {
+  readonly header: { readonly id: string; readonly createdAt?: number; readonly cwd?: string }
+  readonly eventCount?: number
+}
+
+export interface SessionPersistenceLike {
+  list(): Promise<readonly SessionPersistenceSnapshotLike[]>
+  open(id: string, access: 'read'): Promise<SessionPersistenceReadHandleLike>
 }
 
 export interface SessionLike {
@@ -205,6 +222,7 @@ export interface DshContext {
     }
   }
   sessions?: SessionsRegistryLike
+  sessionPersistence?: SessionPersistenceLike
   sessionTitle?: SessionTitleServiceLike
   agentPresets?: AgentPresetRegistryLike
   agentDefaultModel?: AgentDefaultModelLike

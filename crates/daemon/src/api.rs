@@ -14,9 +14,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::gemini::setup::{self, DEFAULT_SERVER_NAME};
 use crate::gemini::worker::{Event as DriverEvent, GeminiHandle, SendTurnParams};
 use crate::types::{
-    quota_exhausted_message, ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus, QuotaState,
-    RegisterMcpRequest, RegisterMcpResponse, SelectModelRequest, SendTurnOutcome, SendTurnRequest,
-    StreamEvent, WindowRequest,
+    load_token_usage_file, now_ms, quota_exhausted_message, save_token_usage_file,
+    ConfirmButtonEvent, ConfirmCardEvent, GeminiStatus, QuotaState, RegisterMcpRequest,
+    RegisterMcpResponse, SelectModelRequest, SendTurnOutcome, SendTurnRequest, StreamEvent,
+    WindowRequest,
 };
 
 /// Fallback idle timeout (when Gemini has not emitted an explicit `finished` marker yet).
@@ -127,12 +128,17 @@ fn should_complete_on_idle(c: IdleCheck) -> bool {
     }
 }
 
-fn zeroed_token_usage(existing: Option<&serde_json::Value>) -> serde_json::Value {
+fn zeroed_token_usage(
+    existing: Option<&serde_json::Value>,
+    reset_epoch: u64,
+    reset_at_ms: i64,
+) -> serde_json::Value {
     let tokenizer = existing
         .and_then(|t| t.get("tokenizer"))
         .and_then(|v| v.as_str())
         .unwrap_or("ai-tokenizer (gemini-3-pro)");
     json!({
+        "schemaVersion": 1,
         "tokenizer": tokenizer,
         "turns": 0,
         "totalInputTokens": 0,
@@ -141,15 +147,31 @@ fn zeroed_token_usage(existing: Option<&serde_json::Value>) -> serde_json::Value
         "totalReasoningTokens": 0,
         "totalTokens": 0,
         "lastTurn": serde_json::Value::Null,
+        "daily": {},
+        "hourly": {},
+        "hourOfDay": vec![0u64; 24],
+        "models": {},
+        "resetAtMs": reset_at_ms,
+        "resetEpoch": reset_epoch,
+        "sessionWatermarks": {},
     })
+}
+
+fn sanitize_token_usage_for_telemetry(mut val: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("sessionWatermarks");
+    }
+    val
 }
 
 pub struct AppState {
     pub gemini: GeminiHandle,
     pub status: Mutex<GeminiStatus>,
     pub telemetry: Mutex<serde_json::Value>,
+    token_usage_path: Option<PathBuf>,
     on_show_panel: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     token_reset_epoch: AtomicU64,
+    last_reset_at_ms: AtomicI64,
     last_mcp_reg: Mutex<Option<RegisterMcpRequest>>,
     active_mcp_peer: Mutex<Option<u64>>,
     active_turns: Mutex<HashMap<i64, ActiveTurn>>,
@@ -159,13 +181,41 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(gemini: GeminiHandle) -> Arc<Self> {
+        Self::with_token_usage_path(gemini, None)
+    }
+
+    pub fn with_token_usage_path(
+        gemini: GeminiHandle,
+        token_usage_path: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let persisted = token_usage_path.as_deref().and_then(load_token_usage_file);
+        let initial_epoch = persisted
+            .as_ref()
+            .and_then(|v| v.get("resetEpoch"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let initial_reset_at_ms = persisted
+            .as_ref()
+            .and_then(|v| v.get("resetAtMs"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let initial_telemetry = match persisted {
+            Some(usage) => json!({
+                "tokenUsage": sanitize_token_usage_for_telemetry(usage),
+                "ackResetEpoch": initial_epoch,
+            }),
+            None => json!({}),
+        };
         Arc::new(Self {
             gemini,
             status: Mutex::new(GeminiStatus::default()),
-            telemetry: Mutex::new(json!({})),
+            telemetry: Mutex::new(initial_telemetry),
+            token_usage_path,
             on_show_panel: Mutex::new(None),
-            token_reset_epoch: AtomicU64::new(0),
+            token_reset_epoch: AtomicU64::new(initial_epoch),
+            last_reset_at_ms: AtomicI64::new(initial_reset_at_ms),
             last_mcp_reg: Mutex::new(None),
             active_mcp_peer: Mutex::new(None),
             active_turns: Mutex::new(HashMap::new()),
@@ -236,14 +286,20 @@ impl AppState {
 
     pub fn reset_token_usage(&self) -> u64 {
         let next_epoch = self.token_reset_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let reset_at_ms = now_ms();
+        self.last_reset_at_ms.store(reset_at_ms, Ordering::Relaxed);
         let mut tel = self.telemetry.lock();
-        let zeroed = zeroed_token_usage(tel.get("tokenUsage"));
+        let persisted_zeroed = zeroed_token_usage(tel.get("tokenUsage"), next_epoch, reset_at_ms);
+        if let Some(ref path) = self.token_usage_path {
+            save_token_usage_file(path, &persisted_zeroed);
+        }
+        let ui_zeroed = sanitize_token_usage_for_telemetry(persisted_zeroed);
         if let Some(obj) = tel.as_object_mut() {
-            obj.insert("tokenUsage".into(), zeroed);
+            obj.insert("tokenUsage".into(), ui_zeroed);
             obj.insert("ackResetEpoch".into(), json!(next_epoch));
         } else {
             *tel = json!({
-                "tokenUsage": zeroed,
+                "tokenUsage": ui_zeroed,
                 "ackResetEpoch": next_epoch,
             });
         }
@@ -251,17 +307,23 @@ impl AppState {
     }
 
     pub fn ingest_telemetry(&self, mut payload: serde_json::Value) -> u64 {
-        let epoch = self.current_reset_epoch();
-        if epoch > 0 {
-            let ack = payload
-                .get("ackResetEpoch")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if ack < epoch {
-                let zeroed = zeroed_token_usage(payload.get("tokenUsage"));
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("tokenUsage".into(), zeroed);
-                }
+        let ack = payload
+            .get("ackResetEpoch")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let epoch = self
+            .token_reset_epoch
+            .fetch_max(ack, Ordering::Relaxed)
+            .max(ack);
+        if epoch > 0 && ack < epoch {
+            let reset_at_ms = self.last_reset_at_ms.load(Ordering::Relaxed);
+            let zeroed = sanitize_token_usage_for_telemetry(zeroed_token_usage(
+                payload.get("tokenUsage"),
+                epoch,
+                reset_at_ms,
+            ));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("tokenUsage".into(), zeroed);
             }
         }
         *self.telemetry.lock() = payload;

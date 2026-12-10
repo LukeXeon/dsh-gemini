@@ -338,7 +338,8 @@ fn main() {
     });
 
     let (gemini, mut events) = GeminiHandle::spawn(false, keep_hidden, vdisp_handle);
-    let app_state = AppState::new(gemini.clone());
+    let app_state =
+        AppState::with_token_usage_path(gemini.clone(), Some(types::token_usage_path()));
     let server_state = app_state.clone();
     let server_xpc_service = xpc_service.clone();
     let shutdown_gemini = gemini.clone();

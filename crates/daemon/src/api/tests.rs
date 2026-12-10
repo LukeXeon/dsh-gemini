@@ -114,6 +114,60 @@ fn reset_token_usage_guards_against_stale_telemetry_overwrites() {
     assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 350);
 }
 
+#[test]
+fn persisted_token_usage_loads_on_daemon_start_and_reset_persists_offline() {
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-gemini-usage-test-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let usage_path = dir.join("token_usage.json");
+
+    save_token_usage_file(
+        &usage_path,
+        &json!({
+            "schemaVersion": 1,
+            "tokenizer": "ai-tokenizer (gemini-3-pro)",
+            "turns": 7,
+            "totalTokens": 84_500,
+            "daily": { "2026-12-10": { "turns": 7, "totalTokens": 84_500 } },
+            "models": { "Gemini 3.1 Pro": { "turns": 7, "totalTokens": 84_500 } },
+            "resetEpoch": 3,
+            "resetAtMs": 1_700_000_000_000i64,
+            "sessionWatermarks": { "sess_1": { "countedTurns": 7 } },
+        }),
+    );
+
+    let state = AppState::with_token_usage_path(
+        GeminiHandle::detached_for_test(),
+        Some(usage_path.clone()),
+    );
+    assert_eq!(state.current_reset_epoch(), 3);
+    {
+        let tel = state.telemetry.lock();
+        assert_eq!(tel["tokenUsage"]["totalTokens"], 84_500);
+        assert_eq!(
+            tel["tokenUsage"]["daily"]["2026-12-10"]["totalTokens"],
+            84_500
+        );
+        assert!(tel["tokenUsage"].get("sessionWatermarks").is_none());
+    }
+
+    // Resetting while plugin is offline increments epoch to 4 and persists zeroed ledger to disk.
+    let next_ep = state.reset_token_usage();
+    assert_eq!(next_ep, 4);
+    assert_eq!(state.telemetry.lock()["tokenUsage"]["totalTokens"], 0);
+
+    let reloaded = load_token_usage_file(&usage_path).unwrap();
+    assert_eq!(reloaded["resetEpoch"], 4);
+    assert_eq!(reloaded["totalTokens"], 0);
+    assert!(reloaded["resetAtMs"].as_i64().unwrap() > 0);
+    assert_eq!(reloaded["daily"], json!({}));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn xpc_rpc_routes_work_and_panel_show_triggers_callback() {
     let gemini = GeminiHandle::detached_for_test();

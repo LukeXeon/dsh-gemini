@@ -62,6 +62,7 @@ export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
  */
 export class GeminiDesktopAdapter {
   private cachedModels: string[] = []
+  private lastKnownModel: string | null = null
   private readonly syncStore: SessionSyncStore
   private readonly titleTracker: SessionTitleTracker
   private readonly sessionQueue = new SessionTurnQueue()
@@ -126,6 +127,9 @@ export class GeminiDesktopAdapter {
       const res = await this.daemon.listModels()
       if (res.models.length > 0) {
         this.cachedModels = res.models
+      }
+      if (res.currentModel) {
+        this.lastKnownModel = res.currentModel
       }
     } catch {
       // Keep last known catalog if daemon is still starting up.
@@ -671,7 +675,17 @@ export class GeminiDesktopAdapter {
         reasoningText: turn.totalReasoning,
         outputText: turn.emittedText,
       })
-      this.tokenTracker?.record(usage)
+      const effectiveModel = (options.model && options.model !== 'default')
+        ? options.model
+        : (this.lastKnownModel ?? undefined)
+      if (effectiveModel) {
+        this.lastKnownModel = effectiveModel
+      }
+      this.tokenTracker?.record(usage, {
+        model: effectiveModel,
+        sessionId: sid,
+        timestampMs: Date.now(),
+      })
       this.onTurnComplete?.()
       yield { type: 'usage', usage }
     }

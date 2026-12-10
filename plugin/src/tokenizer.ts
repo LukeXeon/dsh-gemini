@@ -1,10 +1,28 @@
 import Tokenizer, { models } from 'ai-tokenizer'
 import * as o200kBase from 'ai-tokenizer/encoding/o200k_base'
 import type { RequestMessage, TokenUsage } from './dsh-types.js'
+import {
+  createEmptyLedger,
+  formatLocalDateKey,
+  formatLocalHourKey,
+  getLocalHourOfDay,
+  loadPersistedLedger,
+  normalizeModelLabel,
+  savePersistedLedger,
+  type BackfillTargetTracker,
+  type DailyTokenBucket,
+  type ExtractedSessionTurnUsage,
+  type HourlyTokenBucket,
+  type ModelTokenBucket,
+  type PersistedTokenLedger,
+  type SessionBackfillWatermark,
+} from './token-activity.js'
 
 const GEMINI_MODEL_SPEC = models['google/gemini-3-pro-preview']
 const GEMINI_CONTENT_MULTIPLIER = GEMINI_MODEL_SPEC?.tokens?.contentMultiplier ?? 1.08
 const tokenizer = new Tokenizer(o200kBase)
+
+const TOKENIZER_ID = 'ai-tokenizer (gemini-3-pro)'
 
 /** Approximate visual token budget per attached image (Gemini standard tile baseline). */
 export const IMAGE_TOKENS_ESTIMATE = 258
@@ -82,6 +100,12 @@ export function estimateTurnUsage(params: {
   }
 }
 
+export interface TokenUsageRecordMeta {
+  model?: string | null
+  sessionId?: string
+  timestampMs?: number
+}
+
 export interface TokenUsageStats {
   tokenizer: string
   turns: number
@@ -91,47 +115,197 @@ export interface TokenUsageStats {
   totalReasoningTokens: number
   totalTokens: number
   lastTurn: TokenUsage | null
+  daily: Record<string, DailyTokenBucket>
+  hourly: Record<string, HourlyTokenBucket>
+  hourOfDay: number[]
+  models: Record<string, ModelTokenBucket>
+  resetAtMs: number
+  resetEpoch: number
 }
 
-export class TokenUsageTracker {
-  private _turns = 0
-  private _totalInputTokens = 0
-  private _totalCacheReadTokens = 0
-  private _totalOutputTokens = 0
-  private _totalReasoningTokens = 0
-  private _totalTokens = 0
-  private _lastTurn: TokenUsage | null = null
+export class TokenUsageTracker implements BackfillTargetTracker {
+  private readonly storagePath: string | undefined
+  private readonly liveTurnsInProcess = new Map<string, number>()
+  private ledger: PersistedTokenLedger
 
-  record(usage: TokenUsage): void {
-    this._turns++
-    this._totalInputTokens += usage.inputTokens
-    this._totalCacheReadTokens += usage.cacheReadTokens ?? 0
-    this._totalOutputTokens += usage.outputTokens
-    this._totalReasoningTokens += usage.reasoningTokens ?? 0
-    this._totalTokens += usage.totalTokens ?? (usage.inputTokens + (usage.cacheReadTokens ?? 0) + usage.outputTokens)
-    this._lastTurn = { ...usage }
+  constructor(options?: { storagePath?: string }) {
+    this.storagePath = options?.storagePath
+    this.ledger = loadPersistedLedger(this.storagePath, TOKENIZER_ID)
   }
 
-  reset(): void {
-    this._turns = 0
-    this._totalInputTokens = 0
-    this._totalCacheReadTokens = 0
-    this._totalOutputTokens = 0
-    this._totalReasoningTokens = 0
-    this._totalTokens = 0
-    this._lastTurn = null
+  get resetEpoch(): number {
+    return this.ledger.resetEpoch
+  }
+
+  get resetAtMs(): number {
+    return this.ledger.resetAtMs
+  }
+
+  private accrueTurn(usage: TokenUsage, timestampMs: number, model?: string | null, updateLastTurn = true): void {
+    const inTok = Math.max(0, Math.round(usage.inputTokens || 0))
+    const cacheTok = Math.max(0, Math.round(usage.cacheReadTokens ?? 0))
+    const outTok = Math.max(0, Math.round(usage.outputTokens || 0))
+    const reasonTok = Math.max(0, Math.round(usage.reasoningTokens ?? 0))
+    const totTok = Math.max(0, Math.round(usage.totalTokens ?? (inTok + cacheTok + outTok)))
+
+    this.ledger.turns += 1
+    this.ledger.totalInputTokens += inTok
+    this.ledger.totalCacheReadTokens += cacheTok
+    this.ledger.totalOutputTokens += outTok
+    this.ledger.totalReasoningTokens += reasonTok
+    this.ledger.totalTokens += totTok
+
+    if (updateLastTurn) {
+      this.ledger.lastTurn = {
+        inputTokens: inTok,
+        outputTokens: outTok,
+        totalTokens: totTok,
+        ...(cacheTok > 0 ? { cacheReadTokens: cacheTok } : {}),
+        ...(reasonTok > 0 ? { reasoningTokens: reasonTok } : {}),
+      }
+    }
+
+    const dayKey = formatLocalDateKey(timestampMs)
+    const dayBucket = this.ledger.daily[dayKey] ?? {
+      turns: 0,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 0,
+    }
+    dayBucket.turns += 1
+    dayBucket.inputTokens += inTok
+    dayBucket.cacheReadTokens += cacheTok
+    dayBucket.outputTokens += outTok
+    dayBucket.reasoningTokens += reasonTok
+    dayBucket.totalTokens += totTok
+    this.ledger.daily[dayKey] = dayBucket
+
+    const hourKey = formatLocalHourKey(timestampMs)
+    const hourBucket = this.ledger.hourly[hourKey] ?? {
+      turns: 0,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+    }
+    hourBucket.turns += 1
+    hourBucket.inputTokens += inTok
+    hourBucket.cacheReadTokens += cacheTok
+    hourBucket.outputTokens += outTok
+    hourBucket.totalTokens += totTok
+    this.ledger.hourly[hourKey] = hourBucket
+
+    const hod = getLocalHourOfDay(timestampMs)
+    this.ledger.hourOfDay[hod] = (this.ledger.hourOfDay[hod] ?? 0) + totTok
+
+    const modelKey = normalizeModelLabel(model)
+    const modelBucket = this.ledger.models[modelKey] ?? {
+      turns: 0,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 0,
+    }
+    modelBucket.turns += 1
+    modelBucket.inputTokens += inTok
+    modelBucket.cacheReadTokens += cacheTok
+    modelBucket.outputTokens += outTok
+    modelBucket.reasoningTokens += reasonTok
+    modelBucket.totalTokens += totTok
+    this.ledger.models[modelKey] = modelBucket
+  }
+
+  record(usage: TokenUsage, meta?: TokenUsageRecordMeta): void {
+    const ts = typeof meta?.timestampMs === 'number' && Number.isFinite(meta.timestampMs) && meta.timestampMs > 0
+      ? meta.timestampMs
+      : Date.now()
+    this.accrueTurn(usage, ts, meta?.model, true)
+    if (meta?.sessionId) {
+      this.liveTurnsInProcess.set(
+        meta.sessionId,
+        (this.liveTurnsInProcess.get(meta.sessionId) ?? 0) + 1,
+      )
+      const prev = this.ledger.sessionWatermarks[meta.sessionId]
+      this.ledger.sessionWatermarks[meta.sessionId] = {
+        countedTurns: (prev?.countedTurns ?? 0) + 1,
+        ...(prev?.eventCount !== undefined ? { eventCount: prev.eventCount } : {}),
+      }
+    }
+    this.flush()
+  }
+
+  getSessionWatermark(sessionId: string): SessionBackfillWatermark | undefined {
+    return this.ledger.sessionWatermarks[sessionId]
+  }
+
+  getLiveTurnsInProcess(sessionId: string): number {
+    return this.liveTurnsInProcess.get(sessionId) ?? 0
+  }
+
+  ingestBackfilledSession(
+    sessionId: string,
+    newTurns: readonly ExtractedSessionTurnUsage[],
+    watermark: SessionBackfillWatermark,
+  ): void {
+    const hadLiveLastTurn = this.ledger.lastTurn !== null
+    for (let i = 0; i < newTurns.length; i++) {
+      const item = newTurns[i]
+      if (!item) continue
+      const shouldSetLast = !hadLiveLastTurn && i === newTurns.length - 1
+      this.accrueTurn(item.usage, item.timestampMs, item.model, shouldSetLast)
+    }
+    this.ledger.sessionWatermarks[sessionId] = { ...watermark }
+  }
+
+  flush(): void {
+    savePersistedLedger(this.storagePath, this.ledger)
+  }
+
+  reset(nextEpoch?: number, resetAtMs = Date.now()): void {
+    const epoch = typeof nextEpoch === 'number' && nextEpoch >= this.ledger.resetEpoch
+      ? nextEpoch
+      : this.ledger.resetEpoch
+    this.liveTurnsInProcess.clear()
+    this.ledger = createEmptyLedger(TOKENIZER_ID, epoch, resetAtMs)
+    this.flush()
+  }
+
+  getTodayTokens(nowMs = Date.now()): number {
+    const key = formatLocalDateKey(nowMs)
+    return this.ledger.daily[key]?.totalTokens ?? 0
   }
 
   getStats(): TokenUsageStats {
+    const dailyCopy: Record<string, DailyTokenBucket> = {}
+    for (const [k, v] of Object.entries(this.ledger.daily)) {
+      dailyCopy[k] = { ...v }
+    }
+    const hourlyCopy: Record<string, HourlyTokenBucket> = {}
+    for (const [k, v] of Object.entries(this.ledger.hourly)) {
+      hourlyCopy[k] = { ...v }
+    }
+    const modelsCopy: Record<string, ModelTokenBucket> = {}
+    for (const [k, v] of Object.entries(this.ledger.models)) {
+      modelsCopy[k] = { ...v }
+    }
     return {
-      tokenizer: 'ai-tokenizer (gemini-3-pro)',
-      turns: this._turns,
-      totalInputTokens: this._totalInputTokens,
-      totalCacheReadTokens: this._totalCacheReadTokens,
-      totalOutputTokens: this._totalOutputTokens,
-      totalReasoningTokens: this._totalReasoningTokens,
-      totalTokens: this._totalTokens,
-      lastTurn: this._lastTurn ? { ...this._lastTurn } : null,
+      tokenizer: this.ledger.tokenizer,
+      turns: this.ledger.turns,
+      totalInputTokens: this.ledger.totalInputTokens,
+      totalCacheReadTokens: this.ledger.totalCacheReadTokens,
+      totalOutputTokens: this.ledger.totalOutputTokens,
+      totalReasoningTokens: this.ledger.totalReasoningTokens,
+      totalTokens: this.ledger.totalTokens,
+      lastTurn: this.ledger.lastTurn ? { ...this.ledger.lastTurn } : null,
+      daily: dailyCopy,
+      hourly: hourlyCopy,
+      hourOfDay: [...this.ledger.hourOfDay],
+      models: modelsCopy,
+      resetAtMs: this.ledger.resetAtMs,
+      resetEpoch: this.ledger.resetEpoch,
     }
   }
 }

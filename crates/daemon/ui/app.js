@@ -126,8 +126,29 @@ document.getElementById('chatList').addEventListener('click', async (e) => {
   }
 });
 
+let resetConfirmTimer = null;
 document.getElementById('btnResetTokens').addEventListener('click', (ev) => {
   const btnEl = ev.currentTarget;
+  if (btnEl.dataset.confirming !== '1') {
+    btnEl.dataset.confirming = '1';
+    btnEl.classList.add('btn-danger');
+    setText(btnEl, '确认清空');
+    if (resetConfirmTimer) clearTimeout(resetConfirmTimer);
+    resetConfirmTimer = setTimeout(() => {
+      delete btnEl.dataset.confirming;
+      btnEl.classList.remove('btn-danger');
+      setText(btnEl, '清空统计');
+    }, 3200);
+    return;
+  }
+  if (resetConfirmTimer) {
+    clearTimeout(resetConfirmTimer);
+    resetConfirmTimer = null;
+  }
+  delete btnEl.dataset.confirming;
+  btnEl.classList.remove('btn-danger');
+  setText(btnEl, '清空统计');
+  pinnedDateKey = null;
   void runAction(() => invoke('reset_token_usage'), '已清空用量统计', btnEl);
 });
 

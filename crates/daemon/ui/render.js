@@ -30,7 +30,7 @@ const QUOTA_MAP = {
 };
 
 const TOPICS = {
-  quota: { title: '额度与用量', sub: '查看 Gemini 剩余额度与近期使用情况' },
+  quota: { title: '额度与用量', sub: '查看 Gemini 剩余额度与每日 Token 活动趋势' },
   models: { title: '默认模型', sub: '选择新建对话时默认使用的 Gemini 模型' },
   sessions: { title: '会话管理', sub: '管理正在进行的对话与历史记录' },
   settings: { title: '设置与状态', sub: '管理 Gemini 窗口、系统权限与连接状态' },
@@ -318,23 +318,8 @@ function renderQuotaTopic(st, tel) {
     navBadge.className = `nav-badge ${st.quota === 'exhausted' ? 'err' : (st.quota === 'low' ? 'warn' : '')}`;
   }
 
-  // Token stats
-  const tok = tel?.tokenUsage;
-  setText(document.getElementById('tokIn'), fmtNum(tok?.totalInputTokens));
-  setText(document.getElementById('tokCache'), fmtNum(tok?.totalCacheReadTokens));
-  setText(document.getElementById('tokOut'), fmtNum(tok?.totalOutputTokens));
-  setText(document.getElementById('tokReason'), `含思考: ${fmtNum(tok?.totalReasoningTokens)}`);
-  setText(document.getElementById('tokTotal'), fmtNum(tok?.totalTokens));
-  setText(document.getElementById('tokTurns'), `已完成 ${tok?.turns || 0} 轮`);
-  setText(
-    document.getElementById('tokLastIn'),
-    tok?.lastTurn ? `最近一轮: ${fmtNum(tok.lastTurn.inputTokens)}` : '最近一轮: --',
-  );
-
-  document.getElementById('tileTokIn').title = `累计发送: ${fmtExact(tok?.totalInputTokens)} tokens`;
-  document.getElementById('tileTokCache').title = `已复用上下文: ${fmtExact(tok?.totalCacheReadTokens)} tokens`;
-  document.getElementById('tileTokOut').title = `累计回复: ${fmtExact(tok?.totalOutputTokens)} tokens（含思考 ${fmtExact(tok?.totalReasoningTokens)}）`;
-  document.getElementById('tileTokTotal').title = `累计总量: ${fmtExact(tok?.totalTokens)} tokens`;
+  // Token activity heatmap, charts & KPIs
+  renderTokenActivity(tel);
 }
 
 function renderModelsTopic(st) {

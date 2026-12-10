@@ -19,6 +19,10 @@ pub fn runtime_cache_path() -> PathBuf {
     data_dir().join("runtime_cache.json")
 }
 
+pub fn token_usage_path() -> PathBuf {
+    data_dir().join("token_usage.json")
+}
+
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -60,15 +64,12 @@ pub fn load_runtime_cache() -> RuntimeCache {
     sanitize_loaded_runtime_cache(cache)
 }
 
-pub fn save_runtime_cache(cache: &RuntimeCache) {
-    let dir = data_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
+fn write_atomic_private_file(path: &std::path::Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
     }
-    let Ok(bytes) = serde_json::to_vec_pretty(cache) else {
-        return;
-    };
-    let path = runtime_cache_path();
     let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
     let written = {
@@ -79,17 +80,37 @@ pub fn save_runtime_cache(cache: &RuntimeCache) {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)
-            .and_then(|mut f| f.write_all(&bytes))
+            .and_then(|mut f| f.write_all(bytes))
             .is_ok()
     };
     if written {
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        if std::fs::rename(&tmp, &path).is_err() {
+        if std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     } else {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+pub fn save_runtime_cache(cache: &RuntimeCache) {
+    let Ok(bytes) = serde_json::to_vec_pretty(cache) else {
+        return;
+    };
+    write_atomic_private_file(&runtime_cache_path(), &bytes);
+}
+
+pub fn load_token_usage_file(path: &std::path::Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.is_object().then_some(val)
+}
+
+pub fn save_token_usage_file(path: &std::path::Path, val: &serde_json::Value) {
+    let Ok(bytes) = serde_json::to_vec_pretty(val) else {
+        return;
+    };
+    write_atomic_private_file(path, &bytes);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -9,6 +9,7 @@ import type {
   DshContext,
   DshToolDefinition,
   SessionActivityEventPayload,
+  SessionPersistenceLike,
   SessionsRegistryLike,
   SessionTitleServiceLike,
   WebServerLike,
@@ -23,6 +24,7 @@ import {
   convertToolContentToMcpBlocks,
 } from './adapter.js'
 import { extractChatIdFromSessionEvents, syncNativeTitleToSession } from './title-backfill.js'
+import { backfillFromSessionPersistence } from './token-activity.js'
 import { TokenUsageTracker } from './tokenizer.js'
 
 export const name = 'dsh-gemini'
@@ -44,10 +46,14 @@ interface ArchiveCleanupAttempt {
 export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const config = resolvePluginConfig(rawConfig)
 
+  const pluginStartedAtMs = Date.now()
+  const defaultTokenUsagePath = process.env.NODE_TEST_CONTEXT
+    ? undefined
+    : join(dataDir(), 'token_usage.json')
   const daemon = new DaemonClient(process.env.DSH_GEMINI_XPC_SERVICE)
   const token = randomBytes(24).toString('hex')
   const turnBridge = new TurnBridgeRegistry()
-  const tokenTracker = new TokenUsageTracker()
+  const tokenTracker = new TokenUsageTracker({ storagePath: defaultTokenUsagePath })
 
   let mcpRef: McpBridgeServer | null = null
   let presetLease: AgentPresetScopeLease | undefined
@@ -55,7 +61,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let pluginDisposed = false
   let restartedForPresetTools = false
   let reregisteringMcp = false
-  let ackResetEpoch = 0
+  let backfillStarted = false
+  let ackResetEpoch = tokenTracker.resetEpoch
   let lastModelsSignature = ''
   let lastToolsSignature = ''
   let toolsChangeTimer: ReturnType<typeof setTimeout> | null = null
@@ -75,7 +82,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       })
       if (typeof res?.resetEpoch === 'number' && res.resetEpoch > ackResetEpoch) {
         ackResetEpoch = res.resetEpoch
-        tokenTracker.reset()
+        tokenTracker.reset(ackResetEpoch)
         await daemon.pushTelemetry({
           mcp: mcpRef.getStats(),
           tokenUsage: tokenTracker.getStats(),
@@ -231,10 +238,31 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let attachmentsRef: AttachmentStoreLike | undefined
   let agentPresetsRef: AgentPresetRegistryLike | undefined
   let sessionsRef: SessionsRegistryLike | undefined
+  let sessionPersistenceRef: SessionPersistenceLike | undefined
   let sessionTitleRef: SessionTitleServiceLike | undefined
   let agentDefaultModelRef: AgentDefaultModelLike | undefined
   let webServerRef: WebServerLike | undefined
   let webRouteOwnedByInject = false
+
+  const startHistoricalBackfill = (persistence: SessionPersistenceLike | undefined) => {
+    if (!persistence || backfillStarted || pluginDisposed) return
+    backfillStarted = true
+    void (async () => {
+      const { importedTurns, scannedSessions } = await backfillFromSessionPersistence(
+        tokenTracker,
+        persistence,
+        config.provider,
+        pluginStartedAtMs,
+        () => pluginDisposed,
+      )
+      if (importedTurns > 0 && !pluginDisposed) {
+        ctx.logger.info(
+          `dsh-gemini backfilled ${importedTurns} historical Gemini turns across ${scannedSessions} sessions`,
+        )
+        pushTelemetry()
+      }
+    })()
+  }
 
   const registerWebStatusRoute = (srv: WebServerLike | undefined): (() => void) | undefined => {
     if (!srv || pluginDisposed) return undefined
@@ -276,6 +304,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             quotaPools: st?.quotaDetails?.pools ?? [],
             creditsText: st?.quotaDetails?.creditsText ?? null,
             activeSessions: st?.scheduler?.activeSessions ?? 0,
+            todayTokens: tokenTracker.getTodayTokens(),
+            totalTokens: tokenTracker.getStats().totalTokens,
             mcpConnected: mcpStats?.clientConnected ?? false,
             toolCount: mcpStats?.toolCount ?? 0,
             totalCalls: mcpStats?.totalCalls ?? 0,
@@ -304,6 +334,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     ctx.inject(['sessions'], (sessCtx) => {
       sessionsRef = sessCtx.sessions
     })
+    ctx.inject(['sessionPersistence'], (spCtx) => {
+      sessionPersistenceRef = spCtx.sessionPersistence
+      startHistoricalBackfill(sessionPersistenceRef)
+    })
     ctx.inject(['sessionTitle'], (titleCtx) => {
       sessionTitleRef = titleCtx.sessionTitle
     })
@@ -321,6 +355,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
     agentPresetsRef = (ctx.get?.('agentPresets') as AgentPresetRegistryLike | undefined) ?? ctx.agentPresets
     sessionsRef = (ctx.get?.('sessions') as SessionsRegistryLike | undefined) ?? ctx.sessions
+    sessionPersistenceRef = (ctx.get?.('sessionPersistence') as SessionPersistenceLike | undefined) ?? ctx.sessionPersistence
+    startHistoricalBackfill(sessionPersistenceRef)
     sessionTitleRef = (ctx.get?.('sessionTitle') as SessionTitleServiceLike | undefined) ?? ctx.sessionTitle
     agentDefaultModelRef = (ctx.get?.('agentDefaultModel') as AgentDefaultModelLike | undefined) ?? ctx.agentDefaultModel
     webServerRef = (ctx.get?.('webServer') as WebServerLike | undefined) ?? ctx.webServer

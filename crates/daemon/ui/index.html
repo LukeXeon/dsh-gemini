@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DSH Gemini</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="activity.css" />
 </head>
 <body>
   <div class="app">
@@ -51,7 +52,7 @@
       <header class="topbar" data-drag-area>
         <div class="topbar-left">
           <div class="topbar-title" id="topbarTitle">额度与用量</div>
-          <div class="topbar-sub" id="topbarSub">查看 Gemini 剩余额度与近期使用情况</div>
+          <div class="topbar-sub" id="topbarSub">查看 Gemini 剩余额度与每日 Token 活动趋势</div>
         </div>
         <div class="sync-indicator" id="topbarSync">自动同步中</div>
       </header>
@@ -78,34 +79,107 @@
             <div id="creditsBox"></div>
           </div>
 
-          <div class="card">
+          <div class="card" id="tokenActivityCard">
             <div class="card-head">
               <div>
-                <div class="card-title">近期用量统计</div>
-                <div class="card-sub">本地估算的对话内容与上下文复用统计</div>
+                <div class="card-title">Token 活动</div>
+                <div class="card-sub" id="activitySubDesc">自动记录每日对话消耗、上下文复用与活跃时段</div>
               </div>
-              <button class="btn btn-sm" id="btnResetTokens" type="button">清空统计</button>
+              <div class="activity-head-actions">
+                <div class="seg-tabs" role="tablist" aria-label="时间范围">
+                  <button class="seg-tab" data-activity-range="24h" type="button">24小时</button>
+                  <button class="seg-tab" data-activity-range="7d" type="button">7天</button>
+                  <button class="seg-tab active" data-activity-range="30d" type="button">30天</button>
+                  <button class="seg-tab" data-activity-range="all" type="button">全部</button>
+                </div>
+                <button class="btn btn-sm" id="btnResetTokens" type="button">清空统计</button>
+              </div>
             </div>
+
             <div class="metric-grid">
-              <div class="metric-tile" id="tileTokIn">
-                <div class="metric-label">发送内容</div>
-                <div class="metric-val" id="tokIn">0</div>
-                <div class="metric-sub" id="tokLastIn">最近一轮: --</div>
+              <div class="metric-tile" id="tileTokTotal">
+                <div class="metric-label" id="lblTokTotal">近 30 天用量</div>
+                <div class="metric-val" id="tokTotal">0</div>
+                <div class="metric-sub" id="tokTurns">今日 0 · 0 轮</div>
               </div>
               <div class="metric-tile" id="tileTokCache">
-                <div class="metric-label">已复用上下文</div>
-                <div class="metric-val" id="tokCache">0</div>
-                <div class="metric-sub">减少重复消耗</div>
+                <div class="metric-label">上下文复用率</div>
+                <div class="metric-val" id="tokCache">0%</div>
+                <div class="metric-sub" id="tokCacheSub">复用 0 · 新增 0</div>
               </div>
               <div class="metric-tile" id="tileTokOut">
-                <div class="metric-label">回复内容</div>
+                <div class="metric-label">回复与思考</div>
                 <div class="metric-val" id="tokOut">0</div>
-                <div class="metric-sub" id="tokReason">含思考: 0</div>
+                <div class="metric-sub" id="tokReason">思考 0 · 最近 --</div>
               </div>
-              <div class="metric-tile" id="tileTokTotal">
-                <div class="metric-label">累计总量</div>
-                <div class="metric-val" id="tokTotal">0</div>
-                <div class="metric-sub" id="tokTurns">已完成 0 轮</div>
+              <div class="metric-tile" id="tileTokStreak">
+                <div class="metric-label" id="lblTokStreak">活跃与日均</div>
+                <div class="metric-val" id="tokStreak">活跃 0 天</div>
+                <div class="metric-sub" id="tokStreakSub">暂无活跃记录</div>
+              </div>
+            </div>
+
+            <div class="heatmap-panel">
+              <div class="heatmap-top">
+                <div class="heatmap-title-row">
+                  <span class="heatmap-title">每日活动热力图</span>
+                  <span class="heatmap-range-note" id="heatmapRangeNote">过去 36 周</span>
+                </div>
+                <div id="heatmapPinSlot"></div>
+              </div>
+              <div class="heatmap-scroll">
+                <div class="heatmap-board">
+                  <div class="heatmap-months" id="heatmapMonths"></div>
+                  <div class="heatmap-body">
+                    <div class="heatmap-weekdays" aria-hidden="true">
+                      <span class="heatmap-weekday">周一</span>
+                      <span class="heatmap-weekday"></span>
+                      <span class="heatmap-weekday">周三</span>
+                      <span class="heatmap-weekday"></span>
+                      <span class="heatmap-weekday">周五</span>
+                      <span class="heatmap-weekday"></span>
+                      <span class="heatmap-weekday">周日</span>
+                    </div>
+                    <div class="heatmap-cells" id="heatmapCells"></div>
+                  </div>
+                </div>
+              </div>
+              <div class="heatmap-foot">
+                <span class="heatmap-foot-note" id="heatmapFootNote">在 DSH 中使用 Gemini 对话后，每日小格子将自动点亮</span>
+                <div class="heatmap-legend" aria-label="热力等级图例">
+                  <span>少</span>
+                  <span class="legend-swatch level-0"></span>
+                  <span class="legend-swatch level-1"></span>
+                  <span class="legend-swatch level-2"></span>
+                  <span class="legend-swatch level-3"></span>
+                  <span class="legend-swatch level-4"></span>
+                  <span>多</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="analytics-split">
+              <div class="analytics-box">
+                <div class="analytics-head">
+                  <div class="seg-tabs" role="tablist" aria-label="图表视图">
+                    <button class="seg-tab active" data-chart-mode="trend" type="button">用量趋势</button>
+                    <button class="seg-tab" data-chart-mode="hours" type="button">活跃时段</button>
+                  </div>
+                  <div class="chart-legend" id="chartLegendSlot"></div>
+                </div>
+                <div id="chartStageSlot">
+                  <div class="analytics-empty">当前时间范围内暂无用量记录</div>
+                </div>
+              </div>
+
+              <div class="analytics-box">
+                <div class="analytics-head">
+                  <span class="analytics-title">模型用量分布</span>
+                  <span class="pill neutral" id="modelShareBadge">暂无数据</span>
+                </div>
+                <div class="model-share-list" id="modelShareList">
+                  <div class="analytics-empty">对话完成后自动统计各模型用量占比</div>
+                </div>
               </div>
             </div>
           </div>
@@ -233,9 +307,11 @@
     </main>
   </div>
 
+  <div class="activity-tooltip" id="activityTooltip"></div>
   <div class="toast" id="toast"></div>
 
   <script src="render.js"></script>
+  <script src="activity.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
