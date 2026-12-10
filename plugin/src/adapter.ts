@@ -14,7 +14,7 @@ import type {
   StreamChunk,
 } from './dsh-types.js'
 import type { DaemonClient } from './daemon-client.js'
-import { estimateTurnUsage, type TokenUsageTracker } from './tokenizer.js'
+import type { TokenUsageTracker } from './tokenizer.js'
 import {
   GEMINI_RETRY_POLICY,
   buildGeminiModelList,
@@ -30,13 +30,21 @@ import {
   type ExternalCardApprovalContext,
 } from './adapter-cards.js'
 import {
+  ABORTED_FINISH_CHUNK,
+  buildFinishChunk,
+  finishError,
+  isAbortedTermination,
+  isErrorTermination,
+  usageOfStep,
+  type TurnTerminationReason,
+} from './adapter-failure.js'
+import {
   MAX_GEMINI_IMAGES_PER_TURN,
   buildDeltaPrompt,
   classifyGeminiFailureCode,
   computeLastSyncedAnchor,
   computeLatestCompactionHash,
   computeMarkdownDelta,
-  computeMessageAnchor,
   convertToolContentToMcpBlocks,
   deriveFallbackSessionTitle,
   extractCleanGeminiSidebarTitle,
@@ -50,6 +58,7 @@ import {
   pickSafeAllowCardButton,
   type GeminiReplayState,
 } from './adapter-prompt.js'
+import { buildReplayEnvelope, resolveFinalReplayState } from './turn-replay.js'
 import {
   emitStaticTextResponse,
   runCompactionStream,
@@ -87,10 +96,6 @@ export {
 }
 
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
-const ABORTED_FINISH_CHUNK: StreamChunk = {
-  type: 'finish',
-  reason: { kind: 'aborted', failure: { message: 'Aborted by user', code: 'ABORTED' } },
-}
 
 export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
   syncStatePath?: string
@@ -99,6 +104,7 @@ export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
   logger?: {
     info?(message: string): void
     warn(message: string): void
+    debug?(message: string): void
   }
   getInFlightMcpCalls?: () => number
   onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined) => void
@@ -269,6 +275,7 @@ export class GeminiDesktopAdapter {
           || Boolean(this.activeRegistry.getTurn?.(compactSid))
         ),
         streamIdleTimeoutMs: this.streamIdleTimeoutMs,
+        logger: this.logger,
       })
       return
     }
@@ -325,6 +332,11 @@ export class GeminiDesktopAdapter {
     const hasExplicitTools = Array.isArray(options.tools)
     if (hasExplicitTools) {
       this.onActiveToolsChange?.(turnToolsKey, options.tools)
+    }
+    const clearTurnTools = () => {
+      if (sid || hasExplicitTools) {
+        this.onActiveToolsChange?.(turnToolsKey, undefined)
+      }
     }
 
     if (sid && this.activeRegistry.getTurn) {
@@ -426,17 +438,11 @@ export class GeminiDesktopAdapter {
         if (built.imageRefs.length > MAX_GEMINI_IMAGES_PER_TURN) {
           if (hasExplicitTools) this.onActiveToolsChange?.(turnToolsKey, undefined)
           const offloadImages = built.imageRefs.length - MAX_GEMINI_IMAGES_PER_TURN
-          yield {
-            type: 'finish',
-            reason: {
-              kind: 'error',
-              failure: {
-                message: `Gemini Desktop supports at most ${MAX_GEMINI_IMAGES_PER_TURN} images per turn (got ${built.imageRefs.length})`,
-                code: 'IMAGE_OFFLOAD_REQUIRED',
-                offloadImages,
-              },
-            },
-          }
+          yield finishError(
+            `Gemini Desktop supports at most ${MAX_GEMINI_IMAGES_PER_TURN} images per turn (got ${built.imageRefs.length})`,
+            'IMAGE_OFFLOAD_REQUIRED',
+            { offloadImages },
+          )
           return
         }
 
@@ -465,7 +471,9 @@ export class GeminiDesktopAdapter {
           concurrencyLease,
           options.model,
           built.turnNonce,
+          this.logger,
         )
+        turn.attachOnDispose(clearTurnTools)
         releaseWindowLock = undefined
         concurrencyLease = undefined
         turnCreated = true
@@ -497,7 +505,7 @@ export class GeminiDesktopAdapter {
     let stepText = ''
     let stepEmittedText = ''
     let nextBlockIndex = 0
-    let finishedReason: 'stop' | 'tool-calls' | 'aborted' | 'error' = 'stop'
+    let finishedReason: TurnTerminationReason = 'stop'
     let completedNormally = false
     let errorMessage: string | undefined
     let allowPostToolReplacement = resumed && turn.emittedText.length > 0
@@ -522,23 +530,12 @@ export class GeminiDesktopAdapter {
       }
     }
 
-    const buildReplayEnvelope = (
-      chatId: string,
-      syncedCount: number,
-      anchorOverride?: string,
-    ): { response: GeminiReplayState } => {
-      const anchor = anchorOverride ?? currentLastAnchor
-      return {
-        response: {
-          geminiChatId: chatId,
-          syncedCount,
-          ...(sid ? { sessionId: sid } : {}),
-          ...(currentSystemHash ? { systemHash: currentSystemHash } : {}),
-          ...(anchor ? { lastSyncedAnchor: anchor } : {}),
-          ...(currentCompactionHash ? { compactionHash: currentCompactionHash } : {}),
-        },
-      }
-    }
+    const replayCtx = () => ({
+      sessionId: sid,
+      systemHash: currentSystemHash,
+      lastAnchor: currentLastAnchor,
+      compactionHash: currentCompactionHash,
+    })
 
     const retryWithFreshChat = async (): Promise<boolean> => {
       if (!reusedChatId || nextBlockIndex > 0 || turn!.deliveredToGemini || options.signal?.aborted) {
@@ -560,6 +557,7 @@ export class GeminiDesktopAdapter {
       const heldLock = prevTurn.detachWindowLock()
       const heldLease = prevTurn.detachConcurrencyLease()
       const heldLeave = prevTurn.detachSessionLeave()
+      const heldOnDispose = prevTurn.detachOnDispose()
       if (sid) this.activeRegistry.deleteTurn?.(sid, prevTurn)
       prevTurn.dispose(false, false)
 
@@ -583,14 +581,17 @@ export class GeminiDesktopAdapter {
           heldLease,
           options.model,
           built.turnNonce,
+          this.logger,
         )
         turn.attachSessionLeave(heldLeave)
+        turn.attachOnDispose(heldOnDispose)
         if (sid) this.activeRegistry.registerTurn?.(sid, turn)
         return true
       } catch (err) {
         heldLease?.release()
         heldLock?.()
         heldLeave?.()
+        heldOnDispose?.()
         for (const p of images) void unlink(p).catch(() => undefined)
         throw err
       }
@@ -604,12 +605,12 @@ export class GeminiDesktopAdapter {
           break
         }
         if (item === 'idle-timeout') {
-          finishedReason = 'error'
+          finishedReason = 'idle-timeout'
           errorMessage = `Gemini Desktop stream timed out waiting for response (idle > ${Math.round(this.streamIdleTimeoutMs / 1000)}s)`
           break
         }
         if (item.kind === 'turn-teardown') {
-          finishedReason = 'aborted'
+          finishedReason = 'turn-teardown'
           break
         }
         if (item.kind === 'sse-end') {
@@ -620,7 +621,9 @@ export class GeminiDesktopAdapter {
           if (!item.isAbort && isMissingChatError(item.message) && await retryWithFreshChat()) {
             continue
           }
-          finishedReason = item.isAbort ? 'aborted' : 'error'
+          finishedReason = item.isAbort
+            ? 'aborted'
+            : (item.missingDone ? 'missing-done' : 'error')
           errorMessage = item.message
           break
         }
@@ -820,10 +823,7 @@ export class GeminiDesktopAdapter {
       }
     } finally {
       if (finishedReason !== 'tool-calls') {
-        if (sid || hasExplicitTools) {
-          this.onActiveToolsChange?.(turnToolsKey, undefined)
-        }
-        const shouldAbortGemini = finishedReason === 'aborted' || !completedNormally
+        const shouldAbortGemini = isAbortedTermination(finishedReason) || !completedNormally
         if (sid) {
           if (shouldAbortGemini) {
             this.activeRegistry.markAborted?.(sid)
@@ -834,7 +834,7 @@ export class GeminiDesktopAdapter {
         if (
           sid
           && !resumed
-          && finishedReason === 'error'
+          && isErrorTermination(finishedReason)
           && nextBlockIndex === 0
           && !turn.activeChatId
         ) {
@@ -863,9 +863,6 @@ export class GeminiDesktopAdapter {
         }
       }
       parked.parkUntilNextStep(options.signal, () => {
-        if (sid || hasExplicitTools) {
-          this.onActiveToolsChange?.(turnToolsKey, undefined)
-        }
         if (sid && this.activeRegistry.abortTurn) {
           this.activeRegistry.abortTurn(sid)
           return
@@ -877,21 +874,15 @@ export class GeminiDesktopAdapter {
         void parked.disposeAndSettle(true, true)
       })
       const stepReplayState = turn.activeChatId
-        ? buildReplayEnvelope(turn.activeChatId, turn.syncedCount)
+        ? buildReplayEnvelope(turn.activeChatId, turn.syncedCount, replayCtx())
         : undefined
-      const stepUsage = estimateTurnUsage({
-        system: options.system,
-        messages: options.messages,
+      const stepUsage = usageOfStep(options, {
         syncedCount: replay?.syncedCount,
         reasoningText: stepReasoning,
         outputText: stepEmittedText,
       })
       yield { type: 'usage', usage: stepUsage }
-      yield {
-        type: 'finish',
-        reason: { kind: 'tool-calls' },
-        ...(stepReplayState ? { replayState: stepReplayState } : {}),
-      }
+      yield buildFinishChunk('tool-calls', { replayState: stepReplayState })
       return
     }
 
@@ -906,23 +897,12 @@ export class GeminiDesktopAdapter {
       && !turn.emittedText.trim()
       && !turn.totalReasoning.trim()
     ) {
-      yield {
-        type: 'finish',
-        reason: {
-          kind: 'error',
-          failure: {
-            message: 'Gemini Desktop returned an empty response',
-            code: 'EMPTY_RESPONSE',
-          },
-        },
-      }
+      yield finishError('Gemini Desktop returned an empty response', 'EMPTY_RESPONSE')
       return
     }
 
     if (finishedReason === 'stop' && !options.signal?.aborted && (completedNormally || turn.deliveredToGemini)) {
-      const usage = estimateTurnUsage({
-        system: options.system,
-        messages: options.messages,
+      const usage = usageOfStep(options, {
         syncedCount: replay?.syncedCount,
         reasoningText: turn.totalReasoning,
         outputText: turn.emittedText,
@@ -942,59 +922,36 @@ export class GeminiDesktopAdapter {
       yield { type: 'usage', usage }
     }
 
-    if (finishedReason === 'error') {
-      const msg = errorMessage ?? 'Gemini Desktop error'
-      yield {
-        type: 'finish',
-        reason: {
-          kind: 'error',
-          failure: { message: msg, code: classifyGeminiFailureCode(msg) },
-        },
-      }
+    if (isErrorTermination(finishedReason)) {
+      yield buildFinishChunk(finishedReason, { message: errorMessage })
       return
     }
 
-      if (finishedReason === 'aborted' || options.signal?.aborted) {
-        const abortReplayState = (turn.deliveredToGemini && turn.activeChatId)
-          ? buildReplayEnvelope(turn.activeChatId, turn.syncedCount)
-          : undefined
-        yield {
-          ...ABORTED_FINISH_CHUNK,
-          ...(abortReplayState ? { replayState: abortReplayState } : {}),
-        }
-        return
-      }
+    if (isAbortedTermination(finishedReason) || options.signal?.aborted) {
+      const abortReplayState = (turn.deliveredToGemini && turn.activeChatId)
+        ? buildReplayEnvelope(turn.activeChatId, turn.syncedCount, replayCtx())
+        : undefined
+      const abortReason: TurnTerminationReason = isAbortedTermination(finishedReason)
+        ? finishedReason
+        : 'aborted'
+      yield buildFinishChunk(abortReason, { replayState: abortReplayState })
+      return
+    }
 
-    const steerUnacknowledged = turn.pendingSteerFromIndex !== null && !finalStepEmittedText.trim()
-    let replayState: { response: GeminiReplayState } | undefined
-    if (steerUnacknowledged) {
-      const unackSynced = turn.pendingSteerFromIndex!
-      const unackAnchor = unackSynced > 0
-        ? computeLastSyncedAnchor(options.messages.slice(0, unackSynced))
-        : undefined
-      replayState = turn.activeChatId
-        ? buildReplayEnvelope(turn.activeChatId, unackSynced, unackAnchor)
-        : undefined
-    } else {
+    const { replayState, steerAcknowledged } = resolveFinalReplayState({
+      chatId: turn.activeChatId,
+      messages: options.messages,
+      pendingSteerFromIndex: turn.pendingSteerFromIndex,
+      finalStepEmittedText,
+      ctx: replayCtx(),
+    })
+    if (steerAcknowledged) {
       turn.pendingSteerFromIndex = null
-      const finalAssistantAnchor = finalStepEmittedText.trim()
-        ? computeMessageAnchor({
-          role: 'assistant',
-          content: [{ type: 'text', text: finalStepEmittedText }],
-        })
-        : currentLastAnchor
-      replayState = turn.activeChatId
-        ? buildReplayEnvelope(turn.activeChatId, options.messages.length + 1, finalAssistantAnchor)
-        : undefined
     }
     if (sid && replayState) {
       this.syncStore.setSessionSync(sid, replayState.response)
     }
 
-    yield {
-      type: 'finish',
-      reason: { kind: 'stop' },
-      ...(replayState ? { replayState } : {}),
-    }
+    yield buildFinishChunk('stop', { replayState })
   }
 }

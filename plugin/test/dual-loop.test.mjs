@@ -136,7 +136,12 @@ test('L1: daemon stream ending without done emits TRANSPORT error; teardown duri
 })
 
 test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn while accepting current turn', async () => {
-  const registry = new TurnBridgeRegistry()
+  const warns = []
+  const debugs = []
+  const registry = new TurnBridgeRegistry({
+    warn: msg => warns.push(msg),
+    debug: msg => debugs.push(msg),
+  })
   const sentPrompts = []
   let turnSeq = 0
   const daemon = createMockDaemon({
@@ -197,6 +202,16 @@ test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn whil
   const staleRes = await registry.dispatchMcpToolCall('sess_l2', 'bash', { command: 'rm -rf /tmp/x' }, undefined, oldNonce)
   assert.equal(staleRes.isError, true)
   assert.match(staleRes.content[0].text, /Stale turn token/)
+  assert.match(staleRes.content[0].text, new RegExp(`expected _dsh_turn="${newNonce}"`))
+  assert.equal(warns.length, 1, 'first nonce mismatch in a turn should log warn')
+  assert.equal(debugs.length, 0)
+
+  // Second stale call in the same turn logs debug instead of flooding warn.
+  const staleRes2 = await registry.dispatchMcpToolCall('sess_l2', 'read', { file_path: 'b.ts' }, undefined, oldNonce)
+  assert.equal(staleRes2.isError, true)
+  assert.match(staleRes2.content[0].text, new RegExp(`expected _dsh_turn="${newNonce}"`))
+  assert.equal(warns.length, 1)
+  assert.equal(debugs.length, 1)
 
   // Turn 2 finishes normally without ever yielding the stale tool call.
   const step2Chunks = await step2
@@ -513,20 +528,27 @@ test('L9: compaction idle watchdog times out stalled stream with TIMEOUT and sto
     { streamIdleTimeoutMs: 60 },
   )
 
-  const chunks = await drain(adapter, {
-    provider: 'gemini-desktop',
-    model: 'Carbon',
-    sessionId: 'sess_l9',
-    purpose: 'compaction',
-    messages: [
-      { role: 'user', content: 'hi' },
-      {
-        role: 'assistant',
-        content: 'hello',
-        source: { replayState: { response: { geminiChatId: 'chat_l9', syncedCount: 2, sessionId: 'sess_l9' } } },
-      },
-    ],
-  })
+  // Production idle watchdog calls `.unref()` so it never pins process exit; keep event loop alive in unit test.
+  const keepAlive = setTimeout(() => {}, 2_000)
+  let chunks
+  try {
+    chunks = await drain(adapter, {
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      sessionId: 'sess_l9',
+      purpose: 'compaction',
+      messages: [
+        { role: 'user', content: 'hi' },
+        {
+          role: 'assistant',
+          content: 'hello',
+          source: { replayState: { response: { geminiChatId: 'chat_l9', syncedCount: 2, sessionId: 'sess_l9' } } },
+        },
+      ],
+    })
+  } finally {
+    clearTimeout(keepAlive)
+  }
 
   const finish = chunks.at(-1)
   assert.equal(finish.reason.kind, 'error')

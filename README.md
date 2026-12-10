@@ -70,7 +70,7 @@ sequenceDiagram
     M-->>P: XPC 反向端点流
     P-->>D: 增量输出
     opt Gemini 调用 DSH 工具
-      G->>P: MCP 调用（_dsh_sid）
+      G->>P: MCP 调用（_dsh_sid / _dsh_turn）
       P->>D: yield tool-call
       D->>D: 审批、执行
       D->>P: tool-result
@@ -116,7 +116,9 @@ flowchart TD
 
 这些限制来自底层驱动的是 Gemini 桌面客户端的 UI，而不是无状态 HTTP API。
 
-- **上下文压缩不做实际压缩**：Gemini 桌面版在云端管理对话上下文，不支持原地压缩。DSH 触发 `/compact` 或自动压缩（`purpose: 'compaction'`）时，插件不唤起 Gemini，直接在本地返回一个占位摘要完成检查点；之后继续使用原来的 Gemini 对话。
+- **上下文压缩区分忙闲路径**：Gemini 桌面版在云端管理对话上下文，不支持原地截断。会话空闲或溢出恢复触发压缩（`purpose: 'compaction'`）时，插件会在原 Gemini 对话内请求生成结构化检查点摘要并重锚；若压缩触发于某轮对话进行中（会话互斥锁被占用），为避免死锁，插件会自动降级为本地结构化摘要，之后继续复用原 Gemini 对话。
+- **中途切换模型会立即中断当前步**：与普通无状态 API 提供方“下一 step 生效”不同，会话内切换模型或提供方（`model/selection`）时会立即中止当前正在流式或等待工具的 Gemini turn，使新模型立即生效并避免与切换触发的压缩争锁。
+- **daemon 重启瞬间的流式请求不做 N-API 层自动重发**：`send_turn` 非幂等，N-API 层仅对健康检查、模型列表、停止等幂等控制接口自动重试；若恰好撞上 daemon 重启，流会以 `TRANSPORT` 失败并交由 DSH 上层重试策略接管。
 - **Token 用量是本地估算**：Gemini 桌面版不显示服务端计费的 token 数。插件用 [ai-tokenizer](https://github.com/coder/ai-tokenizer)（Gemini 3 Pro 校准系数）估算每轮的输入、缓存复用、推理和输出 token，上报给 DSH 的 `usage` 通道和控制面板。
 - **工具循环由 Gemini 驱动**：对接普通 API 模型时，DSH 自己循环 `LLM → tool-call → tool-result → LLM`。这里多步工具循环在 Gemini 云端的任务模式里进行，本地工具通过 MCP 桥回调 DSH 执行。
   - Gemini 云端对单次 MCP 调用有约 20 秒超时。MCP 桥会把 `wait_agent`、带 `wait: true` 的 `job_output`，以及能自动转后台的前台 `bash` 的等待上限压到 15 秒以内（`wait_agent` 最少 10 秒），超时后转后台，或由模型再次调用来取结果。

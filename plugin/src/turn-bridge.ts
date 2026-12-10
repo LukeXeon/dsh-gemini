@@ -250,6 +250,8 @@ export class ActiveTurnController {
   private unpark: (() => void) | undefined
   private leaveSession: (() => void) | undefined
   private concurrencyLease: { release: () => void } | undefined
+  private onDispose: (() => void) | undefined
+  private warnedNonceMismatch = false
 
   readonly awaitingResults = new Map<string, PendingToolCall>()
   readonly pressedCards = new Set<string>()
@@ -277,6 +279,7 @@ export class ActiveTurnController {
     concurrencyLease?: { release: () => void },
     requestedModel?: string,
     turnNonce?: string,
+    private readonly logger?: { warn(message: string): void; debug?(message: string): void },
   ) {
     this.activeChatId = initialChatId
     this.concurrencyLease = concurrencyLease
@@ -305,6 +308,38 @@ export class ActiveTurnController {
     const fn = this.leaveSession
     this.leaveSession = undefined
     return fn
+  }
+
+  attachOnDispose(fn: (() => void) | undefined): void {
+    this.onDispose = fn
+  }
+
+  detachOnDispose(): (() => void) | undefined {
+    const fn = this.onDispose
+    this.onDispose = undefined
+    return fn
+  }
+
+  reportNonceMismatch(
+    actualNonce: string,
+    toolName: string,
+    logger?: { warn(message: string): void; debug?(message: string): void },
+  ): McpToolResult {
+    const log = logger ?? this.logger
+    const msg = `dsh-gemini rejected stale _dsh_turn="${actualNonce}" (expected "${this.turnNonce}") for session ${this.sessionId} tool ${toolName}`
+    if (!this.warnedNonceMismatch) {
+      this.warnedNonceMismatch = true
+      log?.warn(msg)
+    } else {
+      log?.debug?.(msg)
+    }
+    return {
+      content: [{
+        type: 'text',
+        text: `Stale turn token (_dsh_turn="${actualNonce}"); expected _dsh_turn="${this.turnNonce}". Copy it verbatim from the NEWEST [DSH sid=… turn=…] header and retry this call.`,
+      }],
+      isError: true,
+    }
   }
 
   get isParked(): boolean {
@@ -365,6 +400,7 @@ export class ActiveTurnController {
         if (sawDone) {
           this.push({ kind: 'sse-end' })
         } else if (!sawError) {
+          this.logger?.warn(`dsh-gemini daemon stream for session ${this.sessionId} ended without done event`)
           this.push({
             kind: 'sse-error',
             message: 'Gemini daemon stream ended unexpectedly without done',
@@ -590,6 +626,9 @@ export class ActiveTurnController {
     const leave = this.leaveSession
     this.leaveSession = undefined
     leave?.()
+    const disposeHook = this.onDispose
+    this.onDispose = undefined
+    disposeHook?.()
     this.sseAbort.abort()
     const cancelResult: McpToolResult = {
       content: [{ type: 'text', text: 'Tool call cancelled because the DSH turn ended' }],
@@ -699,6 +738,10 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
   private readonly abortedSessions = new Set<string>()
   private readonly settlingAborts = new Map<string, Promise<string | undefined>>()
 
+  constructor(
+    private readonly logger?: { warn(message: string): void; debug?(message: string): void },
+  ) {}
+
   get activeTurnCount(): number {
     return this.turns.size
   }
@@ -804,13 +847,12 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
       const exact = this.turns.get(sid)
       if (!exact) return undefined
       if (turnNonce && exact.turnNonce && turnNonce !== exact.turnNonce) {
-        return Promise.resolve({
-          content: [{
-            type: 'text',
-            text: `Stale turn token (_dsh_turn="${turnNonce}") does not match active turn; call ignored.`,
-          }],
-          isError: true,
-        })
+        return Promise.resolve(exact.reportNonceMismatch(turnNonce, toolName, this.logger))
+      }
+      if (!turnNonce && exact.turnNonce) {
+        this.logger?.debug?.(
+          `dsh-gemini MCP call ${toolName} for session ${sid} omitted _dsh_turn (active="${exact.turnNonce}")`,
+        )
       }
       return exact.enqueueToolCall(toolName, args, signal)
     }
@@ -819,13 +861,12 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
       if (!entry) return undefined
       const [soleSid, soleTurn] = entry
       if (turnNonce && soleTurn.turnNonce && turnNonce !== soleTurn.turnNonce) {
-        return Promise.resolve({
-          content: [{
-            type: 'text',
-            text: `Stale turn token (_dsh_turn="${turnNonce}") does not match active turn; call ignored.`,
-          }],
-          isError: true,
-        })
+        return Promise.resolve(soleTurn.reportNonceMismatch(turnNonce, toolName, this.logger))
+      }
+      if (!turnNonce && soleTurn.turnNonce) {
+        this.logger?.debug?.(
+          `dsh-gemini MCP call ${toolName} for sole active session ${soleSid} omitted _dsh_turn (active="${soleTurn.turnNonce}")`,
+        )
       }
       if (isToolAllowedForTurn && !isToolAllowedForTurn(soleSid, toolName)) {
         return Promise.resolve({

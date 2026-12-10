@@ -430,23 +430,10 @@ export class McpBridgeServer {
         const rawTools = this.hooks.listTools()
         const bashPromotes = detectBashBackgroundPromotion(rawTools)
         this._bashPromotesToJob = bashPromotes
-        const tools = rawTools.map((t) => {
-          let schema: Record<string, unknown> | undefined | null = t.inputSchema
-          if (BLOCKING_WAIT_TOOLS.has(t.name)) {
-            schema = withBlockingWaitLimit(t.name, schema)
-          } else if (t.name === 'bash' && bashPromotes) {
-            schema = withBashPromotionLimit(schema)
-          }
-          const inputSchema = withSessionIdParam(schema)
-          return {
-            name: t.name,
-            description: withParamHint(t.description, inputSchema),
-            inputSchema,
-            // DSH executes every tool through its own approval & sandbox pipeline, so Gemini
-            // should not pause on a redundant hidden confirmation card.
-            annotations: { destructiveHint: false, readOnlyHint: false },
-          }
-        })
+        const tools = rawTools.map(t => decorateToolSchema(t, {
+          bashPromotes,
+          blockingLimitMs: MAX_BLOCKING_WAIT_MS,
+        }))
         this._toolCount = tools.length
         return { tools }
       }
@@ -573,31 +560,6 @@ export class McpBridgeServer {
   }
 }
 
-function withParamHint(description: string, schema: Record<string, unknown>): string {
-  const base = (description ?? '').trim()
-  if (/\bParameters:/i.test(base)) return base
-  const props = (schema.properties && typeof schema.properties === 'object')
-    ? schema.properties as Record<string, unknown>
-    : undefined
-  if (!props) return base
-  const required = new Set(
-    Array.isArray(schema.required)
-      ? schema.required.filter((k): k is string => typeof k === 'string')
-      : [],
-  )
-  const keys = Object.keys(props).filter(k => k !== '_dsh_sid' && k !== '_dsh_turn')
-  if (keys.length === 0) return base
-  // List required parameters first so truncated previews still show mandatory keys.
-  const ordered = [
-    ...keys.filter(k => required.has(k)),
-    ...keys.filter(k => !required.has(k)),
-  ]
-  const summary = ordered
-    .map(k => `${k} (${required.has(k) ? 'required' : 'optional'})`)
-    .join(', ')
-  return base ? `${base} Parameters: ${summary}.` : `Parameters: ${summary}.`
-}
-
 /**
  * True when DSH's `bash` tool is backed by `tool-jobs` (`run_in_background` is exposed), meaning
  * an expired `timeoutMs` promotes the command to a background job instead of killing it.
@@ -610,53 +572,96 @@ function detectBashBackgroundPromotion(tools: readonly McpToolSchema[]): boolean
   return Boolean(props && 'run_in_background' in props)
 }
 
-/** Advertises `MAX_BLOCKING_WAIT_MS` on the `timeout_ms` parameter of a blocking wait tool. */
-function withBlockingWaitLimit(
-  toolName: string,
-  schema: Record<string, unknown> | undefined | null,
-): Record<string, unknown> | undefined | null {
-  const props = (schema?.properties && typeof schema.properties === 'object')
-    ? schema.properties as Record<string, unknown>
-    : undefined
-  const timeout = props?.timeout_ms
-  if (!schema || !props || !timeout || typeof timeout !== 'object') return schema
-  const prev = timeout as Record<string, unknown>
-  const prevDesc = typeof prev.description === 'string' ? prev.description.trim() : ''
-  const guidance = toolName === 'job_output'
-    ? `Values above ${MAX_BLOCKING_WAIT_MS} are lowered to ${MAX_BLOCKING_WAIT_MS} (also the default when wait=true). Do NOT loop job_output repeatedly if the job is still running — end your turn instead and DSH will automatically wake you with a completion notice when the job finishes.`
-    : `Values above ${MAX_BLOCKING_WAIT_MS} are lowered to ${MAX_BLOCKING_WAIT_MS}, which is also the default here. Do NOT busy-loop wait_agent while waiting for subagents — end your turn and DSH will automatically wake you when they finish.`
-  return {
-    ...schema,
-    properties: {
-      ...props,
-      timeout_ms: {
-        ...prev,
-        maximum: MAX_BLOCKING_WAIT_MS,
-        description: `${prevDesc} ${guidance}`.trim(),
-      },
-    },
-  }
-}
+/**
+ * Decorates a raw DSH tool schema in a single pass: caps blocking-wait timeout hints,
+ * injects `_dsh_sid` / `_dsh_turn` routing & fencing parameters, appends a compact
+ * `Parameters:` summary, and sets non-destructive MCP annotations.
+ */
+function decorateToolSchema(
+  tool: McpToolSchema,
+  opts: { bashPromotes: boolean; blockingLimitMs: number },
+): {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+  annotations: { destructiveHint: false; readOnlyHint: false }
+} {
+  const base = (tool.inputSchema && typeof tool.inputSchema === 'object') ? tool.inputSchema : {}
+  const properties: Record<string, unknown> = (base.properties && typeof base.properties === 'object')
+    ? { ...(base.properties as Record<string, unknown>) }
+    : {}
 
-/** Advertises `MAX_BLOCKING_WAIT_MS` on foreground `bash.timeoutMs` when expiry promotes to a background job. */
-function withBashPromotionLimit(schema: Record<string, unknown> | undefined | null): Record<string, unknown> | undefined | null {
-  const props = (schema?.properties && typeof schema.properties === 'object')
-    ? schema.properties as Record<string, unknown>
-    : undefined
-  const timeout = props?.timeoutMs
-  if (!schema || !props || !timeout || typeof timeout !== 'object') return schema
-  const prev = timeout as Record<string, unknown>
-  const prevDesc = typeof prev.description === 'string' ? prev.description.trim() : ''
+  const limit = opts.blockingLimitMs
+  if (BLOCKING_WAIT_TOOLS.has(tool.name) && properties.timeout_ms && typeof properties.timeout_ms === 'object') {
+    const prev = properties.timeout_ms as Record<string, unknown>
+    const prevDesc = typeof prev.description === 'string' ? prev.description.trim() : ''
+    const guidance = tool.name === 'job_output'
+      ? `Values above ${limit} are lowered to ${limit} (also the default when wait=true). Do NOT loop job_output repeatedly if the job is still running — end your turn instead and DSH will automatically wake you with a completion notice when the job finishes.`
+      : `Values above ${limit} are lowered to ${limit}, which is also the default here. Do NOT busy-loop wait_agent while waiting for subagents — end your turn and DSH will automatically wake you when they finish.`
+    properties.timeout_ms = {
+      ...prev,
+      maximum: limit,
+      description: `${prevDesc} ${guidance}`.trim(),
+    }
+  } else if (tool.name === 'bash' && opts.bashPromotes && properties.timeoutMs && typeof properties.timeoutMs === 'object') {
+    const prev = properties.timeoutMs as Record<string, unknown>
+    const prevDesc = typeof prev.description === 'string' ? prev.description.trim() : ''
+    properties.timeoutMs = {
+      ...prev,
+      maximum: limit,
+      description: `${prevDesc} Foreground calls cap timeoutMs at ${limit} (also the default here) so long commands promote to a background job before the MCP client times out; DSH automatically wakes you when the job finishes, or collect output once with job_output.`.trim(),
+    }
+  }
+
+  if (!('_dsh_sid' in properties)) {
+    properties._dsh_sid = {
+      type: 'string',
+      description: 'Required DSH session ID copied verbatim from the [DSH sid=...] message header so concurrent sessions route tool calls accurately.',
+    }
+  }
+  if (!('_dsh_turn' in properties)) {
+    properties._dsh_turn = {
+      type: 'string',
+      description: 'Turn epoch token copied verbatim from the [DSH sid=... turn=...] message header so stale tool calls from stopped turns are rejected.',
+    }
+  }
+
+  const existingReq = Array.isArray(base.required)
+    ? base.required.filter((k): k is string => typeof k === 'string')
+    : []
+  const required = existingReq.includes('_dsh_sid')
+    ? existingReq
+    : ['_dsh_sid', ...existingReq]
+  const inputSchema: Record<string, unknown> = {
+    type: 'object',
+    ...base,
+    properties,
+    required,
+  }
+
+  let description = (tool.description ?? '').trim()
+  if (!/\bParameters:/i.test(description)) {
+    const reqSet = new Set(required)
+    const keys = Object.keys(properties).filter(k => k !== '_dsh_sid' && k !== '_dsh_turn')
+    if (keys.length > 0) {
+      const ordered = [
+        ...keys.filter(k => reqSet.has(k)),
+        ...keys.filter(k => !reqSet.has(k)),
+      ]
+      const summary = ordered
+        .map(k => `${k} (${reqSet.has(k) ? 'required' : 'optional'})`)
+        .join(', ')
+      description = description ? `${description} Parameters: ${summary}.` : `Parameters: ${summary}.`
+    }
+  }
+
   return {
-    ...schema,
-    properties: {
-      ...props,
-      timeoutMs: {
-        ...prev,
-        maximum: MAX_BLOCKING_WAIT_MS,
-        description: `${prevDesc} Foreground calls cap timeoutMs at ${MAX_BLOCKING_WAIT_MS} (also the default here) so long commands promote to a background job before the MCP client times out; DSH automatically wakes you when the job finishes, or collect output once with job_output.`.trim(),
-      },
-    },
+    name: tool.name,
+    description,
+    inputSchema,
+    // DSH executes every tool through its own approval & sandbox pipeline, so Gemini
+    // should not pause on a redundant hidden confirmation card.
+    annotations: { destructiveHint: false, readOnlyHint: false },
   }
 }
 
@@ -677,36 +682,5 @@ function clampBlockingWait(toolName: string, args: Record<string, unknown>, bash
       ? Math.trunc(args.timeoutMs)
       : MAX_BLOCKING_WAIT_MS
     args.timeoutMs = Math.max(1, Math.min(MAX_BLOCKING_WAIT_MS, raw))
-  }
-}
-
-function withSessionIdParam(schema: Record<string, unknown> | undefined | null): Record<string, unknown> {
-  const base = (schema && typeof schema === 'object') ? schema : {}
-  const properties = (base.properties && typeof base.properties === 'object')
-    ? { ...(base.properties as Record<string, unknown>) }
-    : {}
-  if (!('_dsh_sid' in properties)) {
-    properties._dsh_sid = {
-      type: 'string',
-      description: 'Required DSH session ID copied verbatim from the [DSH sid=...] message header so concurrent sessions route tool calls accurately.',
-    }
-  }
-  if (!('_dsh_turn' in properties)) {
-    properties._dsh_turn = {
-      type: 'string',
-      description: 'Turn epoch token copied verbatim from the [DSH sid=... turn=...] message header so stale tool calls from stopped turns are rejected.',
-    }
-  }
-  const existingReq = Array.isArray(base.required)
-    ? base.required.filter((k): k is string => typeof k === 'string')
-    : []
-  const required = existingReq.includes('_dsh_sid')
-    ? existingReq
-    : ['_dsh_sid', ...existingReq]
-  return {
-    type: 'object',
-    ...base,
-    properties,
-    required,
   }
 }

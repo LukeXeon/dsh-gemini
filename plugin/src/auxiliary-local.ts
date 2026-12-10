@@ -3,14 +3,14 @@ import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk } from 
 import type { DaemonClient } from './daemon-client.js'
 import {
   FAKE_COMPACTION_SUMMARY,
-  classifyGeminiFailureCode,
   computeMarkdownDelta,
   findLastReplayState,
   isMissingChatError,
 } from './adapter-prompt.js'
+import { ABORTED_FINISH_CHUNK, finishError, usageOfStep } from './adapter-failure.js'
 import type { SessionSyncStore } from './session-sync.js'
 import type { SessionTitleTracker } from './title-tracker.js'
-import { estimateTurnUsage, type TokenUsageTracker } from './tokenizer.js'
+import type { TokenUsageTracker } from './tokenizer.js'
 import {
   allocateClientTurnId,
   type SessionTurnQueue,
@@ -253,13 +253,7 @@ export async function* emitStaticTextResponse(
   signal?: AbortSignal,
 ): AsyncIterable<StreamChunk> {
   if (signal?.aborted) {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
   yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -280,6 +274,7 @@ export interface CompactionStreamDeps {
   onTurnComplete?: () => void
   isSessionBusy?: (sid: string) => boolean
   streamIdleTimeoutMs?: number
+  logger?: { debug?(message: string): void }
 }
 
 /**
@@ -295,13 +290,7 @@ export async function* runCompactionStream(
   deps: CompactionStreamDeps,
 ): AsyncIterable<StreamChunk> {
   if (options.signal?.aborted) {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
 
@@ -322,7 +311,12 @@ export async function* runCompactionStream(
   }
 
   const queueKey = `session:${compactSid ?? boundChatId}`
-  if ((compactSid && deps.isSessionBusy?.(compactSid)) || deps.sessionQueue.isLocked(queueKey)) {
+  const sessionBusy = Boolean(compactSid && deps.isSessionBusy?.(compactSid))
+  const queueLocked = deps.sessionQueue.isLocked(queueKey)
+  if (sessionBusy || queueLocked) {
+    deps.logger?.debug?.(
+      `dsh-gemini compaction falling back to local summary for session ${compactSid ?? boundChatId} (reason=${sessionBusy ? 'busy' : 'locked'})`,
+    )
     const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
     yield* emitStaticTextResponse(localSummary, options.signal)
     return
@@ -330,31 +324,22 @@ export async function* runCompactionStream(
 
   const releaseSession = await deps.sessionQueue.acquireWithDeadline(queueKey, 1_500, options.signal)
   if (releaseSession === 'busy') {
+    deps.logger?.debug?.(
+      `dsh-gemini compaction falling back to local summary for session ${compactSid ?? boundChatId} (reason=deadline)`,
+    )
     const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
     yield* emitStaticTextResponse(localSummary, options.signal)
     return
   }
   if (releaseSession === 'aborted') {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
 
   const lease = await deps.concurrencyGate.acquire(options.signal)
   if (lease === 'aborted') {
     releaseSession()
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
 
@@ -466,16 +451,7 @@ export async function* runCompactionStream(
     if (blockOpened) {
       yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedSummary } }
     }
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'error',
-        failure: {
-          message: 'Gemini Desktop compaction timed out waiting for response',
-          code: 'TIMEOUT',
-        },
-      },
-    }
+    yield finishError('Gemini Desktop compaction timed out waiting for response', 'TIMEOUT')
     return
   }
 
@@ -483,13 +459,7 @@ export async function* runCompactionStream(
     if (blockOpened) {
       yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedSummary } }
     }
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
 
@@ -506,12 +476,10 @@ export async function* runCompactionStream(
   }
 
   yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedSummary } }
-  const usage = estimateTurnUsage({
-    messages: [{ role: 'user', content: prompt }],
-    syncedCount: 0,
-    reasoningText: '',
-    outputText: emittedSummary,
-  })
+  const usage = usageOfStep(
+    { messages: [{ role: 'user', content: prompt }] },
+    { syncedCount: 0, reasoningText: '', outputText: emittedSummary },
+  )
   deps.tokenTracker?.record(usage, {
     model: model ?? (deps.lastKnownModel ?? undefined),
     sessionId: compactSid,
@@ -542,13 +510,7 @@ export async function* runEphemeralAuxiliaryStream(
   deps: EphemeralAuxiliaryDeps,
 ): AsyncIterable<StreamChunk> {
   if (options.signal?.aborted) {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
 
@@ -556,26 +518,14 @@ export async function* runEphemeralAuxiliaryStream(
     ? await deps.auxConcurrencyGate.acquire(options.signal)
     : undefined
   if (auxLease === 'aborted') {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
 
   const lease = await deps.concurrencyGate.acquire(options.signal)
   if (lease === 'aborted') {
     auxLease?.release()
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
 
@@ -686,61 +636,32 @@ export async function* runEphemeralAuxiliaryStream(
   }
 
   if (timedOut) {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'error',
-        failure: {
-          message: errorMessage ?? 'Gemini Desktop auxiliary request timed out waiting for response',
-          code: 'TIMEOUT',
-        },
-      },
-    }
+    yield finishError(
+      errorMessage ?? 'Gemini Desktop auxiliary request timed out waiting for response',
+      'TIMEOUT',
+    )
     return
   }
 
   if (aborted || options.signal?.aborted) {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Aborted by user', code: 'ABORTED' },
-      },
-    }
+    yield ABORTED_FINISH_CHUNK
     return
   }
 
   if (errorMessage) {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'error',
-        failure: { message: errorMessage, code: classifyGeminiFailureCode(errorMessage) },
-      },
-    }
+    yield finishError(errorMessage)
     return
   }
 
   if (!emittedText.trim()) {
-    yield {
-      type: 'finish',
-      reason: {
-        kind: 'error',
-        failure: {
-          message: 'Gemini Desktop returned an empty response',
-          code: 'EMPTY_RESPONSE',
-        },
-      },
-    }
+    yield finishError('Gemini Desktop returned an empty response', 'EMPTY_RESPONSE')
     return
   }
 
-  const usage = estimateTurnUsage({
-    messages: [{ role: 'user', content: prompt }],
-    syncedCount: 0,
-    reasoningText: '',
-    outputText: emittedText,
-  })
+  const usage = usageOfStep(
+    { messages: [{ role: 'user', content: prompt }] },
+    { syncedCount: 0, reasoningText: '', outputText: emittedText },
+  )
   deps.tokenTracker?.record(usage, {
     model: model ?? (deps.lastKnownModel ?? undefined),
     sessionId: options.sessionId ? String(options.sessionId) : undefined,

@@ -467,14 +467,19 @@ test('P2-3: idle watchdog times out a stalled stream, stops the daemon turn, and
     { streamIdleTimeoutMs: 60 },
   )
 
+  const keepAlive = setTimeout(() => {}, 2_000)
   const chunks = []
-  for await (const ch of adapter.stream({
-    provider: 'gemini-desktop',
-    model: 'Carbon',
-    sessionId: 'sess_stall',
-    messages: [{ role: 'user', content: 'stall forever' }],
-  })) {
-    chunks.push(ch)
+  try {
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      sessionId: 'sess_stall',
+      messages: [{ role: 'user', content: 'stall forever' }],
+    })) {
+      chunks.push(ch)
+    }
+  } finally {
+    clearTimeout(keepAlive)
   }
 
   const finish = chunks.at(-1)

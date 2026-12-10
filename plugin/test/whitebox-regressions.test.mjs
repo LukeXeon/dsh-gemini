@@ -199,12 +199,18 @@ test('P0-2: runEphemeralAuxiliaryStream emits TIMEOUT error when idle timeout cl
       { streamIdleTimeoutMs: 40 },
     )
 
-    const chunks = await drainStream(adapter, {
-      provider: 'gemini-desktop',
-      model: 'Gemini 3.1 Pro',
-      purpose: 'title',
-      messages: [{ role: 'user', content: 'summarize title' }],
-    })
+    const keepAlive = setTimeout(() => {}, 2_000)
+    let chunks
+    try {
+      chunks = await drainStream(adapter, {
+        provider: 'gemini-desktop',
+        model: 'Gemini 3.1 Pro',
+        purpose: 'title',
+        messages: [{ role: 'user', content: 'summarize title' }],
+      })
+    } finally {
+      clearTimeout(keepAlive)
+    }
     const finish = chunks.at(-1)
     assert.equal(finish.type, 'finish', sc.name)
     assert.equal(finish.reason.kind, 'error', sc.name)
