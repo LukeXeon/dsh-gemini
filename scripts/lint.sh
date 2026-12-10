@@ -15,7 +15,7 @@ over_limit=0
 while IFS= read -r rel; do
   [[ -z "$rel" ]] && continue
   case "$rel" in
-    target/*|*/target/*|node_modules/*|*/node_modules/*|plugin/dist/*|crates/daemon/gen/*)
+    target/*|*/target/*|node_modules/*|*/node_modules/*|plugin/dist/*|crates/daemon/web/dist/*|crates/daemon/gen/*)
       continue
       ;;
   esac
@@ -44,6 +44,7 @@ echo "[lint] 2/4 Rust (cargo fmt --check + clippy)..."
 
 echo "[lint] 3/4 TypeScript / JavaScript (oxlint + tsc)..."
 (cd "$ROOT/plugin" && pnpm lint)
+(cd "$ROOT/crates/daemon/web" && pnpm lint)
 
 echo "[lint] 4/4 Shell scripts (bash -n)..."
 for sh in "$ROOT"/scripts/*.sh; do

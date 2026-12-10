@@ -346,6 +346,7 @@ pub struct ChatPane {
     pub code_mode_on: bool,
     pub temporary_chat: bool,
     pub exit_temporary_chat_btn: Option<El>,
+    pub composer_attachments: usize,
 }
 
 /// Walk a (pruned) window tree and collect the chat pane controls.
@@ -368,6 +369,7 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
         code_mode_on: false,
         temporary_chat: false,
         exit_temporary_chat_btn: None,
+        composer_attachments: 0,
     };
     window.walk(
         &mut |t, _| {
@@ -403,6 +405,9 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
             if p.input.is_none() && sel.is_input(n) {
                 p.input = Some(t.el.clone());
                 p.input_value = n.value.clone();
+            }
+            if sel.is_composer_attachment_remove(n) {
+                p.composer_attachments += 1;
             }
             if p.transcript_table.is_none()
                 && n.role == "AXTable"

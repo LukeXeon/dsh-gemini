@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
+use objc2::AnyThread;
+use objc2_app_kit::{NSImage, NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
 use objc2_foundation::{NSArray, NSData, NSString};
 
 use super::app;
@@ -402,9 +403,38 @@ impl Driver {
         by_title
     }
 
-    /// Best-effort: paste local image files into Gemini's composer via NSPasteboard + Edit->Paste
-    /// (falling back to targeted `CGEventPostToPid` Cmd+V when the menu item is unavailable),
-    /// restoring the user's previous clipboard contents afterwards.
+    fn composer_attachment_count(&self) -> usize {
+        self.pane().map(|p| p.composer_attachments).unwrap_or(0)
+    }
+
+    fn write_image_to_pasteboard(pb: &NSPasteboard, path: &Path, bytes: &[u8]) -> isize {
+        let uti = image_uti(path);
+        let ns_data = NSData::with_bytes(bytes);
+        let item = NSPasteboardItem::new();
+
+        // Gemini.app's `ChatInputViewModel.addPastedImages` decodes `[NSImage]` from the pasteboard
+        // and explicitly drops any pasted image lacking TIFF data ("dropping pasted image without TIFF data").
+        // Always include canonical `public.tiff` alongside the original raster UTI (`public.png`/`public.jpeg`).
+        if let Some(ns_img) = NSImage::initWithData(NSImage::alloc(), &ns_data) {
+            if let Some(tiff_data) = ns_img.TIFFRepresentation() {
+                let tiff_type = NSString::from_str("public.tiff");
+                let _ = item.setData_forType(&tiff_data, &tiff_type);
+            }
+        }
+        let ns_type = NSString::from_str(uti);
+        let _ = item.setData_forType(&ns_data, &ns_type);
+
+        pb.clearContents();
+        let writers: [objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>; 1] =
+            [ProtocolObject::from_retained(item)];
+        let arr = NSArray::from_retained_slice(&writers);
+        let _ = pb.writeObjects(&arr);
+        pb.changeCount()
+    }
+
+    /// Paste local image files into Gemini's composer via `NSPasteboard` (with TIFF + raster data)
+    /// and a 3-tier verified delivery ladder, confirming each attachment chip mounts in the composer
+    /// before restoring the user's previous clipboard contents and foreground window focus.
     pub(super) fn paste_images(&self, input: &El, images: &[PathBuf], cancel: Option<&AtomicBool>) {
         if images.is_empty() {
             return;
@@ -419,7 +449,6 @@ impl Driver {
         cancel: Option<&AtomicBool>,
     ) {
         let focus = app::FocusPreserver::capture_guarded();
-        let paste_item = self.find_paste_menu_item();
         let pb = NSPasteboard::generalPasteboard();
         // Snapshot current pasteboard items so we can restore them afterwards if untouched by user.
         let backup: Vec<Vec<(String, Vec<u8>)>> = pb
@@ -440,7 +469,16 @@ impl Driver {
             })
             .unwrap_or_default();
 
+        let gpid = self.pid.or_else(app::pid);
+        let main_win = self.main_window();
+        let main_wid = main_win.as_ref().and_then(El::window_id);
         let mut expected_change_count = pb.changeCount();
+        let mut used_activation = false;
+
+        // Hold `menu_guard` across the paste sequence so async `WorkspaceFocusObserver` callbacks do
+        // not yank focus between `AXFocused = true` and `Edit->Paste` / `Cmd+V`.
+        let menu_guard = app::begin_menu_interaction();
+
         for path in images {
             if cancel.map(|c| c.load(Ordering::Acquire)).unwrap_or(false) {
                 break;
@@ -449,44 +487,104 @@ impl Driver {
                 log::warn!("读取待粘贴图片失败：{}", path.display());
                 continue;
             };
-            let uti = image_uti(path);
-            pb.clearContents();
-            let ns_type = NSString::from_str(uti);
-            let ns_data = NSData::with_bytes(&bytes);
-            pb.setData_forType(Some(&ns_data), &ns_type);
-            expected_change_count = pb.changeCount();
-            // Skip redundant `AXFocused = true` when the composer already holds internal focus
-            // so AppKit/SwiftUI does not trigger an unnecessary `makeKeyAndOrderFront`.
-            if input.bool_attr("AXFocused") != Some(true) {
-                let _ = input.set_bool("AXFocused", true);
-                focus.restore_settled(Duration::from_millis(60));
-            }
-            let pasted = if let Some(ref item) = paste_item {
-                match item.press() {
-                    Ok(()) => true,
-                    Err(e) => {
-                        log::debug!(
-                            "Edit->Paste AXPress 失败（AX 错误 {e}），回退到 CGEventPostToPid Cmd+V：{}",
-                            path.display()
-                        );
-                        self.pid
-                            .or_else(app::pid)
-                            .map(|p| super::skylight::post_cmd_v_to_pid(p).is_ok())
-                            .unwrap_or(false)
+            let before_count = self.composer_attachment_count();
+            expected_change_count = Self::write_image_to_pasteboard(&pb, path, &bytes);
+
+            let wait_attached = |timeout_ms: u64| -> Option<usize> {
+                wait_for(
+                    Duration::from_millis(timeout_ms),
+                    Duration::from_millis(55),
+                    || {
+                        let cur = self.composer_attachment_count();
+                        (cur > before_count).then_some(cur)
+                    },
+                )
+            };
+
+            let focus_composer = || {
+                if let Some(ref w) = main_win {
+                    let _ = w.set_bool("AXMain", true);
+                }
+                let live_input = self.pane().ok().and_then(|p| p.input);
+                let target = live_input.as_ref().unwrap_or(input);
+                let _ = target.set_bool("AXFocused", true);
+                sleep_ms(30);
+            };
+
+            focus_composer();
+            let mut attached_after: Option<(u8, usize)> = None;
+
+            // Tier 1: Zero-activation `Edit -> Paste` AXPress when the menu item is enabled.
+            if let Some(item) = self.find_paste_menu_item() {
+                if item.bool_attr("AXEnabled") != Some(false) && item.press().is_ok() {
+                    if let Some(cnt) = wait_attached(550) {
+                        attached_after = Some((1, cnt));
                     }
                 }
-            } else {
-                self.pid
-                    .or_else(app::pid)
-                    .map(|p| super::skylight::post_cmd_v_to_pid(p).is_ok())
-                    .unwrap_or(false)
-            };
-            if !pasted {
-                log::warn!("粘贴图片到 Gemini 失败：{}", path.display());
-            } else {
-                focus.restore_settled(Duration::from_millis(75));
-                sleep_ms(275);
             }
+
+            // Tier 2: Zero-activation targeted `CGEventPostToPid` Cmd+V.
+            if attached_after.is_none() {
+                if let Some(p) = gpid {
+                    focus_composer();
+                    if super::skylight::post_cmd_v_to_pid(p).is_ok() {
+                        if let Some(cnt) = wait_attached(650) {
+                            attached_after = Some((2, cnt));
+                        }
+                    }
+                }
+            }
+
+            // Tier 3: Brief SkyLight key-window pulse on the off-screen virtual display so AppKit
+            // establishes a live `NSApp.keyWindow` responder chain for `NSTextView.paste(_:)`.
+            if attached_after.is_none() {
+                if let Some(p) = gpid {
+                    if super::skylight::activate_window_or_process(p, main_wid) {
+                        used_activation = true;
+                        sleep_ms(35);
+                    }
+                    focus_composer();
+                    let pressed_menu = self
+                        .find_paste_menu_item()
+                        .filter(|it| it.bool_attr("AXEnabled") != Some(false))
+                        .map(|it| it.press().is_ok())
+                        .unwrap_or(false);
+                    if !pressed_menu {
+                        let _ = super::skylight::post_cmd_v_to_pid(p);
+                    }
+                    if let Some(cnt) = wait_attached(1200) {
+                        attached_after = Some((3, cnt));
+                    } else if pressed_menu && super::skylight::post_cmd_v_to_pid(p).is_ok() {
+                        if let Some(cnt) = wait_attached(900) {
+                            attached_after = Some((3, cnt));
+                        }
+                    }
+                }
+            }
+
+            match attached_after {
+                Some((tier, cnt)) => {
+                    log::info!(
+                        "pasted image into Gemini composer (tier={tier}, attachments={before_count}->{cnt}): {}",
+                        path.display()
+                    );
+                    sleep_ms(120);
+                }
+                None => {
+                    log::warn!(
+                        "粘贴图片后未检测到 Gemini 附件芯片（attachments={before_count}）：{}",
+                        path.display()
+                    );
+                    sleep_ms(250);
+                }
+            }
+        }
+
+        drop(menu_guard);
+        if used_activation {
+            focus.restore_settled(Duration::from_millis(90));
+        } else {
+            focus.restore_if_stolen();
         }
 
         // Only restore previous clipboard contents if the user didn't copy something new meanwhile.
@@ -563,7 +661,7 @@ impl Driver {
             return Ok(false);
         }
         let was_zero_state = pane.mode_task.is_some() && Self::pane_has_no_transcript_rows(&pane);
-        let input = pane
+        let mut input = pane
             .input
             .ok_or_else(|| anyhow!("找不到 Gemini 的输入框"))?;
         if pane.stop.is_some() {
@@ -571,6 +669,9 @@ impl Driver {
         }
         if !images.is_empty() {
             self.paste_images(&input, images, Some(cancel));
+            if let Some(refreshed) = self.pane().ok().and_then(|p| p.input) {
+                input = refreshed;
+            }
             if cancel.load(Ordering::Acquire) {
                 let _ = input.set_str("AXValue", "");
                 return Ok(false);
@@ -746,6 +847,38 @@ mod tests {
         // Empty or truncated draft is rejected.
         assert!(!composer_text_matches("", &want));
         assert!(!composer_text_matches(&format!("{header}short"), &want));
+    }
+
+    #[test]
+    fn write_image_to_pasteboard_populates_tiff_and_raster_uti() {
+        // Minimal valid 1x1 PNG
+        let png_1x1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        objc2::rc::autoreleasepool(|_| {
+            let pb = NSPasteboard::pasteboardWithUniqueName();
+            Driver::write_image_to_pasteboard(&pb, Path::new("shot.png"), png_1x1);
+            let tiff_ty = NSString::from_str("public.tiff");
+            let png_ty = NSString::from_str("public.png");
+            let tiff_data = pb.dataForType(&tiff_ty);
+            let png_data = pb.dataForType(&png_ty);
+            assert!(
+                tiff_data.is_some_and(|d| !d.is_empty()),
+                "must write public.tiff so Gemini ChatInputViewModel.addPastedImages accepts image"
+            );
+            assert!(
+                png_data.is_some_and(|d| d.len() == png_1x1.len()),
+                "must preserve original raster UTI data"
+            );
+            pb.clearContents();
+            unsafe {
+                let _: () = objc2::msg_send![&pb, releaseGlobally];
+            }
+        });
     }
 }
 mod actions;

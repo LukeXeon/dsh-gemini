@@ -1,6 +1,7 @@
 /target/
 node_modules/
 plugin/dist/
+crates/daemon/web/dist/
 *.node
 *.log
 .DS_Store

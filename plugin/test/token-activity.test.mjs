@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TokenUsageTracker } from '../dist/tokenizer.js'
@@ -254,145 +255,127 @@ test('extractGeminiTurnsFromSessionEvents estimates fallback tokens for legacy p
   assert.ok(turns[0].usage.totalTokens > 10)
 })
 
-test('Control panel activity.js renders 36-week GitHub heatmap, streaks, stacked trend chart, and model breakdown cleanly', async () => {
-  const renderSrc = await readFile(new URL('../../crates/daemon/ui/render.js', import.meta.url), 'utf8')
-  const activitySrc = await readFile(new URL('../../crates/daemon/ui/activity.js', import.meta.url), 'utf8')
+test('React + TypeScript TokenActivityCard renders 36-week GitHub heatmap, streaks, stacked trend chart, model breakdown, and anti-clipping CSS clearance', async () => {
+  const webRoot = new URL('../../crates/daemon/web/', import.meta.url)
+  const activityCss = await readFile(new URL('src/styles/activity.css', webRoot), 'utf8')
 
-  const elements = new Map()
-  const makeEl = (id) => ({
-    id,
-    textContent: '',
-    innerHTML: '',
-    title: '',
-    style: {},
-    dataset: {},
-    offsetWidth: 200,
-    offsetHeight: 54,
-    classList: {
-      _set: new Set(),
-      add(c) { this._set.add(c) },
-      remove(c) { this._set.delete(c) },
-      toggle(c, on) { if (on) this._set.add(c); else this._set.delete(c) },
-      contains(c) { return this._set.has(c) },
-    },
-    addEventListener(ev, fn) {
-      this._listeners = this._listeners || {}
-      this._listeners[ev] = fn
-    },
-    getBoundingClientRect: () => ({ left: 100, top: 200, bottom: 214, width: 13, height: 13 }),
-  })
-  const getEl = (id) => {
-    if (!elements.has(id)) elements.set(id, makeEl(id))
-    return elements.get(id)
-  }
-
-  const rangeBtns = ['24h', '7d', '30d', 'all'].map((r) => {
-    const b = makeEl(`range-${r}`)
-    b.dataset.activityRange = r
-    return b
-  })
-  const modeBtns = ['trend', 'hours'].map((m) => {
-    const b = makeEl(`mode-${m}`)
-    b.dataset.chartMode = m
-    return b
-  })
-
-  const fakeDoc = {
-    addEventListener() {},
-    getElementById: getEl,
-    querySelector: () => makeEl('content'),
-    querySelectorAll(sel) {
-      if (sel === '[data-activity-range]') return rangeBtns
-      if (sel === '[data-chart-mode]') return modeBtns
-      return []
-    },
-  }
-  const fakeWin = {
-    __TAURI__: { core: { invoke: async () => ({}) } },
-    innerWidth: 920,
-    innerHeight: 680,
-  }
-
-  const runUi = new Function(
-    'window',
-    'document',
-    'CSS',
-    `${renderSrc}\n${activitySrc}\nreturn { renderTokenActivity };`,
+  // Guard against edge clipping when rightmost/top/bottom cells scale + render 2px selection ring
+  assert.match(
+    activityCss,
+    /\.heatmap-cells\s*\{[^}]*padding:\s*4px\s+5px;/,
+    '.heatmap-cells must keep >=4px vertical and >=5px horizontal clearance inside .heatmap-scroll',
   )
-  const { renderTokenActivity } = runUi(fakeWin, fakeDoc, { escape: s => s })
+
+  const viteRequire = createRequire(new URL('node_modules/vite/package.json', webRoot))
+  const { build, stop } = viteRequire('esbuild')
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-gemini-web-ssr-'))
+  const bundleFile = join(tmpDir, 'ssr-bundle.cjs')
+  let renderCard, renderApp, computePeakHoursWindow, normalizeTokenUsage, summarizeRange
+  try {
+    const bundled = await build({
+      stdin: {
+        contents: `
+          import { createElement } from 'react'
+          import { renderToStaticMarkup } from 'react-dom/server'
+          import { App } from './src/App'
+          import { TokenActivityCard } from './src/components/TokenActivityCard'
+          import {
+            buildHeatmapModel,
+            computePeakHoursWindow,
+            normalizeTokenUsage,
+            summarizeRange,
+          } from './src/utils/activity'
+          export function renderCard(props) {
+            return renderToStaticMarkup(createElement(TokenActivityCard, props))
+          }
+          export function renderApp() {
+            return renderToStaticMarkup(createElement(App))
+          }
+          export { buildHeatmapModel, computePeakHoursWindow, normalizeTokenUsage, summarizeRange }
+        `,
+        resolveDir: webRoot.pathname,
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      format: 'cjs',
+      platform: 'node',
+      jsx: 'automatic',
+    })
+    await writeFile(bundleFile, bundled.outputFiles[0].text, 'utf8')
+    ;({
+      renderCard,
+      renderApp,
+      computePeakHoursWindow,
+      normalizeTokenUsage,
+      summarizeRange,
+    } = viteRequire(bundleFile))
+  } finally {
+    await stop()
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+
+  const appHtml = renderApp()
+  assert.ok(appHtml.includes('额度与用量') && appHtml.includes('会话管理') && appHtml.includes('设置与状态'))
+  assert.ok(!appHtml.includes('默认模型'), 'Control panel must omit redundant 默认模型 tab')
 
   const now = new Date()
-  const todayKey = formatLocalDateKey(now.getTime())
+  const nowMs = now.getTime()
+  const todayKey = formatLocalDateKey(nowMs)
   const yestKey = formatLocalDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime())
   const twoDaysAgoKey = formatLocalDateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2).getTime())
 
-  const telemetry = {
-    tokenUsage: {
-      turns: 9,
-      totalInputTokens: 45_000,
-      totalCacheReadTokens: 135_000,
-      totalOutputTokens: 20_000,
-      totalReasoningTokens: 4_000,
-      totalTokens: 200_000,
-      resetEpoch: 1,
-      lastTurn: { inputTokens: 3000, outputTokens: 1800, totalTokens: 4800 },
-      daily: {
-        [twoDaysAgoKey]: { turns: 2, inputTokens: 10_000, cacheReadTokens: 20_000, outputTokens: 5_000, reasoningTokens: 1000, totalTokens: 35_000 },
-        [yestKey]: { turns: 3, inputTokens: 15_000, cacheReadTokens: 45_000, outputTokens: 7_000, reasoningTokens: 1200, totalTokens: 67_000 },
-        [todayKey]: { turns: 4, inputTokens: 20_000, cacheReadTokens: 70_000, outputTokens: 8_000, reasoningTokens: 1800, totalTokens: 98_000 },
-      },
-      hourly: {
-        [formatLocalHourKey(now.getTime())]: { turns: 4, inputTokens: 20_000, cacheReadTokens: 70_000, outputTokens: 8_000, totalTokens: 98_000 },
-      },
-      hourOfDay: Array.from({ length: 24 }, (_, h) => (h === 10 ? 120_000 : (h === 11 ? 80_000 : 0))),
-      models: {
-        'Gemini 3.1 Pro': { turns: 6, inputTokens: 30_000, cacheReadTokens: 110_000, outputTokens: 14_000, reasoningTokens: 3000, totalTokens: 154_000 },
-        Neon: { turns: 3, inputTokens: 15_000, cacheReadTokens: 25_000, outputTokens: 6_000, reasoningTokens: 1000, totalTokens: 46_000 },
-      },
+  const tokenUsage = {
+    turns: 9,
+    totalInputTokens: 45_000,
+    totalCacheReadTokens: 135_000,
+    totalOutputTokens: 20_000,
+    totalReasoningTokens: 4_000,
+    totalTokens: 200_000,
+    resetEpoch: 1,
+    lastTurn: { inputTokens: 3000, outputTokens: 1800, totalTokens: 4800 },
+    daily: {
+      [twoDaysAgoKey]: { turns: 2, inputTokens: 10_000, cacheReadTokens: 20_000, outputTokens: 5_000, reasoningTokens: 1000, totalTokens: 35_000 },
+      [yestKey]: { turns: 3, inputTokens: 15_000, cacheReadTokens: 45_000, outputTokens: 7_000, reasoningTokens: 1200, totalTokens: 67_000 },
+      [todayKey]: { turns: 4, inputTokens: 20_000, cacheReadTokens: 70_000, outputTokens: 8_000, reasoningTokens: 1800, totalTokens: 98_000 },
+    },
+    hourly: {
+      [formatLocalHourKey(nowMs)]: { turns: 4, inputTokens: 20_000, cacheReadTokens: 70_000, outputTokens: 8_000, totalTokens: 98_000 },
+    },
+    hourOfDay: Array.from({ length: 24 }, (_, h) => (h === 10 ? 120_000 : (h === 11 ? 80_000 : 0))),
+    models: {
+      'Gemini 3.1 Pro': { turns: 6, inputTokens: 30_000, cacheReadTokens: 110_000, outputTokens: 14_000, reasoningTokens: 3000, totalTokens: 154_000 },
+      Neon: { turns: 3, inputTokens: 15_000, cacheReadTokens: 25_000, outputTokens: 6_000, reasoningTokens: 1000, totalTokens: 46_000 },
     },
   }
 
-  renderTokenActivity(telemetry)
+  const html = renderCard({
+    tokenUsage,
+    resetting: false,
+    onResetTokens: async () => {},
+    nowMs,
+  })
 
-  assert.equal(getEl('tokTotal').textContent, '200.0k')
-  assert.equal(getEl('tokCache').textContent, '75%')
-  assert.equal(getEl('tokStreak').textContent, '连续 3 天')
-  assert.match(getEl('activitySubDesc').textContent, /当前连续活跃 3 天/)
+  assert.ok(html.includes('200.0k'), '30-day total tokens KPI must render 200.0k')
+  assert.ok(html.includes('75%'), 'Context cache hit rate must render 75%')
+  assert.ok(html.includes('连续 3 天'), 'Streak KPI must render 连续 3 天')
+  assert.match(html, /当前连续活跃 3 天/)
 
-  const cellsHtml = getEl('heatmapCells').innerHTML
-  const totalSquares = (cellsHtml.match(/heat-cell/g) || []).length
+  const totalSquares = (html.match(/class="heat-cell\b/g) || []).length
   assert.equal(totalSquares, 36 * 7, 'Heatmap must render exact 36x7 weekly grid')
-  assert.ok(cellsHtml.includes(`data-day-key="${todayKey}"`), 'Heatmap must include today square in local timezone')
-  assert.ok(cellsHtml.includes('is-today'), 'Today cell must carry is-today highlight')
-  assert.ok(cellsHtml.includes('level-4'), 'Highest day must light up level-4 intensity')
+  assert.ok(html.includes(`data-day-key="${todayKey}"`), 'Heatmap must include today square in local timezone')
+  assert.ok(html.includes('is-today'), 'Today cell must carry is-today highlight')
+  assert.ok(html.includes('level-4'), 'Highest day must light up level-4 intensity')
 
-  const chartHtml = getEl('chartStageSlot').innerHTML
-  assert.ok(chartHtml.includes('seg-cache') && chartHtml.includes('seg-in') && chartHtml.includes('seg-out'))
+  assert.ok(html.includes('seg-cache') && html.includes('seg-in') && html.includes('seg-out'))
+  assert.ok(html.includes('Gemini 3.1 Pro') && html.includes('主力') && html.includes('77%'))
 
-  const modelsHtml = getEl('modelShareList').innerHTML
-  assert.ok(modelsHtml.includes('Gemini 3.1 Pro') && modelsHtml.includes('主力') && modelsHtml.includes('77%'))
-
-  // Simulate clicking a day square on the heatmap -> pins that day's stats, clicking again unpins
-  const cardEl = getEl('tokenActivityCard')
-  cardEl._listeners.click({
-    target: {
-      closest(sel) {
-        if (sel === '[data-day-key]') return { getAttribute: () => yestKey }
-        return null
-      },
-    },
-  })
-  assert.equal(getEl('tokTotal').textContent, '67.0k')
-  assert.ok(getEl('heatmapPinSlot').innerHTML.includes('返回汇总'))
-
-  // Switch chart mode to 'hours' (Peak Hours)
-  cardEl._listeners.click({
-    target: {
-      closest(sel) {
-        if (sel === '[data-chart-mode]') return { dataset: { chartMode: 'hours' } }
-        return null
-      },
-    },
-  })
-  assert.ok(getEl('chartLegendSlot').innerHTML.includes('峰值时段 10:00–12:00'))
+  // Verify typed activity utilities for range summarization & peak-hour window
+  const norm = normalizeTokenUsage(tokenUsage, now)
+  const sum7d = summarizeRange(norm, '7d', now)
+  assert.equal(sum7d.totalTokens, 200_000)
+  const peak = computePeakHoursWindow(norm.hourOfDay)
+  assert.equal(peak.startHour, 10)
+  assert.equal(peak.endHour, 12)
+  assert.equal(peak.peakPct, 100)
 })

@@ -24,6 +24,21 @@ fn selectors_resolve() {
     assert!(s.processing_headers.iter().any(|h| h == "正在深入思考"));
     assert_eq!(s.badge_needs_attention, "需要注意");
     assert_eq!(s.waiting_input, "正在等待输入");
+    assert!(s.is_composer_attachment_remove(&Node {
+        role: "AXButton".into(),
+        id: ids::ATTACHMENT_STRIP_REMOVE_BTN.into(),
+        ..Default::default()
+    }));
+    assert!(s.is_composer_attachment_remove(&Node {
+        role: "AXButton".into(),
+        desc: "移除“图片”".into(),
+        ..Default::default()
+    }));
+    assert!(s.is_composer_attachment_remove(&Node {
+        role: "AXButton".into(),
+        desc: "移除附件".into(),
+        ..Default::default()
+    }));
 }
 
 #[test]

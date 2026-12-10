@@ -105,6 +105,12 @@ impl std::fmt::Debug for El {
     }
 }
 
+impl El {
+    pub fn window_id(&self) -> Option<u32> {
+        super::skylight::ax_element_window_id(self.0)
+    }
+}
+
 /// Attributes fetched in one IPC round trip for every node.
 const BATCH: &[&str] = &[
     "AXRole",

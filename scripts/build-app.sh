@@ -29,6 +29,15 @@ fi
 BIN_SRC="$ROOT/target/release/dsh-gemini-daemon"
 ICON_SRC="$ROOT/crates/daemon/icons/icon.icns"
 
+echo "[dsh-gemini] Building React + TypeScript Tauri frontend (crates/daemon/web)..."
+(
+  cd "$ROOT/crates/daemon/web"
+  if [[ ! -d node_modules ]]; then
+    pnpm install
+  fi
+  pnpm build
+)
+
 echo "[dsh-gemini] Building release Tauri daemon from workspace root..."
 (cd "$ROOT" && cargo build -p dsh-gemini-daemon --release)
 

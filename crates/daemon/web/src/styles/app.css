@@ -48,7 +48,7 @@
 }
 
 * { box-sizing: border-box; }
-html, body {
+html, body, #root {
   margin: 0;
   padding: 0;
   height: 100%;
@@ -69,8 +69,6 @@ html, body {
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover { background: rgba(100, 116, 139, 0.42); }
-
-.is-hidden { display: none !important; }
 
 .app {
   display: grid;
@@ -318,8 +316,7 @@ html, body {
   gap: 13px;
 }
 
-.view { display: none; flex-direction: column; gap: 13px; }
-.view.active { display: flex; }
+.view { display: flex; flex-direction: column; gap: 13px; }
 
 /* Buttons */
 .btn {
@@ -367,9 +364,6 @@ html, body {
 .btn-sm { padding: 4px 9.5px; font-size: 11.5px; border-radius: 7px; }
 
 /* Banners */
-#bannerSlot:empty, #activeCardSlot:empty, #activeSessionsSlot:empty, #creditsBox:empty, #issuesCardSlot:empty {
-  display: none;
-}
 .banner {
   border-radius: var(--radius);
   padding: 12px 15px;
@@ -426,10 +420,6 @@ html, body {
   border-color: var(--accent-border);
   color: var(--accent);
   font-weight: 620;
-}
-.ring-arrow {
-  color: var(--text-3);
-  font-size: 11px;
 }
 
 /* Cards & Layout */
@@ -589,7 +579,7 @@ html, body {
 .metric-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  gap: 9px;
 }
 .metric-grid.cols-3 {
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -602,7 +592,7 @@ html, body {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 11px 12px;
+  padding: 10px 11px;
   min-width: 0;
 }
 .metric-label {
@@ -622,78 +612,14 @@ html, body {
 .metric-val.tone-ok { color: var(--ok); }
 .metric-val.tone-err { color: var(--err); }
 .metric-sub {
-  font-size: 11px;
+  font-size: 10.6px;
+  letter-spacing: -0.01em;
   color: var(--text-3);
   margin-top: 3px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-/* Selectable Model Grid */
-.model-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
-  gap: 10px;
-}
-
-.model-card {
-  appearance: none;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text);
-  border-radius: 10px;
-  padding: 11px 13px;
-  text-align: left;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
-}
-.model-card:hover:not(:disabled) {
-  border-color: var(--border-strong);
-  background: var(--surface-3);
-}
-.model-card.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-}
-.model-card:disabled { opacity: 0.65; cursor: wait; }
-.model-left {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-.model-radio {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 1.5px solid var(--border-strong);
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-.model-card.active .model-radio {
-  border-color: var(--accent);
-}
-.model-card.active .model-radio::after {
-  content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-.model-name {
-  font-size: 13px;
-  font-weight: 620;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
 }
 
 /* Lists & Health Grid */
@@ -839,12 +765,11 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 .advanced-body {
-  padding: 0 12px 12px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   border-top: 1px solid var(--border);
-  padding-top: 12px;
   background: var(--bg);
 }
 

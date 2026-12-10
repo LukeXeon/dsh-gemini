@@ -21,6 +21,7 @@ pub mod ids {
     pub const SIDEBAR_TASK_FILTER_MENU: &str = "sidebar.taskFilterMenu";
     pub const SHARED_SIDEBAR_FILTER_PREFIX: &str = "gemini_sidebar_section_header_filter_";
     pub const CODE_MODE: &str = "codeModeSwitcherButton";
+    pub const ATTACHMENT_STRIP_REMOVE_BTN: &str = "kROBAttachmentStripRemoveButtonAXID";
     pub const CARD_BUTTON_PREFIX: &str = "tab_stop_";
     pub const SHEET_CONFIRM: &str = "action-button-1";
     pub const SHEET_CANCEL: &str = "action-button-2";
@@ -101,6 +102,8 @@ pub struct Selectors {
     pub auto_model_label: String,
     pub model_with_thinking_fmt: String,
     pub sidebar_badge: Regex,
+    pub remove_attachment_labels: Vec<String>,
+    pub remove_attachment_format: Regex,
 }
 
 impl Selectors {
@@ -310,6 +313,15 @@ impl Selectors {
             auto_model_label: t("PERIODIC_TABLE_AUTO_MODE_LABEL", "Auto"),
             model_with_thinking_fmt: t("MODEL_SELECTOR_MODEL_WITH_THINKING_LEVEL", "%1$@ %2$@"),
             sidebar_badge: s.pattern("SIDEBAR_ROW_TASK_BADGE_ACCESSIBILITY_LABEL", "%1$@, %2$@"),
+            remove_attachment_labels: all(&[
+                ("CHAT_INPUT_REMOVE_ATTACHMENT", "Remove attachment"),
+                (
+                    "IMAGE_EDITOR_ATTACHMENT_REMOVE_BUTTON_A11Y_LABEL",
+                    "Remove reference image",
+                ),
+            ]),
+            remove_attachment_format: s
+                .pattern("ATTACHMENT_STRIP_REMOVE_ATTACHMENT_FORMAT", "Remove %@"),
             strings: s,
         }
     }
@@ -324,6 +336,29 @@ impl Selectors {
                 .input_help
                 .iter()
                 .any(|h| n.help.starts_with(h.as_str()))
+    }
+
+    pub fn is_composer_attachment_remove(&self, n: &Node) -> bool {
+        if n.id == ids::ATTACHMENT_STRIP_REMOVE_BTN {
+            return true;
+        }
+        if n.role != "AXButton" {
+            return false;
+        }
+        for cand in [n.desc.trim(), n.title.trim(), n.help.trim()] {
+            if cand.is_empty() {
+                continue;
+            }
+            if self.remove_attachment_labels.iter().any(|l| l == cand)
+                || self.remove_attachment_format.is_match(cand)
+                || cand.eq_ignore_ascii_case("remove attachment")
+                || cand == "移除附件"
+                || (cand.starts_with("移除“") && cand.ends_with('”'))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn model_name(&self, desc: &str) -> Option<String> {
