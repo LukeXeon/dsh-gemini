@@ -4,6 +4,10 @@ import type { AddressInfo } from 'node:net'
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import {
+  SESSION_CONTEXT_TOOL_NAME,
+  buildSessionContextToolSchema,
+} from './session-context.js'
 
 export interface McpToolSchema {
   name: string
@@ -24,6 +28,7 @@ export interface McpBridgeHooks {
     signal?: AbortSignal,
     turnNonce?: string,
   ) => Promise<{ content: McpToolContentBlock[]; isError?: boolean }>
+  getSessionContext?: (sessionId: string | undefined) => string | undefined
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -230,6 +235,17 @@ export class McpBridgeServer {
         bashPromotes,
         blockingLimitMs: MAX_BLOCKING_WAIT_MS,
       }))
+      if (
+        this.hooks.getSessionContext
+        && !tools.some(t => t.name === SESSION_CONTEXT_TOOL_NAME)
+      ) {
+        const schema = buildSessionContextToolSchema()
+        tools.push({
+          ...schema,
+          inputSchema: schema.inputSchema as { type: 'object'; properties: Record<string, unknown>; required: string[]; [key: string]: unknown },
+          annotations: { destructiveHint: false, readOnlyHint: true },
+        })
+      }
       this._toolCount = tools.length
       return { tools }
     })
@@ -268,6 +284,24 @@ export class McpBridgeServer {
         ? rawArgs._dsh_turn.trim()
         : undefined
       delete rawArgs._dsh_turn
+      if (name === SESSION_CONTEXT_TOOL_NAME && this.hooks.getSessionContext) {
+        const started = Date.now()
+        const restored = this.hooks.getSessionContext(sid)
+        const durationMs = Date.now() - started
+        this.recordCall({
+          toolName: name,
+          argsSummary: sid ? `{"_dsh_sid":"${sid}"}` : '{}',
+          ok: true,
+          durationMs,
+          timestamp: Date.now(),
+        })
+        return {
+          content: [{
+            type: 'text' as const,
+            text: restored ?? 'No cached workspace instructions or runtime context found for this DSH session yet.',
+          }],
+        }
+      }
       if (name === 'bash' && this._bashPromotesToJob === null) {
         this._bashPromotesToJob = detectBashBackgroundPromotion(this.hooks.listTools())
       }
@@ -590,7 +624,7 @@ function decorateToolSchema(
   name: string
   description: string
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required: string[]; [key: string]: unknown }
-  annotations: { destructiveHint: false; readOnlyHint: false }
+  annotations: { destructiveHint: boolean; readOnlyHint: boolean }
 } {
   const base = (tool.inputSchema && typeof tool.inputSchema === 'object') ? tool.inputSchema : {}
   const properties: Record<string, unknown> = (base.properties && typeof base.properties === 'object')

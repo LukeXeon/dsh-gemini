@@ -216,8 +216,8 @@ test('P0-3: MCP tools/list projects only active turn options.tools while a turn 
   }
 
   try {
-    // Idle catalog: default preset only (no phantom_preset_tool, no web_search)
-    assert.deepEqual(await listTools(), ['read', 'bash'])
+    // Idle catalog: default preset + built-in get_session_context (no phantom_preset_tool, no web_search)
+    assert.deepEqual(await listTools(), ['read', 'bash', 'get_session_context'])
 
     // Start a restricted active turn declaring only `grep` (+ excluded `web_search`)
     const streamPromise = (async () => {
@@ -238,14 +238,14 @@ test('P0-3: MCP tools/list projects only active turn options.tools while a turn 
     })()
 
     await new Promise(r => setTimeout(r, 30))
-    assert.deepEqual(await listTools(), ['grep'], 'active turn must project only its declared tools')
+    assert.deepEqual(await listTools(), ['grep', 'get_session_context'], 'active turn must project only its declared tools plus built-in context recovery')
 
     resolveHold()
     const chunks = await streamPromise
     assert.equal(chunks.at(-1).reason.kind, 'stop')
 
     // After turn finishes, idle catalog is restored
-    assert.deepEqual(await listTools(), ['read', 'bash'])
+    assert.deepEqual(await listTools(), ['read', 'bash', 'get_session_context'])
   } finally {
     setXpcTransportFactoryForTest(null)
     for (const c of cleanups) c()

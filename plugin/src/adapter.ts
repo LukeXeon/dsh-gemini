@@ -17,6 +17,10 @@ import type {
 import type { DaemonClient } from './daemon-client.js'
 import type { TokenUsageTracker } from './tokenizer.js'
 import {
+  extractSessionContextSnapshot,
+  formatRestoredSessionContext,
+} from './session-context.js'
+import {
   GEMINI_RETRY_POLICY,
   buildGeminiModelList,
   createGeminiImageRequestPricing,
@@ -174,6 +178,12 @@ export class GeminiDesktopAdapter {
   /** Returns the currently bound Gemini sidebar `chatId` for `sid`, if known and not deleted. */
   getKnownChatId(sid: string): string | undefined {
     return this.syncStore.getKnownChatId(sid)
+  }
+
+  /** Returns the formatted authoritative session context for Gemini cloud-compaction recovery. */
+  getRestoredSessionContext(sid: string): string | undefined {
+    const snap = this.syncStore.getSessionContext(sid)
+    return snap ? formatRestoredSessionContext(sid, snap) : undefined
   }
 
   /** Marks a session's bound Gemini chat as deleted so a future unarchive/resume starts cleanly. */
@@ -338,6 +348,12 @@ export class GeminiDesktopAdapter {
     const currentCompactionHash = computeLatestCompactionHash(options.messages)
     const currentLastAnchor = computeLastSyncedAnchor(options.messages)
     const currentSysInfo = extractSystemAndDeveloperInstructions(options)
+    if (sid) {
+      const nextContext = extractSessionContextSnapshot(options, this.syncStore.getSessionContext(sid))
+      if (nextContext) {
+        this.syncStore.updateSessionContext(sid, nextContext)
+      }
+    }
     let currentSystemHash = currentSysInfo.hash
     const turnToolsKey = sid ?? 'default'
     const hasExplicitTools = Array.isArray(options.tools)

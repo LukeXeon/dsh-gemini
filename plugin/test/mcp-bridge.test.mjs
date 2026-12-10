@@ -365,7 +365,7 @@ test('apply() exposes scoped Agent Preset tools, active Agent tools, and global 
     assert.equal(res.status, 200)
     const json = await res.json()
     const names = json.result.tools.map(t => t.name)
-    assert.deepEqual(names, ['read', 'bash', 'grep', 'team_task_list'])
+    assert.deepEqual(names, ['read', 'bash', 'grep', 'team_task_list', 'get_session_context'])
   } finally {
     setXpcTransportFactoryForTest(null)
     for (const c of cleanups) c()

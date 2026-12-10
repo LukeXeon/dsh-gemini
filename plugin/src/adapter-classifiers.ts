@@ -24,7 +24,7 @@ export function buildCanonicalMcpDescription(serverName: string): string {
     `1. **最高优先级工具路由**：当前会话由 DeepSeek Harness (DSH) 托管。凡是 \`${serverName}\` 工具目录中已提供的宿主能力（文件读写、代码检索、终端命令、版本控制、任务管理、交互提问、模式切换与子代理协同等），**必须且只能**通过 \`client:execute_mcp\` 调用 \`${serverName}\` 服务器完成，并在 \`Arguments\` 中原样传入最新 \`[DSH sid=…]\` 标头里的 \`_dsh_sid\`。`,
     '2. **严禁跨工具冲突**：在 `[DSH sid=…]` 会话中，本规则优先级高于同机注册的任何其他 MCP 服务器；**严禁**调用其他本地或第三方 MCP 服务器、Gemini 内置本地工具（除 `client:execute_mcp` 外的 `client:*`）、Gemini 原生 `ask_question`、原生 `invoke_subagent`、`image_agent:fetch_images` 或 `system:inline-visualization`。',
     `3. **公网搜索走内置能力**：凡需公网实时搜索，请直接使用 Gemini 内置的 \`google:search\`（及公网网页 \`google:browse\`），\`${serverName}\` 不接管公网搜索。`,
-    `4. **云端压缩恢复自愈（\`# Resuming from a compaction\`）**：若上下文刚从压缩摘要恢复且 \`client:execute_mcp\` 处于延迟未展开状态，请**先立即调用 \`retriever:expand_tools\` 展开 \`["client:execute_mcp"]\`**，随后从最新 \`[DSH sid=…]\` 消息中提取 \`_dsh_sid\` 继续调用 \`${serverName}\` 工具，切勿退回内置工具或凭猜测编造文件内容。`,
+    `4. **区分两种压缩（性质完全不同）与云端压缩自愈**：(1) **DSH 侧压缩**（收到 \`[DSH compact …]\` 摘要请求或历史中出现 \`<compacted-summary>\`）**只是生成摘要**，Gemini 云端上下文并未丢失，**严禁**调用 \`get_session_context\`；(2) **仅当 Gemini 云端压缩发生**（出现 \`# Resuming from a compaction\` 恢复标记）时，早期上下文才真正丢失，必须立即执行两步自愈：先在 \`client:execute_mcp\` 处于延迟未展开状态时调用 \`retriever:expand_tools\` 展开 \`["client:execute_mcp"]\`，随后**第一时间调用 \`${serverName}\` 的 \`get_session_context\`（传入最新 \`[DSH sid=…]\` 中的 \`_dsh_sid\`）**，一次性取回项目规范（\`AGENTS.md\` / \`CLAUDE.md\`）、运行环境与模式约束（如 Plan Mode），再继续后续文件操作、终端命令或回复，切勿仅凭压缩摘要改代码或编造文件内容。`,
     '</critical_rule>',
   ].join('\n')
 }

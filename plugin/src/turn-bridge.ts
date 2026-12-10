@@ -750,6 +750,11 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     return this.turns.size > 0
   }
 
+  getSingleActiveSessionId(): string | undefined {
+    if (this.turns.size !== 1) return undefined
+    return this.turns.keys().next().value
+  }
+
   registerTurn(sessionId: string, controller: ActiveTurnController): void {
     this.abortedSessions.delete(sessionId)
     const prev = this.turns.get(sessionId)

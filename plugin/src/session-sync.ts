@@ -12,6 +12,11 @@ import {
   isGeminiReplayState,
   type GeminiReplayState,
 } from './adapter-prompt.js'
+import {
+  isSameSessionContextSnapshot,
+  sanitizePersistedSessionContext,
+  type SessionContextSnapshot,
+} from './session-context.js'
 
 export const MAX_SYNC_SESSIONS = 200
 const DEFAULT_PERSIST_DEBOUNCE_MS = 1_500
@@ -23,6 +28,7 @@ interface PersistedSyncStore {
   delivered: Record<string, number>
   deliveredCompaction?: Record<string, string>
   deletedChats: string[]
+  sessionContexts?: Record<string, SessionContextSnapshot>
 }
 
 /**
@@ -36,6 +42,7 @@ export class SessionSyncStore {
   private readonly sessionDeliveredCompaction = new Map<string, string>()
   private readonly deletedChatIds = new Set<string>()
   private readonly chatSystemParagraphs = new Map<string, Set<string>>()
+  private readonly sessionContexts = new Map<string, SessionContextSnapshot>()
   private persistTimer: ReturnType<typeof setTimeout> | null = null
   private dirty = false
 
@@ -82,6 +89,14 @@ export class SessionSyncStore {
           }
         }
       }
+      if (parsed.sessionContexts && typeof parsed.sessionContexts === 'object') {
+        for (const [sid, rawCtx] of Object.entries(parsed.sessionContexts).slice(-MAX_SYNC_SESSIONS)) {
+          const sanitized = sanitizePersistedSessionContext(rawCtx)
+          if (sid && sanitized) {
+            this.sessionContexts.set(sid, sanitized)
+          }
+        }
+      }
     } catch {
       // Missing or unreadable state file starts fresh in memory.
     }
@@ -104,6 +119,9 @@ export class SessionSyncStore {
         delivered: Object.fromEntries(this.sessionDelivered.entries()),
         deliveredCompaction: Object.fromEntries(this.sessionDeliveredCompaction.entries()),
         deletedChats: [...this.deletedChatIds].slice(-MAX_SYNC_SESSIONS),
+        ...(this.sessionContexts.size > 0
+          ? { sessionContexts: Object.fromEntries(this.sessionContexts.entries()) }
+          : {}),
       }
       tmp = `${this.syncStatePath}.tmp.${process.pid}.${++syncTmpSeq}.${randomBytes(4).toString('hex')}`
       writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 })
@@ -173,6 +191,23 @@ export class SessionSyncStore {
 
   getDelivered(sid: string): number | undefined {
     return this.sessionDelivered.get(sid)
+  }
+
+  getSessionContext(sid: string): SessionContextSnapshot | undefined {
+    return this.sessionContexts.get(sid)
+  }
+
+  updateSessionContext(sid: string, snapshot: SessionContextSnapshot): void {
+    const prev = this.sessionContexts.get(sid)
+    if (isSameSessionContextSnapshot(prev, snapshot)) return
+    if (this.sessionContexts.has(sid)) {
+      this.sessionContexts.delete(sid)
+    } else if (this.sessionContexts.size >= MAX_SYNC_SESSIONS) {
+      const oldest = this.sessionContexts.keys().next().value
+      if (oldest !== undefined) this.sessionContexts.delete(oldest)
+    }
+    this.sessionContexts.set(sid, snapshot)
+    this.schedulePersist()
   }
 
   getChatSystemParagraphs(chatId: string | undefined): ReadonlySet<string> | undefined {

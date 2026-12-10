@@ -57,6 +57,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const tokenTracker = new TokenUsageTracker({ storagePath: defaultTokenUsagePath })
 
   let mcpRef: McpBridgeServer | null = null
+  let adapterRef: GeminiDesktopAdapter | null = null
   let presetLeases: AgentPresetScopeLease[] = []
   let presetAcquirePromise: Promise<void> | null = null
   let pluginDisposed = false
@@ -405,6 +406,13 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       listTools(): McpToolSchema[] {
         return toolCatalog.collectTools()
       },
+      getSessionContext(rawSid) {
+        const trimmed = typeof rawSid === 'string' ? rawSid.trim() : ''
+        const resolvedSid = trimmed || turnBridge.getSingleActiveSessionId()
+        if (!resolvedSid) return undefined
+        setTimeout(pushTelemetry, 0)
+        return adapterRef?.getRestoredSessionContext(resolvedSid)
+      },
       async executeTool(rawSid, toolName, args, signal, turnNonce) {
         const trimmedSid = typeof rawSid === 'string' ? rawSid.trim() : ''
         const sid = trimmedSid.length > 0 ? trimmedSid : undefined
@@ -559,6 +567,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       },
     },
   )
+  adapterRef = adapter
 
   const resolveSessionChatId = (sid: string): string | undefined => {
     const activeCid = turnBridge.getTurn(sid)?.activeChatId
