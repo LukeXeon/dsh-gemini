@@ -71,7 +71,7 @@ export function QuotaCard({ status }: QuotaCardProps) {
                   <svg
                     className="progress-svg"
                     width="100%"
-                    height="8"
+                    height="6"
                     role="progressbar"
                     aria-valuemin={0}
                     aria-valuemax={100}
@@ -82,9 +82,9 @@ export function QuotaCard({ status }: QuotaCardProps) {
                       x="0"
                       y="0"
                       width={barWidth === 0 ? '0' : `${barWidth}%`}
-                      height="8"
-                      rx="4"
-                      ry="4"
+                      height="6"
+                      rx="3"
+                      ry="3"
                     />
                   </svg>
                 </div>

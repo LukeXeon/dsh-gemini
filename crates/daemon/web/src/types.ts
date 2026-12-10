@@ -145,6 +145,7 @@ export interface McpCallRecord {
   durationMs?: number
   ok?: boolean
   error?: string
+  timestamp?: number
 }
 
 export interface McpTelemetry {

@@ -1,5 +1,5 @@
 import type { GeminiStatus, PhaseMeta, TelemetryPayload } from '../types'
-import { fmtAgo } from '../utils/format'
+import { fmtAgo, fmtExact } from '../utils/format'
 
 interface SettingsViewProps {
   status: GeminiStatus
@@ -10,6 +10,13 @@ interface SettingsViewProps {
   onRestartGemini: () => void
   onOpenAccessibility: () => void
   onRepairMcp: () => void
+}
+
+function formatSuccessRate(total: number, failed: number): string {
+  if (total <= 0) return '—'
+  const ok = Math.max(0, total - failed)
+  if (ok === total) return '100%'
+  return `${((ok / total) * 100).toFixed(1)}%`
 }
 
 export function SettingsView({
@@ -26,6 +33,8 @@ export function SettingsView({
   const regOk = status.mcpConfig ? Boolean(status.mcpConfig.registered) : true
   const items = Array.isArray(status.selftest) ? status.selftest : []
   const failedItems = items.filter(i => !i.ok)
+  const okItemsCount = items.length - failedItems.length
+  const sortedItems = [...failedItems, ...items.filter(i => i.ok)]
   const allOk = items.length > 0 && failedItems.length === 0 && regOk
 
   const summaryPillText = items.length === 0
@@ -40,12 +49,33 @@ export function SettingsView({
   const toolCount = Number(mcp?.toolCount || 0)
   const totalCalls = Number(mcp?.totalCalls || 0)
   const failedCalls = Number(mcp?.failedCalls || 0)
-  const toolNames = Array.isArray(mcp?.toolNames) ? mcp.toolNames : []
-  const recentCalls = Array.isArray(mcp?.recentCalls) ? mcp.recentCalls.slice(0, 20) : []
+  const successCalls = Math.max(0, totalCalls - failedCalls)
+  const successRate = totalCalls > 0 ? (successCalls / totalCalls) * 100 : null
+  const recentCalls = Array.isArray(mcp?.recentCalls) ? mcp.recentCalls : []
+  const failedRecentCalls = recentCalls.filter(c => c.ok === false)
 
-  const advHint = mcp
-    ? `${items.filter(i => i.ok).length}/${items.length || 0} 正常 · ${totalCalls} 次调用`
-    : '展开查看'
+  const mcpConnLabel = mcp ? (mcp.clientConnected ? '已连接' : '待连接') : '未连接'
+  const mcpConnTone = mcp ? (mcp.clientConnected ? ' tone-ok' : ' tone-warn') : ''
+  const mcpConnSub = mcp
+    ? (toolCount > 0 ? `已就绪 ${toolCount} 个工具` : '等待加载工具')
+    : '等待应用连接'
+
+  const rateTone = successRate === null
+    ? ''
+    : (successRate >= 98 ? ' tone-ok' : (successRate >= 90 ? ' tone-warn' : ' tone-err'))
+  const failedTone = failedCalls > 0 ? ' tone-err' : (totalCalls > 0 ? ' tone-ok' : '')
+  const checkTone = items.length === 0 ? '' : (failedItems.length > 0 ? ' tone-err' : ' tone-ok')
+
+  const boardPillCls = failedItems.length > 0
+    ? 'err'
+    : (!regOk || (mcp && !mcp.clientConnected) || failedCalls > 0 ? 'warn' : (items.length > 0 ? 'ok' : 'neutral'))
+  const boardPillText = failedItems.length > 0
+    ? `${failedItems.length} 项异常`
+    : (!regOk
+        ? '连接待修复'
+        : (failedCalls > 0
+            ? `${failedCalls} 次失败`
+            : (mcp?.clientConnected && allOk ? '运行健康' : (items.length === 0 ? '检查中' : '正常'))))
 
   return (
     <section className="view active">
@@ -132,135 +162,137 @@ export function SettingsView({
         </div>
       </div>
 
-      {failedItems.length > 0 ? (
-        <div className="card">
-          <div className="card-head">
-            <div>
-              <div className="card-title">需要注意的项目</div>
-              <div className="card-sub">以下项目当前存在异常，请按提示检查或重启 Gemini</div>
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <div className="card-title">系统与工具看板</div>
+            <div className="card-sub">{healthSyncDesc}</div>
+          </div>
+          <span className={`pill ${boardPillCls}`}>{boardPillText}</span>
+        </div>
+
+        <div className="metric-grid">
+          <div className="metric-tile">
+            <div className="metric-label">本地工具连接</div>
+            <div className={`metric-val${mcpConnTone}`}>{mcpConnLabel}</div>
+            <div className="metric-sub">{mcpConnSub}</div>
+          </div>
+          <div className="metric-tile">
+            <div className="metric-label">调用成功率</div>
+            <div className={`metric-val${rateTone}`}>
+              {formatSuccessRate(totalCalls, failedCalls)}
+            </div>
+            <div className="metric-sub">
+              {totalCalls > 0
+                ? `成功 ${fmtExact(successCalls)} / 总计 ${fmtExact(totalCalls)}`
+                : '暂无调用'}
             </div>
           </div>
-          <div className="list">
-            {failedItems.map(it => (
-              <div key={it.name} className="list-item">
-                <div className="list-main">
-                  <div className="list-title">
-                    <span className="list-title-text">{it.name}</span>
-                  </div>
-                  {it.detail ? (
-                    <div className="list-meta" data-no-drag title={it.detail}>
-                      {it.detail}
-                    </div>
-                  ) : null}
-                </div>
-                <span className="pill err">异常</span>
-              </div>
-            ))}
+          <div className="metric-tile">
+            <div className="metric-label">失败次数</div>
+            <div className={`metric-val${failedTone}`}>{fmtExact(failedCalls)}</div>
+            <div className="metric-sub">
+              {failedCalls > 0 ? '下方展示失败原因' : '暂无异常调用'}
+            </div>
+          </div>
+          <div className="metric-tile">
+            <div className="metric-label">系统检查项</div>
+            <div className={`metric-val${checkTone}`}>
+              {items.length > 0 ? `${okItemsCount} / ${items.length}` : '检查中'}
+            </div>
+            <div className="metric-sub">
+              {items.length === 0
+                ? '等待巡检结果'
+                : (failedItems.length > 0 ? `${failedItems.length} 项异常` : '全部检查通过')}
+            </div>
           </div>
         </div>
-      ) : null}
 
-      <details className="advanced-box">
-        <summary className="advanced-summary">
-          <span>高级诊断与工具记录</span>
-          <span className="advanced-hint">{advHint}</span>
-        </summary>
-        <div className="advanced-body">
-          <div className="card">
-            <div className="card-head">
-              <div>
-                <div className="card-title">系统检查项</div>
-                <div className="card-sub">{healthSyncDesc}</div>
-              </div>
+        <div className="board-section">
+          <div className="board-section-head">
+            <span className="board-section-title">调用失败记录</span>
+            <span className="board-section-meta">
+              {failedRecentCalls.length > 0
+                ? `最近 ${failedRecentCalls.length} 条失败`
+                : '仅记录异常调用'}
+            </span>
+          </div>
+          {failedRecentCalls.length === 0 ? (
+            <div className="board-empty">
+              {failedCalls > 0
+                ? `最近 20 次调用全部成功（历史累计失败 ${fmtExact(failedCalls)} 次）`
+                : (totalCalls > 0
+                    ? `累计 ${fmtExact(totalCalls)} 次调用全部成功，暂无失败记录`
+                    : '暂无调用失败记录')}
             </div>
-            {items.length === 0 ? (
-              <div className="empty">正在检查…</div>
-            ) : (
-              <div className="health-grid">
-                {items.map(it => (
-                  <div key={it.name} className="list-item">
+          ) : (
+            <div className="list">
+              {failedRecentCalls.map((c, idx) => {
+                const reason = c.error?.trim() || '未知错误'
+                const ago = fmtAgo(c.timestamp)
+                const dur = Number(c.durationMs || 0)
+                return (
+                  <div key={`${c.toolName}-${c.timestamp || idx}-${idx}`} className="list-item is-err">
                     <div className="list-main">
                       <div className="list-title">
-                        <span className="list-title-text">{it.name}</span>
+                        <span className="list-title-text">{c.toolName}</span>
+                        {ago ? <span className="list-time">{ago}</span> : null}
                       </div>
-                      {it.detail ? (
-                        <div className="list-meta" data-no-drag title={it.detail}>
-                          {it.detail}
+                      <div className="list-error" data-no-drag>
+                        {reason}
+                      </div>
+                      {c.argsSummary && c.argsSummary !== '{}' ? (
+                        <div className="list-meta" data-no-drag title={c.argsSummary}>
+                          {c.argsSummary}
                         </div>
                       ) : null}
                     </div>
-                    <span className={`pill ${it.ok ? 'ok' : 'err'}`}>
-                      {it.ok ? '正常' : '异常'}
+                    <span className="pill err">
+                      {dur > 0 ? `失败 · ${dur}ms` : '失败'}
                     </span>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="card">
-            <div className="card-head">
-              <div>
-                <div className="card-title">本地工具连接</div>
-                <div className="card-sub">
-                  {mcp
-                    ? `${toolCount} 个工具 · 累计调用 ${totalCalls} 次${failedCalls > 0 ? `（失败 ${failedCalls} 次）` : ''}`
-                    : '等待应用连接…'}
-                </div>
-              </div>
-              <span
-                className={`pill ${mcp ? (mcp.clientConnected ? 'ok' : 'warn') : 'neutral'}`}
-              >
-                {mcp ? (mcp.clientConnected ? '已连接' : '待连接') : '未连接'}
-              </span>
+                )
+              })}
             </div>
-            <div className="chips">
-              {toolNames.length > 0 ? (
-                toolNames.map(n => (
-                  <span key={n} className="tool-chip">
-                    {n}
-                  </span>
-                ))
-              ) : (
-                <span className="card-sub">暂无已加载工具</span>
-              )}
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-head">
-              <div>
-                <div className="card-title">最近工具调用记录</div>
-                <div className="card-sub">按时间倒序展示最近 20 条记录</div>
-              </div>
-            </div>
-            {recentCalls.length === 0 ? (
-              <div className="empty">暂无调用记录</div>
-            ) : (
-              <div className="list">
-                {recentCalls.map((c, idx) => {
-                  const summaryLine = `${c.argsSummary || '{}'}${c.error ? ` · ${c.error}` : ''}`
-                  return (
-                    <div key={`${c.toolName}-${idx}`} className="list-item">
-                      <div className="list-main">
-                        <div className="list-title">
-                          <span className="list-title-text">{c.toolName}</span>
-                        </div>
-                        <div className="list-meta" data-no-drag title={summaryLine}>
-                          {summaryLine}
-                        </div>
-                      </div>
-                      <span className={`pill ${c.ok ? 'ok' : 'err'}`}>
-                        {c.ok ? `${Number(c.durationMs || 0)}ms` : '失败'}
-                      </span>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
+          )}
         </div>
-      </details>
+
+        <div className="board-section">
+          <div className="board-section-head">
+            <span className="board-section-title">系统检查项</span>
+            <span className="board-section-meta">
+              {items.length > 0 ? `${okItemsCount}/${items.length} 正常` : '检查中'}
+            </span>
+          </div>
+          {items.length === 0 ? (
+            <div className="board-empty">正在检查系统环境…</div>
+          ) : (
+            <div className="health-grid">
+              {sortedItems.map(it => (
+                <div key={it.name} className={`list-item${it.ok ? '' : ' is-err'}`}>
+                  <div className="list-main">
+                    <div className="list-title">
+                      <span className="list-title-text">{it.name}</span>
+                    </div>
+                    {it.detail ? (
+                      <div
+                        className={it.ok ? 'list-meta' : 'list-error'}
+                        data-no-drag
+                        title={it.detail}
+                      >
+                        {it.detail}
+                      </div>
+                    ) : null}
+                  </div>
+                  <span className={`pill ${it.ok ? 'ok' : 'err'}`}>
+                    {it.ok ? '正常' : '异常'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
     </section>
   )
 }
