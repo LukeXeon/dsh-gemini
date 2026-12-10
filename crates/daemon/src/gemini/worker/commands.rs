@@ -230,14 +230,16 @@ impl Worker {
             Cmd::ShowWindow(show) => {
                 self.status.show_window = show;
                 self.sync_hide_guard();
-                if show {
-                    self.d.close_settings_window();
-                    app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
-                    app::unhide_and_activate();
-                } else {
-                    self.park_and_hide_if_needed();
-                    if self.watches.is_empty() {
-                        self.idle_since = Some(Instant::now());
+                if app::is_running() {
+                    if show {
+                        self.d.close_settings_window();
+                        app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
+                        app::unhide_and_activate();
+                    } else {
+                        self.park_and_hide_if_needed();
+                        if self.watches.is_empty() {
+                            self.idle_since = Some(Instant::now());
+                        }
                     }
                 }
                 self.emit_status();

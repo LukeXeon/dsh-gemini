@@ -125,7 +125,8 @@ export function SettingsView({
             <button
               className="btn"
               type="button"
-              disabled={busyAction === 'toggleWindow'}
+              disabled={busyAction === 'toggleWindow' || !status.installed || !status.running}
+              title={!status.installed || !status.running ? '未检测到运行中的 Gemini 客户端' : undefined}
               onClick={onToggleWindow}
             >
               {status.showWindow ? '隐藏回后台' : '显示 Gemini 窗口'}

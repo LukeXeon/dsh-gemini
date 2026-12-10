@@ -68,8 +68,10 @@ function buildTooltipHtml(
 
 function baseTooltipStyle(palette: ChartPalette) {
   return {
+    appendToBody: true,
     confine: true,
-    transitionDuration: 0.09,
+    enterable: false,
+    transitionDuration: 0,
     backgroundColor: palette.tooltipBg,
     borderColor: 'rgba(255, 255, 255, 0.12)',
     borderWidth: 0.5,
@@ -78,7 +80,7 @@ function baseTooltipStyle(palette: ChartPalette) {
       color: palette.tooltipText,
       fontSize: 12,
     },
-    extraCssText: 'border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24); pointer-events: none;',
+    extraCssText: 'border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24); pointer-events: none; z-index: 1100;',
   }
 }
 
