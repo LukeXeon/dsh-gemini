@@ -195,6 +195,7 @@ fn configure_control_panel_window(win: &tauri::WebviewWindow) {
             );
             let wid = ns_win.windowNumber();
             if wid > 0 {
+                gemini::app::set_own_panel_window_id(wid as u32);
                 let _ = gemini::skylight::set_window_background_blur_radius(wid as u32, 24);
             }
         }
@@ -208,6 +209,7 @@ fn show_control_panel(app: &tauri::AppHandle) {
         let _ = win.show();
         configure_control_panel_window(&win);
         let _ = win.set_focus();
+        gemini::app::record_own_panel_focused();
     }
 }
 
@@ -560,13 +562,17 @@ fn main() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // Closing the control panel hides it instead of terminating the daemon.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 gemini::app::set_own_panel_visible(false);
                 let _ = window.hide();
             }
+            WindowEvent::Focused(true) => {
+                gemini::app::record_own_panel_focused();
+            }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("failed to build DSH Gemini Tauri application");

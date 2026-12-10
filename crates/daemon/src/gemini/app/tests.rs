@@ -150,3 +150,20 @@ fn saved_window_pos_locks_first_physical_coords_until_explicit_restore() {
     maybe_save_physical_window_pos(&saved, (360.0, 180.0), vbounds, corner);
     assert_eq!(*saved.lock(), Some((360.0, 180.0)));
 }
+
+#[test]
+fn own_panel_focus_records_cached_window_id_without_ax_ipc() {
+    set_own_panel_window_id(4242);
+    assert_eq!(own_panel_window_id(), Some(4242));
+    record_own_panel_focused();
+    assert!(is_own_panel_visible());
+    assert_eq!(
+        load_front_target(),
+        Some(FocusTarget {
+            pid: std::process::id() as i32,
+            wid: Some(4242),
+        })
+    );
+    set_own_panel_window_id(0);
+    set_own_panel_visible(false);
+}

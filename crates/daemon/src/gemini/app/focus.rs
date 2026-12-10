@@ -8,6 +8,7 @@ pub(super) static LAST_PID: AtomicI32 = AtomicI32::new(0);
 pub(super) static LAST_NON_GEMINI_FRONT_TARGET: AtomicU64 = AtomicU64::new(0);
 pub(super) static BACKGROUND_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static OWN_PANEL_VISIBLE: AtomicBool = AtomicBool::new(false);
+pub(super) static OWN_PANEL_WINDOW_ID: AtomicU32 = AtomicU32::new(0);
 pub(super) static MENU_INTERACTION_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +56,13 @@ pub(super) fn is_eligible_front_pid(
     candidate_pid > 0
         && Some(candidate_pid) != gemini_pid
         && (candidate_pid != own_pid || own_panel_visible)
+}
+
+fn resolve_window_id_for_pid(pid: i32) -> Option<u32> {
+    if pid == std::process::id() as i32 {
+        return own_panel_window_id();
+    }
+    crate::gemini::ax::focused_window_id(pid)
 }
 
 thread_local! {
@@ -107,9 +115,13 @@ define_class!(
                 std::process::id() as i32,
                 is_own_panel_visible(),
             ) {
-                let preserved_wid = load_front_target()
-                    .filter(|t| t.pid == activated_pid)
-                    .and_then(|t| t.wid);
+                let preserved_wid = if activated_pid == std::process::id() as i32 {
+                    own_panel_window_id()
+                } else {
+                    load_front_target()
+                        .filter(|t| t.pid == activated_pid)
+                        .and_then(|t| t.wid)
+                };
                 store_front_target(activated_pid, preserved_wid);
             }
         }
@@ -172,7 +184,7 @@ pub(super) fn on_window_server_notify(event: u32) {
             std::process::id() as i32,
             is_own_panel_visible(),
         ) {
-            let fresh_wid = crate::gemini::ax::focused_window_id(front_pid).or_else(|| {
+            let fresh_wid = resolve_window_id_for_pid(front_pid).or_else(|| {
                 load_front_target()
                     .filter(|t| t.pid == front_pid)
                     .and_then(|t| t.wid)
@@ -260,6 +272,20 @@ pub fn is_own_panel_visible() -> bool {
     OWN_PANEL_VISIBLE.load(Ordering::Acquire)
 }
 
+pub fn set_own_panel_window_id(wid: u32) {
+    OWN_PANEL_WINDOW_ID.store(wid, Ordering::Release);
+}
+
+pub fn own_panel_window_id() -> Option<u32> {
+    let wid = OWN_PANEL_WINDOW_ID.load(Ordering::Acquire);
+    (wid != 0).then_some(wid)
+}
+
+pub fn record_own_panel_focused() {
+    OWN_PANEL_VISIBLE.store(true, Ordering::Release);
+    store_front_target(std::process::id() as i32, own_panel_window_id());
+}
+
 pub struct MenuInteractionGuard;
 
 /// Temporarily suspend asynchronous `AppObserver` / `NSWorkspace` focus-yank callbacks while an
@@ -309,6 +335,14 @@ pub fn record_frontmost_non_gemini_target() -> Option<FocusTarget> {
         return load_front_target().filter(|t| {
             alive(t.pid) && is_eligible_front_pid(t.pid, gemini_pid, own_pid, panel_visible)
         });
+    }
+    if panel_visible && sls_front == Some(own_pid) {
+        let target = FocusTarget {
+            pid: own_pid,
+            wid: own_panel_window_id(),
+        };
+        store_front_target(target.pid, target.wid);
+        return Some(target);
     }
     // Query WindowServer/HIServices directly first so Accessory apps (Spotlight, Raycast) and
     // sub-millisecond app switches not yet pumped by main-thread NSWorkspace are captured accurately,
@@ -371,6 +405,15 @@ pub fn is_gemini_frontmost() -> bool {
 }
 
 pub(super) fn activate_focus_target(target: FocusTarget) -> bool {
+    // Re-activating our own Accessory (`UIElement`) control panel above a Regular app requires
+    // AppKit `ActivateIgnoringOtherApps`; SkyLight alone can leave it behind the underlying app.
+    if target.pid == std::process::id() as i32 {
+        #[allow(deprecated)]
+        let opts = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+        let activated = NSRunningApplication::currentApplication().activateWithOptions(opts);
+        let sls = crate::gemini::skylight::activate_window_or_process(target.pid, target.wid);
+        return activated || sls;
+    }
     // 1. Prefer SkyLight `_SLPSSetFrontProcessWithOptions` + `SLPSPostEventRecordTo`:
     //    bypasses macOS 14+ Cooperative Activation throttling from background daemons and
     //    restores the exact `CGWindowID` as key window without raising unrelated windows.
@@ -408,7 +451,7 @@ pub(super) fn force_restore_focus_target(preferred: Option<FocusTarget>) -> bool
         .filter(|t| t.pid == tp)
         .and_then(|t| t.wid)
         .or_else(|| {
-            let w = crate::gemini::ax::focused_window_id(tp);
+            let w = resolve_window_id_for_pid(tp);
             if w.is_some() {
                 store_front_target(tp, w);
             }
@@ -525,6 +568,27 @@ impl FocusPreserver {
 
     pub fn restore_if_stolen(&self) {
         let _ = self.step_enforce();
+    }
+
+    /// If our own Accessory control panel was the focused target before an operation (such as
+    /// `open -g -j` launching Gemini hidden) and macOS promoted the underlying Regular app in its
+    /// place, re-activate our control panel so it does not disappear behind other windows.
+    pub(super) fn restore_own_panel_if_displaced(&self) {
+        if !self.enabled || !is_own_panel_visible() {
+            return;
+        }
+        let own_pid = std::process::id() as i32;
+        let Some(prev) = self.prev_target.filter(|t| t.pid == own_pid) else {
+            return;
+        };
+        if crate::gemini::skylight::frontmost_pid() != Some(own_pid) {
+            let target = FocusTarget {
+                pid: own_pid,
+                wid: prev.wid.or_else(own_panel_window_id),
+            };
+            let _ = activate_focus_target(target);
+            store_front_target(target.pid, target.wid);
+        }
     }
 
     /// Poll briefly after an asynchronous cross-process operation (e.g. URL scheme open,

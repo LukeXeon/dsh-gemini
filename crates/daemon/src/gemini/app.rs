@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -557,6 +557,7 @@ pub fn launch_hidden() -> Result<(), String> {
         .status()
         .map_err(|e| format!("无法启动 Gemini：{e}"))?;
     focus.restore_settled(Duration::from_millis(90));
+    focus.restore_own_panel_if_displaced();
     if !st.success() {
         return Err(format!("open 启动 Gemini 失败（{st}）"));
     }
