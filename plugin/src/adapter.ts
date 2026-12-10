@@ -96,7 +96,6 @@ export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
     warn(message: string): void
   }
   getInFlightMcpCalls?: () => number
-  hasPendingNextStep?: (sessionId: string) => boolean
   onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined) => void
   decideExternalCardApproval?: (ctx: ExternalCardApprovalContext) => Promise<'allow' | 'deny' | 'ignore'>
 }
@@ -116,7 +115,6 @@ export class GeminiDesktopAdapter {
   private readonly streamIdleTimeoutMs: number
   private readonly logger?: AdapterExtraOptions['logger']
   private readonly getInFlightMcpCalls?: () => number
-  private readonly hasPendingNextStep?: (sessionId: string) => boolean
   private readonly onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined) => void
   private readonly decideExternalCardApproval?: (
     ctx: ExternalCardApprovalContext,
@@ -144,7 +142,6 @@ export class GeminiDesktopAdapter {
       : DEFAULT_STREAM_IDLE_TIMEOUT_MS
     this.logger = extraOptions.logger
     this.getInFlightMcpCalls = extraOptions.getInFlightMcpCalls
-    this.hasPendingNextStep = extraOptions.hasPendingNextStep
     this.onActiveToolsChange = extraOptions.onActiveToolsChange
     this.decideExternalCardApproval = extraOptions.decideExternalCardApproval
     const persisted = loadPersistedModelCatalog(this.modelCatalogPath)
@@ -320,8 +317,6 @@ export class GeminiDesktopAdapter {
       const existing = this.activeRegistry.getTurn(sid)
       if (existing) {
         const existingSync = this.syncStore.getSync(sid)
-        const isOnlyWaitAgent = existing.awaitingResults.size > 0
-          && [...existing.awaitingResults.values()].every(c => c.name === 'wait_agent')
         const modelChanged = existing.requestedModel !== undefined
           && existing.requestedModel !== options.model
         if (modelChanged) {
@@ -333,11 +328,8 @@ export class GeminiDesktopAdapter {
           || modelChanged
           || !existing.hasAwaitingResults()
           || hasStepInterruptingInput(
-            options.messages,
-            existing.syncedCount,
             existingSync?.systemHash,
             currentSysInfo.hash,
-            isOnlyWaitAgent,
           )
         if (!mustInterruptExisting) {
           existing.resumeStep()
@@ -471,9 +463,6 @@ export class GeminiDesktopAdapter {
         turnCreated = true
         if (sid) {
           this.activeRegistry.registerTurn?.(sid, turn)
-          if (this.hasPendingNextStep?.(sid)) {
-            turn.preemptForNextStep()
-          }
         }
       } finally {
         if (!turnCreated && hasExplicitTools) {
@@ -498,6 +487,7 @@ export class GeminiDesktopAdapter {
     let stepReasoning = ''
     let textBlockIndex: number | null = null
     let stepText = ''
+    let stepEmittedText = ''
     let nextBlockIndex = 0
     let finishedReason: 'stop' | 'tool-calls' | 'aborted' | 'error' = 'stop'
     let completedNormally = false
@@ -590,9 +580,6 @@ export class GeminiDesktopAdapter {
       turn.attachSessionLeave(heldLeave)
       if (sid) {
         this.activeRegistry.registerTurn?.(sid, turn)
-        if (this.hasPendingNextStep?.(sid)) {
-          turn.preemptForNextStep()
-        }
       }
       return true
     }
@@ -777,6 +764,7 @@ export class GeminiDesktopAdapter {
           if (textDelta) {
             allowPostToolReplacement = false
             stepText += textDelta
+            stepEmittedText += textDelta
             if (reasoningBlockIndex !== null && !reasoningClosed) {
               reasoningClosed = true
               yield {
@@ -807,6 +795,7 @@ export class GeminiDesktopAdapter {
           if (finalDelta) {
             allowPostToolReplacement = false
             stepText += finalDelta
+            stepEmittedText += finalDelta
             if (reasoningBlockIndex !== null && !reasoningClosed) {
               reasoningClosed = true
               yield {
@@ -880,6 +869,14 @@ export class GeminiDesktopAdapter {
       const stepReplayState = turn.activeChatId
         ? buildReplayEnvelope(turn.activeChatId, turn.syncedCount)
         : undefined
+      const stepUsage = estimateTurnUsage({
+        system: options.system,
+        messages: options.messages,
+        syncedCount: replay?.syncedCount,
+        reasoningText: stepReasoning,
+        outputText: stepEmittedText,
+      })
+      yield { type: 'usage', usage: stepUsage }
       yield {
         type: 'finish',
         reason: { kind: 'tool-calls' },

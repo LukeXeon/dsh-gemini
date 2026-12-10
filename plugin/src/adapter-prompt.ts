@@ -299,38 +299,16 @@ function isEmptyAssistantPlaceholder(msg: RequestMessage): boolean {
 }
 
 /**
- * Returns true when `messages.slice(syncedCount)` carries a user `⬆️` steer, a mid-turn DSH
- * context injection (`agent.inject` / `additionalContexts`), or a `<dsh-mode-update>` system hash
- * change that requires interrupting an active/parked Gemini turn and delivering a real prompt
- * rather than burying instructions inside an MCP `<functionResponse>`.
+ * Returns true only when system/developer instructions changed mid-turn (e.g. Plan Mode
+ * toggle). Mid-turn user steers, context injections, and background notifications do NOT
+ * interrupt a parked Gemini turn — they are delivered smoothly alongside the MCP tool
+ * result via `appendNewInput()` (`<dsh-new-input>` / `<dsh-runtime-context>`).
  */
 export function hasStepInterruptingInput(
-  messages: readonly RequestMessage[],
-  syncedCount: number,
   prevSystemHash: string | undefined,
   currentSystemHash: string | undefined,
-  allowNonHumanRelayForWaitAgent = false,
 ): boolean {
-  if (prevSystemHash && currentSystemHash && prevSystemHash !== currentSystemHash) {
-    return true
-  }
-  const start = Math.max(0, Math.min(messages.length, syncedCount))
-  for (let i = start; i < messages.length; i++) {
-    const m = messages[i]
-    if (!m || m.role !== 'user') continue
-    if (isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m) || isEmptyRetryMarker(m)) {
-      continue
-    }
-    const kind = getMessageSourceKind(m)
-    if (kind === 'runtime-context') {
-      continue
-    }
-    if (allowNonHumanRelayForWaitAgent && kind !== 'user' && getHumanRpcId(m) === undefined) {
-      continue
-    }
-    return true
-  }
-  return false
+  return Boolean(prevSystemHash && currentSystemHash && prevSystemHash !== currentSystemHash)
 }
 
 /**
@@ -619,7 +597,10 @@ export async function appendNewInput(
   if (texts.length > 0 || images.length > 0) {
     const body = texts.length > 0 ? texts.join('\n\n') : '(见附带的图片)'
     result.content.push(
-      { type: 'text', text: `<dsh-new-input>\n以下是执行工具期间新收到的输入（用户补充消息或子代理/后台任务通知）：\n${body}\n</dsh-new-input>` },
+      {
+        type: 'text',
+        text: `<dsh-new-input>\n以下是执行工具期间新收到的用户插话、上下文注入或系统通知，请立即结合这些最新指示调整后续操作：\n${body}\n</dsh-new-input>`,
+      },
       ...images,
     )
   }

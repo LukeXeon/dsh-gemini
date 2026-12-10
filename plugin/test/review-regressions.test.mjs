@@ -451,7 +451,7 @@ test('Archive waits for in-flight stopTurn settlement, skips blacklisting when d
   }
 })
 
-test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/tool turns, preserve unsynced tool results + >16k tail mode updates, and never drop unsubmitted prompts', async () => {
+test('Mid-turn ⬆️ steer and context injection piggyback on MCP tool results without interrupting Gemini, while system-prompt mode updates cleanly interrupt with >16k tail delta', async () => {
   const turnPayloads = []
   const stopCalls = []
   let activeSseRes = null
@@ -469,7 +469,7 @@ test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/t
       const send = ev => res.write(`data: ${JSON.stringify(ev)}\n\n`)
 
       if (turnAttempt === 1) {
-        // Scenario A Step 1: Gemini starts thinking (0 markdown text yet) and holds open
+        // Scenario A: Gemini stays open across tool calls so steer & context injection piggyback on MCP results
         send({ type: 'started', chatId: 'chat_steer_live', turnId: payload.turnId })
         send({
           type: 'observation',
@@ -482,42 +482,14 @@ test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/t
         return
       }
 
-      if (turnAttempt === 2) {
-        // Scenario A Step 2: immediately receives supplemented prompt on same chat_steer_live,
-        // then calls `edit` tool so we can test Scenario C (mid-tool steer + >16k system tail delta)!
-        activeSseRes = res
-        send({ type: 'started', chatId: payload.chatId ?? 'chat_steer_live', turnId: payload.turnId })
-        return
-      }
-
-      if (turnAttempt === 3) {
-        // Scenario C Step 3: receives <dsh-mode-update> tail delta + <dsh-tool-results> + steered msg
-        send({ type: 'started', chatId: payload.chatId ?? 'chat_steer_live', turnId: payload.turnId })
-        send({
-          type: 'done',
-          chatId: payload.chatId ?? 'chat_steer_live',
-          turnId: payload.turnId,
-          reason: 'completed',
-          markdown: '已收到补充上下文与工具结果并完成任务',
-        })
-        res.end()
-        return
-      }
-
-      if (turnAttempt === 4) {
-        // Scenario B Step 1: pre-submit hold (neither `submitted` nor `started` sent yet!)
-        activeSseRes = res
-        return
-      }
-
-      // Scenario B Step 2: sends BOTH unsubmitted prompt 1 AND steered prompt 2 together
-      send({ type: 'started', chatId: 'chat_presubmit_ok', turnId: payload.turnId })
+      // Scenario B: receives <dsh-mode-update> tail delta + <dsh-tool-results> after Plan Mode toggle
+      send({ type: 'started', chatId: payload.chatId ?? 'chat_steer_live', turnId: payload.turnId })
       send({
         type: 'done',
-        chatId: 'chat_presubmit_ok',
+        chatId: payload.chatId ?? 'chat_steer_live',
         turnId: payload.turnId,
         reason: 'completed',
-        markdown: '合并处理完成',
+        markdown: '已收到模式切换与工具结果并完成任务',
       })
       res.end()
       return
@@ -528,14 +500,12 @@ test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/t
       stopCalls.push(turnId)
       try { activeSseRes?.end() } catch {}
       activeSseRes = null
-      // Attempt 4 was NOT submitted yet; Attempts 1 & 2 WERE submitted on `chat_steer_live`
-      const isPreSubmitAttempt = turnAttempt === 4
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({
         ok: true,
-        submitted: !isPreSubmitAttempt,
+        submitted: true,
         stopped: true,
-        ...(isPreSubmitAttempt ? {} : { chatId: 'chat_steer_live' }),
+        chatId: 'chat_steer_live',
       }))
       return
     }
@@ -619,7 +589,8 @@ test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/t
     for (let i = 0; i < 40 && turnPayloads.length < 1; i++) await new Promise(r => setTimeout(r, 15))
     await new Promise(r => setTimeout(r, 30))
 
-    // User clicks ⬆️ while Gemini is thinking (0 markdown text emitted so far!)
+    // Scenario A: Even if `agent/inbox/spliced` fires while Gemini is thinking, we do NOT preempt/stop Gemini;
+    // Gemini calls `edit` via MCP, and the steer + context injection piggyback seamlessly on the MCP result!
     const steeredUserMsg = {
       role: 'user',
       content: '等一下，先把上下文改成 512k！',
@@ -634,38 +605,9 @@ test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/t
       { id: 'sess_steer' },
       { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [steeredUserMsg] } },
     )
+    assert.equal(stopCalls.length, 0, 'inbox splice must NOT interrupt/stop an active Gemini turn')
 
-    const step1Chunks = await step1Promise
-    const step1Finish = step1Chunks.at(-1)
-    assert.equal(step1Finish.type, 'finish')
-    assert.equal(step1Finish.reason.kind, 'stop', 'preempted thinking step must settle as stop (not EMPTY_RESPONSE or aborted) so agent-loop claims next-step immediately')
-    assert.equal(step1Finish.replayState.response.geminiChatId, 'chat_steer_live')
-    assert.equal(stopCalls.length, 1, 'daemon stopTurn must be invoked immediately on ⬆️ steer')
-
-    // Step 2 immediately sends steeredUserMsg + injectedNotice into the SAME chat_steer_live
-    const step1ReasoningBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'reasoning')?.block
-    const step1AssistantMsg = {
-      role: 'assistant',
-      content: step1ReasoningBlock ? [step1ReasoningBlock] : [],
-      source: { provider: 'gemini-desktop', model: 'Carbon', replayState: step1Finish.replayState },
-    }
-    const step2Messages = [msg1, step1AssistantMsg, steeredUserMsg, injectedNotice]
-    const step2Promise = drain({
-      provider: 'gemini-desktop',
-      model: 'Carbon',
-      sessionId: 'sess_steer',
-      system: largeBaseSystem,
-      messages: step2Messages,
-    })
-
-    for (let i = 0; i < 40 && turnPayloads.length < 2; i++) await new Promise(r => setTimeout(r, 15))
-    assert.equal(turnPayloads[1].chatId, 'chat_steer_live')
-    assert.match(turnPayloads[1].text, /先把上下文改成 512k/)
-    assert.match(turnPayloads[1].text, /\[background-job\] lint finished with 0 warnings/)
-    assert.doesNotMatch(turnPayloads[1].text, /重构整个模块并跑全量构建/, 'already delivered msg1 must not be duplicated')
-
-    // During Step 2, Gemini calls `edit` via MCP
-    const mcpCallPromise = fetch(mcpUrl, {
+    const mcpCall1Promise = fetch(mcpUrl, {
       method: 'POST',
       headers: { authorization: `Bearer ${mcpToken}`, 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -679,24 +621,19 @@ test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/t
       }),
     }).then(r => r.json())
 
-    const step2Chunks = await step2Promise
-    assert.equal(step2Chunks.at(-1).reason.kind, 'tool-calls')
-    const editCallBlock = step2Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+    const step1Chunks = await step1Promise
+    assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
+    const step1Usage = step1Chunks.find(c => c.type === 'usage')
+    assert.ok(step1Usage && step1Usage.usage.inputTokens > 0, 'first tool-calls step must emit usage so DSH ContextMeter renders immediately')
+    const editCallBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
 
-    // While tool ran, `edit` succeeded AND user toggled Plan Mode (tail paragraph >20KB offset!) + pushed another ⬆️ steer
-    const tailPlanSection = 'PLAN MODE ACTIVE: Do not mutate additional files until plan is approved.'
-    const updatedSystem = `${largeBaseSystem}\n\n${tailPlanSection}`
-    const midToolSteer = {
-      role: 'user',
-      content: '只保留刚才那处 edit，接着直接汇报结果',
-      source: { kind: 'user', rpcId: 'rpc-a3' },
-    }
-    const step3Messages = [
-      ...step2Messages,
+    // Step 2 resumes the SAME parked turn without stopping Gemini, delivering tool output + <dsh-new-input> together
+    const step2Messages = [
+      msg1,
       {
         role: 'assistant',
         content: [editCallBlock],
-        source: { provider: 'gemini-desktop', model: 'Carbon', replayState: step2Chunks.at(-1).replayState },
+        source: { provider: 'gemini-desktop', model: 'Carbon', replayState: step1Chunks.at(-1).replayState },
       },
       {
         role: 'tool',
@@ -704,7 +641,62 @@ test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/t
         content: [{ type: 'text', text: 'Successfully updated adapter.ts (contextWindow = 512_000)' }],
         isError: false,
       },
-      midToolSteer,
+      steeredUserMsg,
+      injectedNotice,
+    ]
+    const step2Promise = drain({
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      sessionId: 'sess_steer',
+      system: largeBaseSystem,
+      messages: step2Messages,
+    })
+
+    const mcp1Json = await mcpCall1Promise
+    assert.equal(mcp1Json.result.isError, false, 'parked MCP call must succeed without interruption')
+    const mcp1Text = mcp1Json.result.content.map(b => b.text).join('\n')
+    assert.match(mcp1Text, /Successfully updated adapter\.ts/)
+    assert.match(mcp1Text, /<dsh-new-input>/)
+    assert.match(mcp1Text, /先把上下文改成 512k/)
+    assert.match(mcp1Text, /\[background-job\] lint finished with 0 warnings/)
+    assert.equal(stopCalls.length, 0, 'piggybacking steer/context on MCP result must not stop Gemini')
+    assert.equal(turnPayloads.length, 1, 'no new Gemini turn should be opened for steer/context injection')
+
+    // Scenario B: Next MCP call occurs, then Plan Mode toggles (>20KB tail system prompt change) ->
+    // systemHash change DOES interrupt the parked turn and delivers <dsh-mode-update> tail delta cleanly.
+    const mcpCall2Promise = fetch(mcpUrl, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${mcpToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 202,
+        method: 'tools/call',
+        params: {
+          name: 'read',
+          arguments: { _dsh_sid: 'sess_steer', file_path: 'adapter.ts' },
+        },
+      }),
+    }).then(r => r.json())
+
+    const step2Chunks = await step2Promise
+    assert.equal(step2Chunks.at(-1).reason.kind, 'tool-calls')
+    const readCallBlock = step2Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+
+    const tailPlanSection = 'PLAN MODE ACTIVE: Do not mutate additional files until plan is approved.'
+    const updatedSystem = `${largeBaseSystem}\n\n${tailPlanSection}`
+    const step3Messages = [
+      ...step2Messages,
+      {
+        role: 'assistant',
+        content: [readCallBlock],
+        source: { provider: 'gemini-desktop', model: 'Carbon', replayState: step2Chunks.at(-1).replayState },
+      },
+      {
+        role: 'tool',
+        toolCallId: readCallBlock.id,
+        content: [{ type: 'text', text: 'read adapter.ts ok' }],
+        isError: false,
+      },
     ]
 
     const step3Chunks = await drain({
@@ -714,47 +706,17 @@ test('Mid-turn ⬆️ steer and context injection immediately preempt thinking/t
       system: updatedSystem,
       messages: step3Messages,
     })
-    const cancelledMcpJson = await mcpCallPromise
-    assert.equal(cancelledMcpJson.result.isError, true, 'parked MCP call is cleanly settled when turn is interrupted for real prompt delivery')
-    assert.equal(stopCalls.length, 2, 'parked Gemini turn must be stopped before sending supplemented prompt')
-    assert.equal(turnPayloads.length, 3)
-    assert.equal(turnPayloads[2].chatId, 'chat_steer_live')
-    assert.match(turnPayloads[2].text, /<dsh-mode-update>/)
-    assert.match(turnPayloads[2].text, /PLAN MODE ACTIVE: Do not mutate additional files/)
-    assert.doesNotMatch(turnPayloads[2].text, /Base instructions header\./, 'delta <dsh-mode-update> must not re-dump unchanged 20KB base boilerplate')
-    assert.match(turnPayloads[2].text, /<dsh-tool-results>/)
-    assert.match(turnPayloads[2].text, /\[tool edit\]\nSuccessfully updated adapter\.ts \(contextWindow = 512_000\)/)
-    assert.match(turnPayloads[2].text, /只保留刚才那处 edit，接着直接汇报结果/)
+    const cancelledMcp2Json = await mcpCall2Promise
+    assert.equal(cancelledMcp2Json.result.isError, true, 'parked MCP call is cleanly settled when systemHash changes')
+    assert.equal(stopCalls.length, 1, 'parked Gemini turn must be stopped when system prompt mode changes')
+    assert.equal(turnPayloads.length, 2)
+    assert.equal(turnPayloads[1].chatId, 'chat_steer_live')
+    assert.match(turnPayloads[1].text, /<dsh-mode-update>/)
+    assert.match(turnPayloads[1].text, /PLAN MODE ACTIVE: Do not mutate additional files/)
+    assert.doesNotMatch(turnPayloads[1].text, /Base instructions header\./, 'delta <dsh-mode-update> must not re-dump unchanged 20KB base boilerplate')
+    assert.match(turnPayloads[1].text, /<dsh-tool-results>/)
+    assert.match(turnPayloads[1].text, /\[tool read\]\nread adapter\.ts ok/)
     assert.equal(step3Chunks.at(-1).reason.kind, 'stop')
-
-    // Scenario B: Pre-submit preemption on a brand-new session (`submitted: false`) must NEVER drop the first message!
-    const preMsg1 = { role: 'user', content: '第一条还没来得及发进输入框的消息', source: { kind: 'user', rpcId: 'rpc-b1' } }
-    const preMsg2 = { role: 'user', content: '紧接着点 ⬆️ 推上来的补充要求', source: { kind: 'user', rpcId: 'rpc-b2' } }
-    nextStepQueues.set('sess_presubmit', [preMsg2])
-    const preStep1Chunks = await drain({
-      provider: 'gemini-desktop',
-      model: 'Carbon',
-      sessionId: 'sess_presubmit',
-      messages: [preMsg1],
-    })
-    nextStepQueues.set('sess_presubmit', [])
-    assert.equal(preStep1Chunks.at(-1).reason.kind, 'stop')
-    assert.equal(preStep1Chunks.at(-1).replayState, undefined, 'unsubmitted turn must not advance replayState syncedCount')
-
-    const preStep2Chunks = await drain({
-      provider: 'gemini-desktop',
-      model: 'Carbon',
-      sessionId: 'sess_presubmit',
-      messages: [
-        preMsg1,
-        { role: 'assistant', content: [], source: { provider: 'gemini-desktop', model: 'Carbon' } },
-        preMsg2,
-      ],
-    })
-    assert.equal(preStep2Chunks.at(-1).reason.kind, 'stop')
-    assert.equal(turnPayloads.length, 5)
-    assert.match(turnPayloads[4].text, /第一条还没来得及发进输入框的消息/)
-    assert.match(turnPayloads[4].text, /紧接着点 ⬆️ 推上来的补充要求/)
   } finally {
     DaemonClient.prototype.registerMcp = origRegister
     setXpcTransportFactoryForTest(null)
