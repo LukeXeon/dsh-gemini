@@ -277,6 +277,10 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
         { type: 'user/message', seq: 4, data: { role: 'user', content: '手动命名会话', source: { kind: 'user' } } },
         { type: 'session/title', seq: 9, data: { title: '用户自定义固定标题', messageSeqs: [4], source: { kind: 'user' } } },
       ],
+      sess_subagent: [
+        { type: 'user/message', seq: 10, data: { role: 'user', content: '子代理委托任务', source: { kind: 'agent-message' } } },
+        { type: 'user/message', seq: 11, data: { role: 'user', content: 'AGENTS.md', source: { kind: 'agent-instructions' } } },
+      ],
     }
     const makeMockSession = id => ({
       id,
@@ -343,6 +347,19 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       const pinnedTitles = sessionLogs.sess_pinned.filter(e => e.type === 'session/title')
       assert.equal(pinnedTitles.length, 1)
       assert.equal(pinnedTitles[0].data.title, '用户自定义固定标题')
+
+      // Subagent sessions without any human `user/message` (`source.kind === 'user'`) must NEVER
+      // receive a provider `session/title` citing non-human seqs (causes V4 SessionFormatError).
+      for await (const _ of capturedAdapter.stream({
+        provider: 'gemini-desktop',
+        model: 'Carbon',
+        sessionId: 'sess_subagent',
+        messages: [{ role: 'user', content: '子代理委托任务' }],
+      })) {
+        // drain
+      }
+      const subagentTitles = sessionLogs.sess_subagent.filter(e => e.type === 'session/title')
+      assert.equal(subagentTitles.length, 0)
     } finally {
       setXpcTransportFactoryForTest(null)
       effectCleanup?.()

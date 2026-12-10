@@ -57,22 +57,22 @@ function inspectSessionTitleEvents(session: SessionLike): {
   }
 
   let firstUserSeq: number | undefined
-  let fallbackAnyUserSeq: number | undefined
   let latestTitle: string | undefined
   let latestSourceKind: string | undefined
 
   for (const ev of events) {
     if (!ev || typeof ev !== 'object') continue
     if (ev.type === 'user/message' && typeof ev.seq === 'number') {
-      if (fallbackAnyUserSeq === undefined) {
-        fallbackAnyUserSeq = ev.seq
-      }
       if (firstUserSeq === undefined) {
         const dataObj = (ev.data && typeof ev.data === 'object') ? ev.data as Record<string, unknown> : undefined
         const srcObj = (dataObj?.source && typeof dataObj.source === 'object')
           ? dataObj.source as Record<string, unknown>
           : undefined
-        if (!srcObj || srcObj.kind === 'user') {
+        // DSH V4 SessionFormatError: `session/title` with non-user source MUST cite
+        // distinct earlier human `user/message` events (`data.source.kind === 'user'`).
+        // Subagent sessions only have `agent-message` / `runtime-context` / etc. and
+        // must never be backfilled with a provider `session/title` citing non-human seqs.
+        if (srcObj?.kind === 'user') {
           firstUserSeq = ev.seq
         }
       }
@@ -91,7 +91,7 @@ function inspectSessionTitleEvents(session: SessionLike): {
   }
 
   return {
-    firstUserSeq: firstUserSeq ?? fallbackAnyUserSeq,
+    firstUserSeq,
     latestTitle,
     latestSourceKind,
   }
