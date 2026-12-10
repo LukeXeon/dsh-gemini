@@ -1,16 +1,15 @@
 import { useEffect, useRef } from 'react'
 import * as echarts from 'echarts/core'
-import { BarChart, HeatmapChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent, VisualMapComponent } from 'echarts/components'
+import { BarChart, CustomChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { ECElementEvent, EChartsCoreOption } from 'echarts/core'
 
 echarts.use([
   BarChart,
-  HeatmapChart,
+  CustomChart,
   GridComponent,
   TooltipComponent,
-  VisualMapComponent,
   CanvasRenderer,
 ])
 
@@ -31,7 +30,9 @@ export function EChartView({
 }: EChartViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const chartRef = useRef<echarts.ECharts | null>(null)
+  const optionRef = useRef(option)
   const onClickRef = useRef(onClick)
+
   useEffect(() => {
     onClickRef.current = onClick
   }, [onClick])
@@ -42,16 +43,25 @@ export function EChartView({
 
     const chart = echarts.init(el, undefined, { renderer: 'canvas' })
     chartRef.current = chart
+    chart.setOption(optionRef.current, { notMerge: true })
 
     const handleClick = (params: ECElementEvent) => {
       onClickRef.current?.(params)
     }
     chart.on('click', handleClick)
 
+    let lastW = el.clientWidth
+    let lastH = el.clientHeight
     let ro: ResizeObserver | null = null
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => {
-        chart.resize()
+        const w = el.clientWidth
+        const h = el.clientHeight
+        if (w > 0 && h > 0 && (w !== lastW || h !== lastH)) {
+          lastW = w
+          lastH = h
+          chart.resize()
+        }
       })
       ro.observe(el)
     }
@@ -65,7 +75,8 @@ export function EChartView({
   }, [])
 
   useEffect(() => {
-    chartRef.current?.setOption(option, { notMerge: true })
+    optionRef.current = option
+    chartRef.current?.setOption(option, { notMerge: false, lazyUpdate: true })
   }, [option])
 
   return (
@@ -88,13 +99,16 @@ export interface ChartPalette {
   segHour: string
   segHourPeak: string
   accent: string
+  hoverBg: string
   labelPrimary: string
   labelSecondary: string
   labelTertiary: string
+  borderL1: string
   borderL2: string
   borderL3: string
   tooltipBg: string
   tooltipText: string
+  tooltipMain: string
   tooltipSub: string
 }
 
@@ -107,23 +121,26 @@ export const FALLBACK_PALETTE: ChartPalette = {
   segHour: '#4c8dff',
   segHourPeak: '#2ea043',
   accent: '#4c8dff',
+  hoverBg: 'rgba(128, 128, 128, 0.08)',
   labelPrimary: '#1f2328',
   labelSecondary: '#57606a',
   labelTertiary: '#8c959f',
+  borderL1: 'rgba(128, 128, 128, 0.12)',
   borderL2: 'rgba(128, 128, 128, 0.2)',
   borderL3: 'rgba(128, 128, 128, 0.3)',
   tooltipBg: 'rgba(28, 31, 36, 0.94)',
   tooltipText: '#f6f8fa',
-  tooltipSub: '#b1bac4',
+  tooltipMain: '#d0d7de',
+  tooltipSub: '#8b949e',
 }
 
 function resolveCssColor(expr: string, fallback: string): string {
   if (typeof document === 'undefined' || !document.body) return fallback
   const probe = document.createElement('span')
-  probe.style.color = expr
+  probe.style.backgroundColor = expr
   probe.style.display = 'none'
   document.body.appendChild(probe)
-  const resolved = window.getComputedStyle(probe).color
+  const resolved = window.getComputedStyle(probe).backgroundColor
   probe.remove()
   return resolved && resolved !== 'rgba(0, 0, 0, 0)' ? resolved : fallback
 }
@@ -147,13 +164,16 @@ export function readChartPalette(): ChartPalette {
     segHour: resolveCssColor('var(--seg-hour)', FALLBACK_PALETTE.segHour),
     segHourPeak: resolveCssColor('var(--seg-hour-peak)', FALLBACK_PALETTE.segHourPeak),
     accent: resolveCssColor('var(--dsw-alias-state-business-primary)', FALLBACK_PALETTE.accent),
+    hoverBg: resolveCssColor('var(--dsw-alias-interactive-bg-hover)', FALLBACK_PALETTE.hoverBg),
     labelPrimary: resolveCssColor('var(--dsw-alias-label-primary)', FALLBACK_PALETTE.labelPrimary),
     labelSecondary: resolveCssColor('var(--dsw-alias-label-secondary)', FALLBACK_PALETTE.labelSecondary),
     labelTertiary: resolveCssColor('var(--dsw-alias-label-tertiary)', FALLBACK_PALETTE.labelTertiary),
+    borderL1: resolveCssColor('var(--dsw-alias-border-l1)', FALLBACK_PALETTE.borderL1),
     borderL2: resolveCssColor('var(--dsw-alias-border-l2)', FALLBACK_PALETTE.borderL2),
     borderL3: resolveCssColor('var(--dsw-alias-border-l3)', FALLBACK_PALETTE.borderL3),
     tooltipBg: resolveCssColor('var(--dsw-alias-hovercard-bg)', FALLBACK_PALETTE.tooltipBg),
     tooltipText: resolveCssColor('var(--dsw-alias-hovercard-label-primary)', FALLBACK_PALETTE.tooltipText),
+    tooltipMain: resolveCssColor('var(--dsw-alias-hovercard-label-secondary)', FALLBACK_PALETTE.tooltipMain),
     tooltipSub: resolveCssColor('var(--dsw-alias-hovercard-label-tertiary)', FALLBACK_PALETTE.tooltipSub),
   }
 }

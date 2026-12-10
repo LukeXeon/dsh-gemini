@@ -164,7 +164,7 @@
 .heatmap-echart {
   width: 100%;
   min-width: 478px;
-  height: 126px;
+  height: 136px;
 }
 
 .heatmap-foot {
@@ -309,7 +309,7 @@
 /* ECharts Analytics Canvas */
 .analytics-echart {
   width: 100%;
-  height: 152px;
+  height: 146px;
 }
 
 /* Model Breakdown List */

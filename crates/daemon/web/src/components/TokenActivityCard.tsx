@@ -21,7 +21,7 @@ import {
   type HeatmapCellItem,
 } from '../utils/activity'
 import { fmtExact, fmtNum } from '../utils/format'
-import { EChartView, FALLBACK_PALETTE, readChartPalette, type ChartPalette } from './EChartView'
+import { EChartView, readChartPalette, type ChartPalette } from './EChartView'
 
 interface TokenActivityCardProps {
   tokenUsage: TokenUsageTelemetry | undefined
@@ -38,6 +38,7 @@ const RANGE_OPTIONS: Array<{ id: ActivityRange; label: string }> = [
 ]
 
 const WEEKDAY_Y_LABELS = ['周一', '', '周三', '', '周五', '', '周日']
+const HEATMAP_CELL_GAP = 3
 
 function escapeHtml(s: string): string {
   return s
@@ -54,12 +55,12 @@ function buildTooltipHtml(
   sub?: string,
 ): string {
   const subHtml = sub
-    ? `<div style="margin-top:2px;font-size:11px;color:${palette.tooltipSub}">${escapeHtml(sub)}</div>`
+    ? `<div style="margin-top:2px;font-size:11px;line-height:16px;color:${palette.tooltipSub}">${escapeHtml(sub)}</div>`
     : ''
   return [
-    `<div style="font-variant-numeric:tabular-nums;line-height:1.45">`,
+    `<div style="font-variant-numeric:tabular-nums;line-height:18px;max-width:260px">`,
     `<div style="font-weight:500;color:${palette.tooltipText};margin-bottom:1px">${escapeHtml(title)}</div>`,
-    `<div style="font-weight:500;color:${palette.tooltipText};opacity:0.88">${escapeHtml(main)}</div>`,
+    `<div style="font-weight:500;color:${palette.tooltipMain}">${escapeHtml(main)}</div>`,
     subHtml,
     `</div>`,
   ].join('')
@@ -68,15 +69,21 @@ function buildTooltipHtml(
 function baseTooltipStyle(palette: ChartPalette) {
   return {
     confine: true,
+    transitionDuration: 0.09,
     backgroundColor: palette.tooltipBg,
-    borderWidth: 0,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+    borderWidth: 0.5,
     padding: [8, 10],
     textStyle: {
       color: palette.tooltipText,
       fontSize: 12,
     },
-    extraCssText: 'border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);',
+    extraCssText: 'border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24); pointer-events: none;',
   }
+}
+
+function segmentRadius(isTop: boolean, isBottom: boolean): [number, number, number, number] {
+  return [isTop ? 3.5 : 0, isTop ? 3.5 : 0, isBottom ? 1 : 0, isBottom ? 1 : 0]
 }
 
 export function TokenActivityCard({
@@ -89,12 +96,11 @@ export function TokenActivityCard({
   const [chartMode, setChartMode] = useState<ChartMode>('trend')
   const [pinnedDateKey, setPinnedDateKey] = useState<string | null>(null)
   const [confirmingReset, setConfirmingReset] = useState(false)
-  const [palette, setPalette] = useState<ChartPalette>(FALLBACK_PALETTE)
+  const [palette, setPalette] = useState<ChartPalette>(() => readChartPalette())
 
   useEffect(() => {
-    const syncPalette = () => setPalette(readChartPalette())
-    syncPalette()
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    const syncPalette = () => setPalette(readChartPalette())
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     mq.addEventListener('change', syncPalette)
     return () => mq.removeEventListener('change', syncPalette)
@@ -117,10 +123,15 @@ export function TokenActivityCard({
     return d
   }, [todayKey, currentHourSlot])
 
-  const norm = useMemo(
-    () => normalizeTokenUsage(tokenUsage, anchorDate),
-    [tokenUsage, anchorDate],
-  )
+  // Stabilize tokenUsage by value so 1.5s dashboard polling never triggers redundant chart redraws.
+  const tokenUsageKey = useMemo(() => JSON.stringify(tokenUsage ?? null), [tokenUsage])
+  const norm = useMemo(() => {
+    const parsed = tokenUsageKey && tokenUsageKey !== 'null'
+      ? (JSON.parse(tokenUsageKey) as TokenUsageTelemetry)
+      : undefined
+    return normalizeTokenUsage(parsed, anchorDate)
+  }, [tokenUsageKey, anchorDate])
+
   const streaks = useMemo(
     () => computeActivityStreaks(norm.daily, anchorDate),
     [norm.daily, anchorDate],
@@ -193,38 +204,27 @@ export function TokenActivityCard({
     const weekLabels = Array.from({ length: HEATMAP_WEEKS }, (_, w) => monthByWeek.get(w) ?? '')
 
     const cellLookup = new Map<string, HeatmapCellItem>()
+    // Tuple: [weekIdx, weekdayIdx, level, isTodayFlag, isSelectedFlag]
     const data: Array<{
-      value: [number, number, number]
+      value: [number, number, number, number, number]
       dayKey: string
-      itemStyle: Record<string, unknown>
     }> = []
 
     heatmap.cells.forEach((cell, idx) => {
       if (cell.isFuture) return
       const week = Math.floor(idx / 7)
       const dow = idx % 7
-      const coordKey = `${week}:${dow}`
-      cellLookup.set(coordKey, cell)
-      const isSelected = pinnedDateKey === cell.key
+      cellLookup.set(`${week}:${dow}`, cell)
+      const isSelected = pinnedDateKey === cell.key ? 1 : 0
       data.push({
-        value: [week, dow, cell.level],
+        value: [week, dow, cell.level, cell.isToday ? 1 : 0, isSelected],
         dayKey: cell.key,
-        itemStyle: {
-          color: palette.heat[cell.level],
-          borderRadius: 3,
-          borderColor: isSelected
-            ? palette.accent
-            : cell.isToday
-              ? palette.accent
-              : palette.heatBorder,
-          borderWidth: isSelected ? 2 : cell.isToday ? 1.5 : 0.6,
-        },
       })
     })
 
     return {
       animation: false,
-      grid: { top: 20, right: 6, bottom: 4, left: 32 },
+      grid: { top: 20, right: 5, bottom: 5, left: 30 },
       xAxis: {
         type: 'category',
         position: 'top',
@@ -257,7 +257,7 @@ export function TokenActivityCard({
         ...baseTooltipStyle(palette),
         trigger: 'item',
         formatter: (params: unknown) => {
-          const val = (params as { value?: [number, number, number] }).value
+          const val = (params as { value?: [number, number] }).value
           if (!val) return ''
           const cell = cellLookup.get(`${val[0]}:${val[1]}`)
           if (!cell) return ''
@@ -266,17 +266,44 @@ export function TokenActivityCard({
       },
       series: [
         {
-          type: 'heatmap',
+          type: 'custom',
+          coordinateSystem: 'cartesian2d',
+          renderItem: (_params: unknown, api: {
+            value: (idx: number) => number
+            coord: (val: [number, number]) => [number, number]
+            size: (val: [number, number]) => [number, number]
+          }) => {
+            const week = api.value(0)
+            const dow = api.value(1)
+            const level = api.value(2) as 0 | 1 | 2 | 3 | 4
+            const isToday = api.value(3) === 1
+            const isSelected = api.value(4) === 1
+            const [cx, cy] = api.coord([week, dow])
+            const [cellW, cellH] = api.size([1, 1])
+            const size = Math.max(4, Math.floor(Math.min(cellW, cellH) - HEATMAP_CELL_GAP))
+            const x = Math.round(cx - size / 2) + 0.5
+            const y = Math.round(cy - size / 2) + 0.5
+            const stroke = isSelected || isToday
+              ? palette.accent
+              : (level === 0 ? palette.heatBorder : palette.borderL1)
+            const lineWidth = isSelected ? 2 : (isToday ? 1.5 : 0.6)
+            return {
+              type: 'rect',
+              shape: { x, y, width: size, height: size, r: 3 },
+              style: {
+                fill: palette.heat[level],
+                stroke,
+                lineWidth,
+              },
+              emphasis: {
+                style: {
+                  stroke: isSelected ? palette.accent : palette.labelSecondary,
+                  lineWidth: isSelected ? 2 : 1.5,
+                },
+              },
+            }
+          },
           data,
-          itemStyle: {
-            borderRadius: 3,
-          },
-          emphasis: {
-            itemStyle: {
-              borderColor: palette.labelSecondary,
-              borderWidth: 1.5,
-            },
-          },
         },
       ],
     }
@@ -289,15 +316,16 @@ export function TokenActivityCard({
 
   const trendOption = useMemo<EChartsCoreOption>(() => {
     const xLabels = trendBars.map(b => b.xLabel)
+    const yMax = maxTrendTotal > 0 ? maxTrendTotal : 1
     return {
-      animationDuration: 220,
-      grid: { top: 10, right: 6, bottom: 22, left: 42 },
+      animation: false,
+      grid: { top: 8, right: 4, bottom: 20, left: 42 },
       tooltip: {
         ...baseTooltipStyle(palette),
         trigger: 'axis',
         axisPointer: {
           type: 'shadow',
-          shadowStyle: { color: 'rgba(128, 128, 128, 0.08)' },
+          shadowStyle: { color: palette.hoverBg },
         },
         formatter: (params: unknown) => {
           const list = Array.isArray(params) ? params : [params]
@@ -322,12 +350,14 @@ export function TokenActivityCard({
           interval: 0,
           color: palette.labelTertiary,
           fontSize: 10,
-          margin: 6,
+          margin: 5,
         },
       },
       yAxis: {
         type: 'value',
-        splitNumber: 2,
+        min: 0,
+        max: yMax,
+        interval: yMax / 2,
         axisLine: { show: false },
         axisTick: { show: false },
         splitLine: {
@@ -336,7 +366,8 @@ export function TokenActivityCard({
         axisLabel: {
           color: palette.labelTertiary,
           fontSize: 10,
-          formatter: (v: number) => fmtNum(v),
+          margin: 6,
+          formatter: (v: number) => (v <= 0 ? '0' : fmtNum(Math.round(v))),
         },
       },
       series: [
@@ -344,38 +375,68 @@ export function TokenActivityCard({
           name: '新增输入',
           type: 'bar',
           stack: 'tokens',
-          barMaxWidth: 22,
-          itemStyle: { color: palette.segIn },
-          data: trendBars.map(b => ({
-            value: b.inputTokens,
-            dayKey: b.dayKey,
-          })),
+          barMaxWidth: 24,
+          data: trendBars.map((b) => {
+            const hasIn = b.inputTokens > 0
+            const hasCache = b.cacheReadTokens > 0
+            const hasOut = b.outputTokens > 0
+            const isSelected = Boolean(b.dayKey && b.dayKey === pinnedDateKey)
+            return {
+              value: b.inputTokens,
+              dayKey: b.dayKey,
+              itemStyle: {
+                color: palette.segIn,
+                borderRadius: hasIn ? segmentRadius(!hasCache && !hasOut, true) : 0,
+                ...(isSelected && hasIn ? { borderColor: palette.accent, borderWidth: 1.5 } : {}),
+              },
+            }
+          }),
         },
         {
           name: '复用',
           type: 'bar',
           stack: 'tokens',
-          barMaxWidth: 22,
-          itemStyle: { color: palette.segCache },
-          data: trendBars.map(b => ({
-            value: b.cacheReadTokens,
-            dayKey: b.dayKey,
-          })),
+          barMaxWidth: 24,
+          data: trendBars.map((b) => {
+            const hasIn = b.inputTokens > 0
+            const hasCache = b.cacheReadTokens > 0
+            const hasOut = b.outputTokens > 0
+            const isSelected = Boolean(b.dayKey && b.dayKey === pinnedDateKey)
+            return {
+              value: b.cacheReadTokens,
+              dayKey: b.dayKey,
+              itemStyle: {
+                color: palette.segCache,
+                borderRadius: hasCache ? segmentRadius(!hasOut, !hasIn) : 0,
+                ...(isSelected && hasCache ? { borderColor: palette.accent, borderWidth: 1.5 } : {}),
+              },
+            }
+          }),
         },
         {
           name: '输出',
           type: 'bar',
           stack: 'tokens',
-          barMaxWidth: 22,
-          itemStyle: { color: palette.segOut, borderRadius: [3, 3, 0, 0] },
-          data: trendBars.map(b => ({
-            value: b.outputTokens,
-            dayKey: b.dayKey,
-          })),
+          barMaxWidth: 24,
+          data: trendBars.map((b) => {
+            const hasIn = b.inputTokens > 0
+            const hasCache = b.cacheReadTokens > 0
+            const hasOut = b.outputTokens > 0
+            const isSelected = Boolean(b.dayKey && b.dayKey === pinnedDateKey)
+            return {
+              value: b.outputTokens,
+              dayKey: b.dayKey,
+              itemStyle: {
+                color: palette.segOut,
+                borderRadius: hasOut ? segmentRadius(true, !hasIn && !hasCache) : 0,
+                ...(isSelected && hasOut ? { borderColor: palette.accent, borderWidth: 1.5 } : {}),
+              },
+            }
+          }),
         },
       ],
     }
-  }, [trendBars, palette])
+  }, [trendBars, maxTrendTotal, pinnedDateKey, palette])
 
   const handleTrendClick = useCallback((params: ECElementEvent) => {
     const idx = params.dataIndex
@@ -386,15 +447,16 @@ export function TokenActivityCard({
 
   const hoursOption = useMemo<EChartsCoreOption>(() => {
     const xLabels = norm.hourOfDay.map((_, h) => (h % 4 === 0 || h === 23 ? pad2(h) : ''))
+    const yMax = peakHours.max > 0 ? peakHours.max : 1
     return {
-      animationDuration: 220,
-      grid: { top: 10, right: 6, bottom: 22, left: 42 },
+      animation: false,
+      grid: { top: 8, right: 4, bottom: 20, left: 42 },
       tooltip: {
         ...baseTooltipStyle(palette),
         trigger: 'axis',
         axisPointer: {
           type: 'shadow',
-          shadowStyle: { color: 'rgba(128, 128, 128, 0.08)' },
+          shadowStyle: { color: palette.hoverBg },
         },
         formatter: (params: unknown) => {
           const list = Array.isArray(params) ? params : [params]
@@ -416,12 +478,14 @@ export function TokenActivityCard({
           interval: 0,
           color: palette.labelTertiary,
           fontSize: 10,
-          margin: 6,
+          margin: 5,
         },
       },
       yAxis: {
         type: 'value',
-        splitNumber: 2,
+        min: 0,
+        max: yMax,
+        interval: yMax / 2,
         axisLine: { show: false },
         axisTick: { show: false },
         splitLine: {
@@ -430,14 +494,15 @@ export function TokenActivityCard({
         axisLabel: {
           color: palette.labelTertiary,
           fontSize: 10,
-          formatter: (v: number) => fmtNum(v),
+          margin: 6,
+          formatter: (v: number) => (v <= 0 ? '0' : fmtNum(Math.round(v))),
         },
       },
       series: [
         {
           name: '活跃时段',
           type: 'bar',
-          barMaxWidth: 22,
+          barMaxWidth: 24,
           data: norm.hourOfDay.map((val) => {
             const isPeak = val >= peakHours.max * 0.78 && val > 0
             return {
@@ -445,7 +510,7 @@ export function TokenActivityCard({
               itemStyle: {
                 color: isPeak ? palette.segHourPeak : palette.segHour,
                 opacity: isPeak ? 1 : 0.78,
-                borderRadius: [3, 3, 0, 0],
+                borderRadius: [3.5, 3.5, 1, 1],
               },
             }
           }),
@@ -656,6 +721,7 @@ export function TokenActivityCard({
               <div className="analytics-empty">暂无时段分布记录</div>
             ) : (
               <EChartView
+                key="hours"
                 className="analytics-echart"
                 chartId="hours"
                 ariaLabel="24 小时活跃时段分布"
@@ -666,6 +732,7 @@ export function TokenActivityCard({
             <div className="analytics-empty">当前时间范围内暂无用量记录</div>
           ) : (
             <EChartView
+              key="trend"
               className="analytics-echart"
               chartId="trend"
               ariaLabel="Token 用量趋势"
