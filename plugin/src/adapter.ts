@@ -11,8 +11,13 @@ import type {
   PreparedAdapterCall,
   StreamChunk,
 } from './dsh-types.js'
-import type { ConfirmCardEvent, DaemonClient } from './daemon-client.js'
+import type { DaemonClient } from './daemon-client.js'
 import { estimateTurnUsage, type TokenUsageTracker } from './tokenizer.js'
+import {
+  coalesceIncomingToolCalls,
+  dispatchConfirmationCard,
+  type ExternalCardApprovalContext,
+} from './adapter-cards.js'
 import {
   DEFAULT_IMAGE_REQUEST_TARGET,
   MAX_GEMINI_IMAGES_PER_TURN,
@@ -25,6 +30,8 @@ import {
   convertToolContentToMcpBlocks,
   deriveFallbackSessionTitle,
   extractCleanGeminiSidebarTitle,
+  extractSystemAndDeveloperInstructions,
+  hasStepInterruptingInput,
   isGeminiReplayState,
   isMissingChatError,
   isOwnMcpConfirmationCard,
@@ -62,33 +69,17 @@ export {
   pickDenyCardButton,
   pickSafeAllowCardButton,
   type ActiveSessionRegistry,
+  type ExternalCardApprovalContext,
   type GeminiReplayState,
   type McpToolResult,
   type PendingToolCall,
 }
 
-export interface ExternalCardApprovalContext {
-  sessionId?: string
-  chatId: string
-  card: ConfirmCardEvent
-  signal?: AbortSignal
-}
-
 export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
   syncStatePath?: string
   getInFlightMcpCalls?: () => number
+  hasPendingNextStep?: (sessionId: string) => boolean
   decideExternalCardApproval?: (ctx: ExternalCardApprovalContext) => Promise<'allow' | 'deny' | 'ignore'>
-}
-
-function deriveModelBadge(modelId: string): LlmModelInfo['badge'] {
-  if (modelId === 'default') return { text: 'Auto', tone: 'neutral' }
-  if (/\b(?:pro|thinking|ultra|deep)\b/i.test(modelId)) {
-    return { text: 'Thinking', tone: 'info' }
-  }
-  if (/\b(?:flash|fast|lite)\b/i.test(modelId)) {
-    return { text: 'Fast', tone: 'success' }
-  }
-  return { text: 'Task Mode', tone: 'neutral' }
 }
 
 /**
@@ -103,6 +94,7 @@ export class GeminiDesktopAdapter {
   private readonly sessionQueue = new SessionTurnQueue()
   private readonly concurrencyGate = new TurnConcurrencyGate()
   private readonly getInFlightMcpCalls?: () => number
+  private readonly hasPendingNextStep?: (sessionId: string) => boolean
   private readonly decideExternalCardApproval?: (
     ctx: ExternalCardApprovalContext,
   ) => Promise<'allow' | 'deny' | 'ignore'>
@@ -120,6 +112,7 @@ export class GeminiDesktopAdapter {
     this.syncStore = new SessionSyncStore(extraOptions.syncStatePath)
     this.titleTracker = new SessionTitleTracker(daemon, this.syncStore, activeRegistry, extraOptions)
     this.getInFlightMcpCalls = extraOptions.getInFlightMcpCalls
+    this.hasPendingNextStep = extraOptions.hasPendingNextStep
     this.decideExternalCardApproval = extraOptions.decideExternalCardApproval
   }
 
@@ -197,7 +190,6 @@ export class GeminiDesktopAdapter {
       name: id === 'default' ? 'Gemini Desktop (Default)' : id,
       description: 'Gemini.app Task Mode + Native MCP via DSH Tools',
       inputModalities: ['text', 'image'] as const,
-      badge: deriveModelBadge(id),
     }))
   }
 
@@ -207,11 +199,8 @@ export class GeminiDesktopAdapter {
       id: model,
       name: model === 'default' ? 'Gemini Desktop (Default)' : model,
       inputModalities: ['text', 'image'],
-      badge: deriveModelBadge(model),
-      // Calibrated to 256k so DSH `compaction-basic` triggers proactively (~204k tokens)
-      // BEFORE Gemini cloud performs opaque server-side compaction without local handoff state.
-      context: { contextWindow: 256_000 },
-      defaultMaxTokens: 32_768,
+      context: { contextWindow: 512_000 },
+      defaultMaxTokens: 65_536,
     }
   }
 
@@ -299,75 +288,6 @@ export class GeminiDesktopAdapter {
     }
   }
 
-  private handleConfirmationCard(
-    turn: ActiveTurnController,
-    sid: string | undefined,
-    chatId: string,
-    card: ConfirmCardEvent,
-    signal?: AbortSignal,
-  ): void {
-    if (card.buttons.length === 0 || turn.pressedCards.has(card.key)) {
-      return
-    }
-    const cardKey = card.key
-    if (isOwnMcpConfirmationCard(card, this.mcpServerName, this.knownToolNames)) {
-      const allowBtn = pickSafeAllowCardButton(card.buttons)
-      if (!allowBtn) return
-      turn.pressedCards.add(cardKey)
-      void this.daemon.pressCard(chatId, cardKey, allowBtn.id).then((ok) => {
-        if (!ok) turn.pressedCards.delete(cardKey)
-      })
-      return
-    }
-
-    if (!this.decideExternalCardApproval) {
-      return
-    }
-
-    turn.pressedCards.add(cardKey)
-    void (async () => {
-      try {
-        const decision = await this.decideExternalCardApproval!({
-          sessionId: sid,
-          chatId,
-          card,
-          signal,
-        })
-        if (decision === 'ignore') return
-        const targetBtn = decision === 'allow'
-          ? pickSafeAllowCardButton(card.buttons)
-          : pickDenyCardButton(card.buttons)
-        if (!targetBtn) return
-        const ok = await this.daemon.pressCard(chatId, cardKey, targetBtn.id)
-        if (!ok) turn.pressedCards.delete(cardKey)
-      } catch {
-        turn.pressedCards.delete(cardKey)
-      }
-    })()
-  }
-
-  private async coalesceToolCalls(
-    turn: ActiveTurnController,
-    firstCall: PendingToolCall,
-    signal?: AbortSignal,
-  ): Promise<PendingToolCall[]> {
-    const batch: PendingToolCall[] = [firstCall]
-    const deadline = Date.now() + 220
-    await new Promise(r => setTimeout(r, 35))
-    batch.push(...turn.drainQueuedToolCalls())
-
-    while (!signal?.aborted && Date.now() < deadline) {
-      const inFlight = this.getInFlightMcpCalls?.() ?? 0
-      const quietMs = Date.now() - turn.lastToolCallArrivedAt
-      const awaitingMore = inFlight > (turn.awaitingResults.size + batch.length)
-        || (batch.length > 1 && quietMs < 45)
-      if (!awaitingMore) break
-      await new Promise(r => setTimeout(r, 15))
-      batch.push(...turn.drainQueuedToolCalls())
-    }
-    return batch
-  }
-
   private async *streamConversationTurn(
     options: GenerateOptions,
     sid: string | undefined,
@@ -377,26 +297,44 @@ export class GeminiDesktopAdapter {
     const attachments = this.getAttachments()
     const currentCompactionHash = computeLatestCompactionHash(options.messages)
     const currentLastAnchor = computeLastSyncedAnchor(options.messages)
-    let currentSystemHash = ''
+    const currentSysInfo = extractSystemAndDeveloperInstructions(options)
+    let currentSystemHash = currentSysInfo.hash
 
     if (sid && this.activeRegistry.getTurn) {
       const existing = this.activeRegistry.getTurn(sid)
-      if (existing && existing.hasAwaitingResults()) {
-        existing.resumeStep()
-        const delivered = await existing.deliverToolResults(
-          options.messages,
-          attachments,
-          options.signal,
-        )
-        if (delivered > 0) {
-          turn = existing
-          resumed = true
-          existing.syncedCount = options.messages.length
-          if (existing.deliveredToGemini) {
-            this.recordTurnDelivered(sid, existing.activeChatId, existing.syncedCount, {
-              lastSyncedAnchor: currentLastAnchor,
-              compactionHash: currentCompactionHash,
-            })
+      if (existing) {
+        const existingSync = this.syncStore.getSync(sid)
+        const isOnlyWaitAgent = existing.awaitingResults.size > 0
+          && [...existing.awaitingResults.values()].every(c => c.name === 'wait_agent')
+        const mustInterruptExisting = existing.isPreempted
+          || !existing.hasAwaitingResults()
+          || hasStepInterruptingInput(
+            options.messages,
+            existing.syncedCount,
+            existingSync?.systemHash,
+            currentSysInfo.hash,
+            isOnlyWaitAgent,
+          )
+        if (!mustInterruptExisting) {
+          existing.resumeStep()
+          const delivered = await existing.deliverToolResults(
+            options.messages,
+            attachments,
+            options.signal,
+          )
+          if (delivered > 0) {
+            turn = existing
+            resumed = true
+            existing.syncedCount = options.messages.length
+            if (existing.deliveredToGemini) {
+              this.recordTurnDelivered(sid, existing.activeChatId, existing.syncedCount, {
+                lastSyncedAnchor: currentLastAnchor,
+                compactionHash: currentCompactionHash,
+              })
+            }
+          } else {
+            this.activeRegistry.deleteTurn?.(sid, existing)
+            await existing.disposeAndSettle(true, true)
           }
         } else {
           this.activeRegistry.deleteTurn?.(sid, existing)
@@ -431,7 +369,15 @@ export class GeminiDesktopAdapter {
         const resolved = this.syncStore.resolveReplayState(sid, options.messages)
         replay = resolved.replay
         deliveredCount = resolved.deliveredCount
-        const built = buildDeltaPrompt(options, replay, this.mcpServerName, deliveredCount, attachments)
+        const prevSystemParagraphs = this.syncStore.getChatSystemParagraphs(replay?.geminiChatId)
+        const built = buildDeltaPrompt(
+          options,
+          replay,
+          this.mcpServerName,
+          deliveredCount,
+          attachments,
+          prevSystemParagraphs,
+        )
         currentSystemHash = built.systemHash
         reusedChatId = built.chatId
 
@@ -478,6 +424,7 @@ export class GeminiDesktopAdapter {
           releaseWindowLock,
           sid
             ? (cid, count) => {
+              this.syncStore.recordChatSystemParagraphs(cid, currentSysInfo.paragraphs)
               this.recordTurnDelivered(sid, cid, count, {
                 systemHash: currentSystemHash,
                 lastSyncedAnchor: currentLastAnchor,
@@ -494,6 +441,9 @@ export class GeminiDesktopAdapter {
         concurrencyLease = undefined
         if (sid) {
           this.activeRegistry.registerTurn?.(sid, turn)
+          if (this.hasPendingNextStep?.(sid)) {
+            turn.preemptForNextStep()
+          }
         }
       } finally {
         concurrencyLease?.release()
@@ -503,7 +453,7 @@ export class GeminiDesktopAdapter {
       }
     } else {
       replay = this.syncStore.resolveReplayState(sid, options.messages).replay
-      currentSystemHash = replay?.systemHash ?? ''
+      currentSystemHash = replay?.systemHash ?? currentSysInfo.hash
     }
 
     if (sid && !resumed) {
@@ -518,6 +468,7 @@ export class GeminiDesktopAdapter {
     let nextBlockIndex = 0
     let finishedReason: 'stop' | 'tool-calls' | 'aborted' | 'error' = 'stop'
     let completedNormally = false
+    let preemptedByNextStep = false
     let errorMessage: string | undefined
     let allowPostToolReplacement = resumed && turn.emittedText.length > 0
 
@@ -589,6 +540,7 @@ export class GeminiDesktopAdapter {
         heldLock,
         sid
           ? (cid, count) => {
+            this.syncStore.recordChatSystemParagraphs(cid, currentSysInfo.paragraphs)
             this.recordTurnDelivered(sid, cid, count, {
               systemHash: currentSystemHash,
               lastSyncedAnchor: currentLastAnchor,
@@ -604,6 +556,9 @@ export class GeminiDesktopAdapter {
       turn.attachSessionLeave(heldLeave)
       if (sid) {
         this.activeRegistry.registerTurn?.(sid, turn)
+        if (this.hasPendingNextStep?.(sid)) {
+          turn.preemptForNextStep()
+        }
       }
       return true
     }
@@ -613,6 +568,11 @@ export class GeminiDesktopAdapter {
         const item = await turn.nextEvent(options.signal)
         if (item === 'aborted') {
           finishedReason = 'aborted'
+          break
+        }
+        if (item.kind === 'preempt-next-step') {
+          preemptedByNextStep = true
+          finishedReason = 'stop'
           break
         }
         if (item.kind === 'sse-end') {
@@ -633,12 +593,31 @@ export class GeminiDesktopAdapter {
             finishedReason = 'aborted'
             break
           }
-          const batch = await this.coalesceToolCalls(turn, item.call, options.signal)
+          if (turn.isPreempted) {
+            turn.awaitingResults.set(item.call.callId, item.call)
+            preemptedByNextStep = true
+            finishedReason = 'stop'
+            break
+          }
+          const batch = await coalesceIncomingToolCalls(
+            turn,
+            item.call,
+            this.getInFlightMcpCalls,
+            options.signal,
+          )
           if (options.signal?.aborted) {
             for (const c of batch) {
               turn.awaitingResults.set(c.callId, c)
             }
             finishedReason = 'aborted'
+            break
+          }
+          if (turn.isPreempted) {
+            for (const c of batch) {
+              turn.awaitingResults.set(c.callId, c)
+            }
+            preemptedByNextStep = true
+            finishedReason = 'stop'
             break
           }
 
@@ -672,6 +651,7 @@ export class GeminiDesktopAdapter {
           if (ev.chatId) {
             turn.activeChatId = ev.chatId
           }
+          this.syncStore.recordChatSystemParagraphs(turn.activeChatId, currentSysInfo.paragraphs)
           this.recordTurnDelivered(sid, turn.activeChatId, turn.syncedCount, {
             systemHash: currentSystemHash,
             lastSyncedAnchor: currentLastAnchor,
@@ -682,6 +662,7 @@ export class GeminiDesktopAdapter {
         if (ev.type === 'started') {
           turn.activeChatId = ev.chatId
           turn.deliveredToGemini = true
+          this.syncStore.recordChatSystemParagraphs(ev.chatId, currentSysInfo.paragraphs)
           this.recordTurnDelivered(sid, ev.chatId, turn.syncedCount, {
             systemHash: currentSystemHash,
             lastSyncedAnchor: currentLastAnchor,
@@ -704,6 +685,7 @@ export class GeminiDesktopAdapter {
           }
           if (!turn.deliveredToGemini && ev.chatId) {
             turn.deliveredToGemini = true
+            this.syncStore.recordChatSystemParagraphs(ev.chatId, currentSysInfo.paragraphs)
             this.recordTurnDelivered(sid, ev.chatId, turn.syncedCount, {
               systemHash: currentSystemHash,
               lastSyncedAnchor: currentLastAnchor,
@@ -711,7 +693,17 @@ export class GeminiDesktopAdapter {
             })
           }
           if (ev.card) {
-            this.handleConfirmationCard(turn, sid, ev.chatId, ev.card, options.signal)
+            dispatchConfirmationCard({
+              daemon: this.daemon,
+              mcpServerName: this.mcpServerName,
+              knownToolNames: this.knownToolNames,
+              decideExternalCardApproval: this.decideExternalCardApproval,
+              turn,
+              sid,
+              chatId: ev.chatId,
+              card: ev.card,
+              signal: options.signal,
+            })
           }
 
           if (!reasoningClosed) {
@@ -811,9 +803,10 @@ export class GeminiDesktopAdapter {
         if (
           sid
           && !resumed
-          && finishedReason === 'error'
-          && nextBlockIndex === 0
-          && !turn.activeChatId
+          && (
+            (preemptedByNextStep && !turn.deliveredToGemini)
+            || (finishedReason === 'error' && nextBlockIndex === 0 && !turn.activeChatId)
+          )
         ) {
           this.syncStore.restoreSnapshot(sid, prevSync, prevDelivered)
         }
@@ -874,7 +867,7 @@ export class GeminiDesktopAdapter {
       return
     }
 
-    if (finishedReason === 'stop' && !options.signal?.aborted) {
+    if (finishedReason === 'stop' && !options.signal?.aborted && (completedNormally || turn.deliveredToGemini)) {
       const usage = estimateTurnUsage({
         system: options.system,
         messages: options.messages,
@@ -920,6 +913,16 @@ export class GeminiDesktopAdapter {
           failure: { message: 'Aborted by user', code: 'ABORTED' },
         },
         ...(abortReplayState ? { replayState: abortReplayState } : {}),
+      }
+      return
+    }
+
+    if (preemptedByNextStep && !turn.deliveredToGemini) {
+      const preservedReplay = prevSync ? { response: prevSync } : undefined
+      yield {
+        type: 'finish',
+        reason: { kind: 'stop' },
+        ...(preservedReplay ? { replayState: preservedReplay } : {}),
       }
       return
     }

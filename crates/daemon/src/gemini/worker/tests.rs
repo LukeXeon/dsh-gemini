@@ -62,6 +62,39 @@ fn send_is_refused_up_front_only_on_a_recent_read_of_exhausted_pools() {
 }
 
 #[test]
+fn zero_topup_credits_with_healthy_subscription_pools_stays_quota_ok() {
+    use crate::gemini::worker::runtime::derive_quota_state;
+    use crate::types::{quota_exhausted_message, QuotaPool};
+    let details = QuotaDetails {
+        pools: vec![
+            QuotaPool {
+                kind: QuotaPoolKind::FiveHour,
+                title: "当前用量".into(),
+                percent_used: 22,
+                percent_remaining: 78,
+                reset_text: Some("重置时间：02:02".into()),
+            },
+            QuotaPool {
+                kind: QuotaPoolKind::Weekly,
+                title: "每周限额".into(),
+                percent_used: 32,
+                percent_remaining: 68,
+                reset_text: Some("重置时间：12月15日 20:02".into()),
+            },
+        ],
+        credits_remaining: Some(0),
+        credits_text: Some("剩余点数：0".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        derive_quota_state(Some(&details), false, false),
+        QuotaState::Ok
+    );
+    assert!(send_refusal_message(QuotaState::Ok, true, Some(&details)).is_none());
+    assert!(!quota_exhausted_message(Some(&details)).contains("剩余点数：0"));
+}
+
+#[test]
 fn round_robin_scheduler_rotates_quantum_and_preempts_urgent_badges() {
     let mut watches = HashMap::new();
     watches.insert("chat_a".to_string(), Watch::new(1, "prompt a".into()));

@@ -230,29 +230,7 @@ impl Worker {
     }
 
     pub(super) fn compute_quota_state(&self, pane_exhausted: bool, pane_low: bool) -> QuotaState {
-        if pane_exhausted {
-            return QuotaState::Exhausted;
-        }
-        if let Some(ref qd) = self.status.quota_details {
-            if let Some(pct) = max_pool_percent_used(qd) {
-                if pct >= 100 {
-                    return QuotaState::Exhausted;
-                }
-                if pct >= 85 {
-                    return QuotaState::Low;
-                }
-            }
-            if let Some(credits) = qd.credits_remaining {
-                if credits <= 0 {
-                    return QuotaState::Exhausted;
-                }
-            }
-        }
-        if pane_low {
-            QuotaState::Low
-        } else {
-            QuotaState::Ok
-        }
+        derive_quota_state(self.status.quota_details.as_ref(), pane_exhausted, pane_low)
     }
 
     pub(super) fn emit_status(&mut self) {
@@ -557,5 +535,30 @@ impl Worker {
             quota_exhausted: limit_shown,
             row: row.map(Box::new),
         });
+    }
+}
+
+pub(super) fn derive_quota_state(
+    quota_details: Option<&QuotaDetails>,
+    pane_exhausted: bool,
+    pane_low: bool,
+) -> QuotaState {
+    if pane_exhausted {
+        return QuotaState::Exhausted;
+    }
+    if let Some(qd) = quota_details {
+        if let Some(pct) = max_pool_percent_used(qd) {
+            if pct >= 100 {
+                return QuotaState::Exhausted;
+            }
+            if pct >= 85 {
+                return QuotaState::Low;
+            }
+        }
+    }
+    if pane_low {
+        QuotaState::Low
+    } else {
+        QuotaState::Ok
     }
 }

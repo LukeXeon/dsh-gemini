@@ -74,7 +74,6 @@ export interface LlmModelInfo {
   name: string
   description?: string
   inputModalities?: readonly ('text' | 'image')[]
-  badge?: { text: string; tone: 'neutral' | 'info' | 'success' | 'warning' }
 }
 
 export interface LlmResolvedModelInfo extends LlmModelInfo {
@@ -232,7 +231,14 @@ export interface DshContext {
     registerAdapter(providers: readonly string[], adapter: unknown): () => void
   }
   agents: {
-    get(id: string): { session: SessionLike; ctx?: { tools?: DshContext['tools'] } } | undefined
+    get(id: string): {
+      session: SessionLike
+      inbox?: {
+        readonly nextStep?: readonly unknown[]
+        readonly nextTurn?: readonly unknown[]
+      }
+      ctx?: { tools?: DshContext['tools'] }
+    } | undefined
     list?(): readonly unknown[]
     turnBoundaryOf?(session: unknown): {
       lastTurn: number

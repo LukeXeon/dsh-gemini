@@ -776,7 +776,7 @@ test('pickSafeAllowCardButton skips Always allow / deny buttons and never falls 
   )
 })
 
-test('Adapter calibrates 256k contextWindow, emits IMAGE_OFFLOAD_REQUIRED above 10 images, and gates confirmation card ownership', async () => {
+test('Adapter calibrates 512k contextWindow without model badges, emits IMAGE_OFFLOAD_REQUIRED above 10 images, and gates confirmation card ownership', async () => {
   const turnRequests = []
   const cardPresses = []
   const mockDaemon = createServer(async (req, res) => {
@@ -866,9 +866,13 @@ test('Adapter calibrates 256k contextWindow, emits IMAGE_OFFLOAD_REQUIRED above 
       },
     )
 
-    // 1. resolveModel exposes calibrated 256k contextWindow so DSH compacts before hidden cloud compaction
+    // 1. resolveModel exposes calibrated 512k contextWindow and omits redundant [Task Mode] badges
+    const listed = await adapter.listModels('gemini-desktop')
+    assert.equal(listed[0].badge, undefined)
     const resolved = await adapter.resolveModel('gemini-desktop', 'Gemini 3.1 Pro')
-    assert.equal(resolved.context.contextWindow, 256_000)
+    assert.equal(resolved.context.contextWindow, 512_000)
+    assert.equal(resolved.defaultMaxTokens, 65_536)
+    assert.equal(resolved.badge, undefined)
     assert.equal(resolved.reasoning, undefined)
 
     // 2. IMAGE_OFFLOAD_REQUIRED triggered when >10 images are sent in a single turn

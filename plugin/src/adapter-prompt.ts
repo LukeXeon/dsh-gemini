@@ -27,7 +27,9 @@ export {
 const ANCHOR_SIZES = [32, 20, 12, 8] as const
 const MAX_REPLAY_TOOL_CHARS = 1_500
 const MAX_REPLAY_HISTORY_CHARS = 24_000
-const MAX_SYSTEM_INSTRUCTIONS_CHARS = 16_000
+const MAX_SYSTEM_INSTRUCTIONS_CHARS = 48_000
+const MAX_UNSYNCED_TOOL_CHARS = 8_000
+const MAX_UNSYNCED_TOOLS_TOTAL_CHARS = 24_000
 
 export const MAX_GEMINI_IMAGES_PER_TURN = 10
 
@@ -284,6 +286,53 @@ function dedupeTailReminders(userMessages: readonly RequestMessage[]): RequestMe
   })
 }
 
+function clipMiddle(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const headLen = Math.floor(maxChars * 0.45)
+  const tailLen = Math.max(0, maxChars - headLen)
+  return `${text.slice(0, headLen)}\n...[middle truncated]...\n${text.slice(text.length - tailLen)}`
+}
+
+function isEmptyAssistantPlaceholder(msg: RequestMessage): boolean {
+  if (msg.role !== 'assistant') return false
+  return summarizeHistoryMessage(msg) === undefined
+}
+
+/**
+ * Returns true when `messages.slice(syncedCount)` carries a user `⬆️` steer, a mid-turn DSH
+ * context injection (`agent.inject` / `additionalContexts`), or a `<dsh-mode-update>` system hash
+ * change that requires interrupting an active/parked Gemini turn and delivering a real prompt
+ * rather than burying instructions inside an MCP `<functionResponse>`.
+ */
+export function hasStepInterruptingInput(
+  messages: readonly RequestMessage[],
+  syncedCount: number,
+  prevSystemHash: string | undefined,
+  currentSystemHash: string | undefined,
+  allowNonHumanRelayForWaitAgent = false,
+): boolean {
+  if (prevSystemHash && currentSystemHash && prevSystemHash !== currentSystemHash) {
+    return true
+  }
+  const start = Math.max(0, Math.min(messages.length, syncedCount))
+  for (let i = start; i < messages.length; i++) {
+    const m = messages[i]
+    if (!m || m.role !== 'user') continue
+    if (isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m) || isEmptyRetryMarker(m)) {
+      continue
+    }
+    const kind = getMessageSourceKind(m)
+    if (kind === 'runtime-context') {
+      continue
+    }
+    if (allowNonHumanRelayForWaitAgent && kind !== 'user' && getHumanRpcId(m) === undefined) {
+      continue
+    }
+    return true
+  }
+  return false
+}
+
 /**
  * Determines where the current turn's trailing user messages start when building a fresh
  * Gemini chat prompt (`canReuse === false`) or recovering an empty retry turn.
@@ -294,7 +343,9 @@ export function findCurrentTurnSplitIndex(
 ): number {
   const clampedDelivered = (deliveredCount > 0 && deliveredCount < messages.length) ? deliveredCount : 0
   const hasAssistantOrToolOrCompact = messages.some(
-    m => m.role === 'assistant' || m.role === 'tool' || isCompactionCheckpointMessage(m),
+    m => (m.role === 'assistant' && !isEmptyAssistantPlaceholder(m))
+      || m.role === 'tool'
+      || isCompactionCheckpointMessage(m),
   )
 
   let tailStart = messages.length
@@ -303,6 +354,10 @@ export function findCurrentTurnSplitIndex(
 
   while (tailStart > 0) {
     const prev = messages[tailStart - 1]
+    if (prev && isEmptyAssistantPlaceholder(prev) && tailStart - 1 >= clampedDelivered) {
+      tailStart--
+      continue
+    }
     if (!prev || prev.role !== 'user' || isCompactionCheckpointMessage(prev)) {
       break
     }
@@ -335,7 +390,9 @@ export function findCurrentTurnSplitIndex(
   }
 
   const hasPriorTurnMessages = tailStart > 0 && messages.slice(0, tailStart).some(
-    m => m.role === 'user' || m.role === 'assistant' || m.role === 'tool',
+    m => m.role === 'user'
+      || (m.role === 'assistant' && !isEmptyAssistantPlaceholder(m))
+      || m.role === 'tool',
   )
   const structuralSplit = (hasAssistantOrToolOrCompact || hasPriorTurnMessages) ? tailStart : 0
   return Math.max(structuralSplit, clampedDelivered)
@@ -398,7 +455,7 @@ const DEFAULT_PERSONA_PREFIX_RE = /^You are a coding agent powered by the .+ mod
 
 export function extractSystemAndDeveloperInstructions(
   options: GenerateOptions,
-): { text: string; hash: string } {
+): { text: string; fullText: string; paragraphs: string[]; hash: string } {
   const chunks: string[] = []
   if (typeof options.system === 'string' && options.system.trim()) {
     const clean = options.system.trim()
@@ -421,14 +478,20 @@ export function extractSystemAndDeveloperInstructions(
     chunks.push(`${tag}\n${body}`)
   }
   if (chunks.length === 0) {
-    return { text: '', hash: '' }
+    return { text: '', fullText: '', paragraphs: [], hash: '' }
   }
-  let combined = chunks.join('\n\n').trim()
-  if (combined.length > MAX_SYSTEM_INSTRUCTIONS_CHARS) {
-    combined = `${combined.slice(0, MAX_SYSTEM_INSTRUCTIONS_CHARS)}\n...[truncated]`
-  }
-  const hash = createHash('sha256').update(combined).digest('hex').slice(0, 16)
-  return { text: combined, hash }
+  const fullText = chunks.join('\n\n').trim()
+  const paragraphs = chunks.flatMap(chunk =>
+    chunk
+      .split(/\n{2,}/)
+      .map(p => p.trim())
+      .filter(Boolean),
+  )
+  // Hash over fullText BEFORE any clipping so tail sections (Plan Mode, skills, developer notices)
+  // beyond 16k chars always change the hash and trigger `<dsh-mode-update>`.
+  const hash = createHash('sha256').update(fullText).digest('hex').slice(0, 16)
+  const text = clipMiddle(fullText, MAX_SYSTEM_INSTRUCTIONS_CHARS)
+  return { text, fullText, paragraphs, hash }
 }
 
 /**
@@ -599,7 +662,7 @@ function summarizeHistoryMessage(msg: RequestMessage, attachments?: AttachmentSt
 function extractImageRefs(messages: readonly RequestMessage[]): ImageAttachmentRef[] {
   const refs: ImageAttachmentRef[] = []
   for (const m of messages) {
-    if (m.role !== 'user' || !Array.isArray(m.content)) continue
+    if ((m.role !== 'user' && m.role !== 'tool') || !Array.isArray(m.content)) continue
     for (const block of m.content) {
       if (block && typeof block === 'object' && block.type === 'image' && !block.offloaded && block.attachment) {
         refs.push(block.attachment)
@@ -607,6 +670,55 @@ function extractImageRefs(messages: readonly RequestMessage[]): ImageAttachmentR
     }
   }
   return refs
+}
+
+function collectToolNamesByCallId(messages: readonly RequestMessage[]): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const m of messages) {
+    if (!m || m.role !== 'assistant' || !Array.isArray(m.content)) continue
+    for (const block of m.content as ContentBlock[]) {
+      if (block && typeof block === 'object' && block.type === 'tool-call' && block.id && block.name) {
+        out.set(block.id, block.name)
+      }
+    }
+  }
+  return out
+}
+
+function formatUnsyncedToolResults(
+  allMessages: readonly RequestMessage[],
+  deltaSlice: readonly RequestMessage[],
+  attachments?: AttachmentStoreLike,
+): { prefix: string; toolImageRefs: ImageAttachmentRef[] } {
+  const toolMessages = deltaSlice.filter(m => m.role === 'tool')
+  if (toolMessages.length === 0) {
+    return { prefix: '', toolImageRefs: [] }
+  }
+  const namesById = collectToolNamesByCallId(allMessages)
+  const rendered: string[] = []
+  let remaining = MAX_UNSYNCED_TOOLS_TOTAL_CHARS
+  for (const m of toolMessages) {
+    if (remaining <= 0) break
+    const sourceObj = (m.source && typeof m.source === 'object') ? m.source as Record<string, unknown> : undefined
+    const callId = m.toolCallId ?? (typeof sourceObj?.callId === 'string' ? sourceObj.callId : undefined)
+    const toolName = (callId ? namesById.get(callId) : undefined) ?? 'tool'
+    const raw = extractTextFromMessage(m, attachments) || '(empty output)'
+    const budget = Math.min(MAX_UNSYNCED_TOOL_CHARS, remaining)
+    const body = clipMiddle(raw, budget)
+    remaining -= body.length
+    rendered.push(`[tool ${toolName}${m.isError ? ' (error)' : ''}]\n${body}`)
+  }
+  if (rendered.length === 0) {
+    return { prefix: '', toolImageRefs: [] }
+  }
+  return {
+    prefix:
+      `<dsh-tool-results>\n`
+      + `以下是上一轮被新输入打断前已在 DSH 执行完毕的工具结果（请直接基于这些结果继续，无需重复执行已生效的修改或命令）：\n`
+      + `${rendered.join('\n\n')}\n`
+      + `</dsh-tool-results>\n\n`,
+    toolImageRefs: extractImageRefs(toolMessages),
+  }
 }
 
 function extForMediaType(mediaType: ImageAttachmentRef['mediaType']): string {
@@ -653,6 +765,7 @@ export function buildDeltaPrompt(
   mcpServerName: string,
   deliveredCount = 0,
   attachments?: AttachmentStoreLike,
+  prevSystemParagraphs?: ReadonlySet<string>,
 ): { text: string; imageRefs: ImageAttachmentRef[]; chatId?: string; systemHash: string } {
   const messages = options.messages
   const sysInfo = extractSystemAndDeveloperInstructions(options)
@@ -664,6 +777,7 @@ export function buildDeltaPrompt(
   let imageRefs: ImageAttachmentRef[] = []
   let historyPrefix = ''
   let systemPrefix = ''
+  let toolResultsPrefix = ''
   let activeUsers: RequestMessage[] = []
 
   const hasSubstantiveSystem = Boolean(
@@ -676,12 +790,21 @@ export function buildDeltaPrompt(
 
   if (canReuse) {
     if (hasSubstantiveSystem && replay.systemHash !== sysInfo.hash) {
-      systemPrefix = `<dsh-mode-update>\n以下是当前会话最新生效的宿主模式与系统约束更新，请严格遵守：\n${sysInfo.text}\n</dsh-mode-update>\n\n`
+      if (prevSystemParagraphs && prevSystemParagraphs.size > 0) {
+        const added = sysInfo.paragraphs.filter(p => !prevSystemParagraphs.has(p))
+        const deltaText = added.length > 0
+          ? clipMiddle(added.join('\n\n'), MAX_SYSTEM_INSTRUCTIONS_CHARS)
+          : sysInfo.text
+        systemPrefix = `<dsh-mode-update>\n以下是当前会话最新新增或变更的宿主模式与系统约束，请严格遵守：\n${deltaText}\n</dsh-mode-update>\n\n`
+      } else {
+        systemPrefix = `<dsh-mode-update>\n以下是当前会话最新生效的宿主模式与系统约束更新，请严格遵守：\n${sysInfo.text}\n</dsh-mode-update>\n\n`
+      }
     }
     let sliceStart = hasDeltaSlice
       ? ((deliveredCount > replay.syncedCount && deliveredCount < messages.length) ? deliveredCount : replay.syncedCount)
       : findCurrentTurnSplitIndex(messages, 0)
-    let rawUsers = messages.slice(sliceStart).filter(m => m.role === 'user' && !isCompactionCheckpointMessage(m))
+    let deltaSlice = messages.slice(sliceStart)
+    let rawUsers = deltaSlice.filter(m => m.role === 'user' && !isCompactionCheckpointMessage(m))
     // When DSH's native Retry button appends an empty `source.kind = 'retry'` marker after a failed
     // turn on an existing chat, step back to `replay.syncedCount` so the retried prompt & images are recovered.
     if (
@@ -691,11 +814,14 @@ export function buildDeltaPrompt(
       && sliceStart > replay.syncedCount
     ) {
       sliceStart = findCurrentTurnSplitIndex(messages, replay.syncedCount)
-      rawUsers = messages.slice(sliceStart).filter(m => m.role === 'user' && !isCompactionCheckpointMessage(m))
+      deltaSlice = messages.slice(sliceStart)
+      rawUsers = deltaSlice.filter(m => m.role === 'user' && !isCompactionCheckpointMessage(m))
     }
+    const unsyncedTools = formatUnsyncedToolResults(messages, deltaSlice, attachments)
+    toolResultsPrefix = unsyncedTools.prefix
     activeUsers = dedupeTailReminders(rawUsers)
     latestText = activeUsers.map(m => extractTextFromMessage(m, attachments)).filter(Boolean).join('\n\n').trim()
-    imageRefs = extractImageRefs(activeUsers)
+    imageRefs = [...unsyncedTools.toolImageRefs, ...extractImageRefs(activeUsers)]
   } else {
     if (hasSubstantiveSystem) {
       systemPrefix = `<dsh-system-instructions>\n${sysInfo.text}\n</dsh-system-instructions>\n\n`
@@ -809,7 +935,7 @@ export function buildDeltaPrompt(
   }
 
   return {
-    text: `${headerLines.join('\n')}\n\n${systemPrefix}${historyPrefix}${promptBody}`,
+    text: `${headerLines.join('\n')}\n\n${systemPrefix}${historyPrefix}${toolResultsPrefix}${promptBody}`,
     imageRefs,
     chatId: canReuse ? replay.geminiChatId : undefined,
     systemHash: sysInfo.hash,

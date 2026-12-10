@@ -170,7 +170,7 @@ pub struct QuotaDetails {
 /// naming the reset time of every exhausted pool known from `details`. The plugin maps the
 /// `额度已用完` phrase to DSH's `QUOTA` failure code.
 pub fn quota_exhausted_message(details: Option<&QuotaDetails>) -> String {
-    let mut resets: Vec<String> = details
+    let resets: Vec<String> = details
         .map(|d| {
             d.pools
                 .iter()
@@ -179,15 +179,6 @@ pub fn quota_exhausted_message(details: Option<&QuotaDetails>) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    if let Some(d) = details {
-        if d.credits_remaining.is_some_and(|c| c <= 0) {
-            resets.push(
-                d.credits_text
-                    .clone()
-                    .unwrap_or_else(|| "剩余点数：0".to_string()),
-            );
-        }
-    }
     if resets.is_empty() {
         "Gemini 任务模式额度已用完（已达到当前用量限额），请等额度重置后再试".into()
     } else {

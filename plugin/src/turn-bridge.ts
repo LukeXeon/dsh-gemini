@@ -99,6 +99,7 @@ export interface PendingToolCall {
 export type TurnQueueItem =
   | { kind: 'sse'; ev: DaemonStreamEvent }
   | { kind: 'tool-call'; call: PendingToolCall }
+  | { kind: 'preempt-next-step' }
   | { kind: 'sse-error'; message: string; isAbort: boolean }
   | { kind: 'sse-end' }
 
@@ -182,6 +183,8 @@ export class ActiveTurnController {
   private waiter: (() => void) | null = null
   private readonly sseAbort = new AbortController()
   private disposed = false
+  private preempted = false
+  private parked = false
   private settlePromise: Promise<void> | null = null
   private unpark: (() => void) | undefined
   private leaveSession: (() => void) | undefined
@@ -234,6 +237,26 @@ export class ActiveTurnController {
     const fn = this.leaveSession
     this.leaveSession = undefined
     return fn
+  }
+
+  get isPreempted(): boolean {
+    return this.preempted
+  }
+
+  get isParked(): boolean {
+    return this.parked
+  }
+
+  /**
+   * Marks this turn preempted when DSH splices new `next-step` input (`⬆️` steer or context injection).
+   * If the turn is actively thinking/streaming (`!this.parked`), wakes `nextEvent()` immediately so the
+   * adapter stops `Gemini.app` and loops straight to the next step with the supplemented input.
+   */
+  preemptForNextStep(): boolean {
+    if (this.disposed || this.preempted || this.parked) return false
+    this.preempted = true
+    this.push({ kind: 'preempt-next-step' })
+    return true
   }
 
   private push(item: TurnQueueItem): void {
@@ -348,6 +371,7 @@ export class ActiveTurnController {
 
   parkUntilNextStep(signal: AbortSignal | undefined, onAbort: () => void): void {
     this.unpark?.()
+    this.parked = true
     if (!signal || this.disposed) return
     if (signal.aborted) {
       onAbort()
@@ -365,6 +389,7 @@ export class ActiveTurnController {
   }
 
   resumeStep(): void {
+    this.parked = false
     this.unpark?.()
   }
 
@@ -446,6 +471,7 @@ export class ActiveTurnController {
   private teardownLocalState(): void {
     if (this.disposed) return
     this.disposed = true
+    this.parked = false
     this.unpark?.()
     const leave = this.leaveSession
     this.leaveSession = undefined
@@ -544,6 +570,7 @@ export interface ActiveSessionRegistry {
   registerTurn?(sessionId: string, controller: ActiveTurnController): void
   getTurn?(sessionId: string): ActiveTurnController | undefined
   deleteTurn?(sessionId: string, controller: ActiveTurnController): void
+  preemptForNextStep?(sessionId: string): boolean
   abortTurn?(sessionId: string): string | undefined
   markAborted?(sessionId: string): void
   wasRecentlyAborted?(sessionId: string): boolean
@@ -583,6 +610,11 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     if (this.turns.get(sessionId) === controller) {
       this.turns.delete(sessionId)
     }
+  }
+
+  preemptForNextStep(sessionId: string): boolean {
+    const active = this.turns.get(sessionId)
+    return active ? active.preemptForNextStep() : false
   }
 
   markAborted(sessionId: string): void {

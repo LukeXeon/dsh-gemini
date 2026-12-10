@@ -592,6 +592,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     {
       syncStatePath: defaultSyncStatePath,
       getInFlightMcpCalls: () => mcpRef?.inFlightCalls ?? 0,
+      hasPendingNextStep: sid => (ctx.agents.get(sid)?.inbox?.nextStep?.length ?? 0) > 0,
       decideExternalCardApproval: async ({ sessionId, card, signal }) => {
         const agent = sessionId ? ctx.agents.get(sessionId) : undefined
         if (!approvalRef?.request || !agent) {
@@ -646,6 +647,16 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     if (typeof ctx.on === 'function') {
       eventDisposers.push(ctx.on('tools/change', () => {
         scheduleToolsCatalogSync()
+      }))
+
+      eventDisposers.push(ctx.on('session/event', (session: unknown, event: unknown) => {
+        const ev = event as { type?: unknown; data?: { target?: unknown; inserted?: unknown } } | undefined
+        if (ev?.type !== 'agent/inbox/spliced') return
+        if (ev.data?.target !== 'next-step') return
+        if (!Array.isArray(ev.data.inserted) || ev.data.inserted.length === 0) return
+        const sid = String((session as { id?: unknown })?.id ?? '')
+        if (!sid) return
+        turnBridge.preemptForNextStep(sid)
       }))
 
       eventDisposers.push(ctx.on('workspace/session-stop', (payload: SessionActivityEventPayload) => {

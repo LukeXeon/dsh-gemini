@@ -30,6 +30,7 @@ export class SessionSyncStore {
   private readonly sessionSyncState = new Map<string, GeminiReplayState>()
   private readonly sessionDelivered = new Map<string, number>()
   private readonly deletedChatIds = new Set<string>()
+  private readonly chatSystemParagraphs = new Map<string, Set<string>>()
 
   constructor(private readonly syncStatePath?: string) {
     this.loadPersistedSyncState()
@@ -116,8 +117,25 @@ export class SessionSyncStore {
     return this.sessionDelivered.get(sid)
   }
 
+  getChatSystemParagraphs(chatId: string | undefined): ReadonlySet<string> | undefined {
+    if (!chatId) return undefined
+    return this.chatSystemParagraphs.get(chatId)
+  }
+
+  recordChatSystemParagraphs(chatId: string | undefined, paragraphs: readonly string[]): void {
+    if (!chatId || this.deletedChatIds.has(chatId) || paragraphs.length === 0) return
+    if (this.chatSystemParagraphs.has(chatId)) {
+      this.chatSystemParagraphs.delete(chatId)
+    } else if (this.chatSystemParagraphs.size >= MAX_SYNC_SESSIONS) {
+      const oldest = this.chatSystemParagraphs.keys().next().value
+      if (oldest !== undefined) this.chatSystemParagraphs.delete(oldest)
+    }
+    this.chatSystemParagraphs.set(chatId, new Set(paragraphs))
+  }
+
   markChatMissing(chatId: string, sid?: string): void {
     this.addDeletedChat(chatId)
+    this.chatSystemParagraphs.delete(chatId)
     if (sid) {
       const cur = this.sessionSyncState.get(sid)
       if (cur?.geminiChatId === chatId) {
@@ -131,10 +149,12 @@ export class SessionSyncStore {
     const mem = this.sessionSyncState.get(sid)
     if (mem) {
       this.addDeletedChat(mem.geminiChatId)
+      this.chatSystemParagraphs.delete(mem.geminiChatId)
       this.sessionSyncState.delete(sid)
     }
     if (chatId) {
       this.addDeletedChat(chatId)
+      this.chatSystemParagraphs.delete(chatId)
     }
     this.persist()
   }
