@@ -78,6 +78,8 @@ export interface McpBridgeStats {
 }
 
 const MAX_RECENT_CALLS = 20
+const MAX_JOB_POLL_TRACKING = 256
+const JOB_RUNNING_POLL_HINT_THRESHOLD = 2
 
 export class McpBridgeServer {
   private server: Server | null = null
@@ -93,6 +95,7 @@ export class McpBridgeServer {
   private _recentCalls: McpToolCallRecord[] = []
   private readonly sseClients = new Set<ServerResponse>()
   private readonly activeRequestAborts = new Set<AbortController>()
+  private readonly jobRunningPolls = new Map<string, number>()
 
   constructor(
     private readonly token: string,
@@ -423,7 +426,7 @@ export class McpBridgeServer {
         const tools = rawTools.map((t) => {
           let schema: Record<string, unknown> | undefined | null = t.inputSchema
           if (BLOCKING_WAIT_TOOLS.has(t.name)) {
-            schema = withBlockingWaitLimit(schema)
+            schema = withBlockingWaitLimit(t.name, schema)
           } else if (t.name === 'bash' && bashPromotes) {
             schema = withBashPromotionLimit(schema)
           }
@@ -490,11 +493,53 @@ export class McpBridgeServer {
           ...(errText ? { error: errText } : {}),
           timestamp: Date.now(),
         })
+        if (name === 'job_output') {
+          res = this.annotateRepeatedJobPoll(sid, rawArgs, res)
+        }
         return res
       }
       default:
         throw new JsonRpcMethodNotFoundError(String(msg.method))
     }
+  }
+
+  private annotateRepeatedJobPoll(
+    sid: string | undefined,
+    args: Record<string, unknown>,
+    res: { content: McpToolContentBlock[]; isError?: boolean },
+  ): { content: McpToolContentBlock[]; isError?: boolean } {
+    const jobId = typeof args.job_id === 'string'
+      ? args.job_id
+      : (typeof args.id === 'string' ? args.id : '')
+    if (!jobId) return res
+    const key = `${sid ?? ''}:${jobId}`
+    const fullText = res.content
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map(b => b.text)
+      .join('\n')
+    const stillRunning = !res.isError && /\[status:\s*running\b/.test(fullText)
+    if (!stillRunning) {
+      this.jobRunningPolls.delete(key)
+      return res
+    }
+    const count = (this.jobRunningPolls.get(key) ?? 0) + 1
+    if (!this.jobRunningPolls.has(key) && this.jobRunningPolls.size >= MAX_JOB_POLL_TRACKING) {
+      const oldest = this.jobRunningPolls.keys().next().value
+      if (oldest !== undefined) this.jobRunningPolls.delete(oldest)
+    }
+    this.jobRunningPolls.set(key, count)
+    if (count < JOB_RUNNING_POLL_HINT_THRESHOLD) return res
+    const hint = `\n[dsh-gemini hint: job ${jobId} is still running after ${count} checks. Stop polling job_output — briefly report status and end your turn; DSH will automatically wake you with a completion notice as soon as this job finishes.]`
+    const content = res.content.map(b => ({ ...b }))
+    for (let i = content.length - 1; i >= 0; i--) {
+      const blk = content[i]
+      if (blk && blk.type === 'text') {
+        content[i] = { type: 'text', text: `${blk.text}${hint}` }
+        return { ...res, content }
+      }
+    }
+    content.push({ type: 'text', text: hint.trimStart() })
+    return { ...res, content }
   }
 }
 
@@ -536,7 +581,10 @@ function detectBashBackgroundPromotion(tools: readonly McpToolSchema[]): boolean
 }
 
 /** Advertises `MAX_BLOCKING_WAIT_MS` on the `timeout_ms` parameter of a blocking wait tool. */
-function withBlockingWaitLimit(schema: Record<string, unknown> | undefined | null): Record<string, unknown> | undefined | null {
+function withBlockingWaitLimit(
+  toolName: string,
+  schema: Record<string, unknown> | undefined | null,
+): Record<string, unknown> | undefined | null {
   const props = (schema?.properties && typeof schema.properties === 'object')
     ? schema.properties as Record<string, unknown>
     : undefined
@@ -544,6 +592,9 @@ function withBlockingWaitLimit(schema: Record<string, unknown> | undefined | nul
   if (!schema || !props || !timeout || typeof timeout !== 'object') return schema
   const prev = timeout as Record<string, unknown>
   const prevDesc = typeof prev.description === 'string' ? prev.description.trim() : ''
+  const guidance = toolName === 'job_output'
+    ? `Values above ${MAX_BLOCKING_WAIT_MS} are lowered to ${MAX_BLOCKING_WAIT_MS} (also the default when wait=true). Do NOT loop job_output repeatedly if the job is still running — end your turn instead and DSH will automatically wake you with a completion notice when the job finishes.`
+    : `Values above ${MAX_BLOCKING_WAIT_MS} are lowered to ${MAX_BLOCKING_WAIT_MS}, which is also the default here. Do NOT busy-loop wait_agent while waiting for subagents — end your turn and DSH will automatically wake you when they finish.`
   return {
     ...schema,
     properties: {
@@ -551,7 +602,7 @@ function withBlockingWaitLimit(schema: Record<string, unknown> | undefined | nul
       timeout_ms: {
         ...prev,
         maximum: MAX_BLOCKING_WAIT_MS,
-        description: `${prevDesc} Values above ${MAX_BLOCKING_WAIT_MS} are lowered to ${MAX_BLOCKING_WAIT_MS}, which is also the default here; if the wait times out while work is still running, call the tool again.`.trim(),
+        description: `${prevDesc} ${guidance}`.trim(),
       },
     },
   }
@@ -573,7 +624,7 @@ function withBashPromotionLimit(schema: Record<string, unknown> | undefined | nu
       timeoutMs: {
         ...prev,
         maximum: MAX_BLOCKING_WAIT_MS,
-        description: `${prevDesc} Foreground calls cap timeoutMs at ${MAX_BLOCKING_WAIT_MS} (also the default here) so long commands promote to a background job before the MCP client times out; collect remaining output with job_output.`.trim(),
+        description: `${prevDesc} Foreground calls cap timeoutMs at ${MAX_BLOCKING_WAIT_MS} (also the default here) so long commands promote to a background job before the MCP client times out; DSH automatically wakes you when the job finishes, or collect output once with job_output.`.trim(),
       },
     },
   }

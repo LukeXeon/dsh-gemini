@@ -82,6 +82,10 @@ test('McpBridgeServer keeps wait_agent, blocking job_output, and job-promoting f
     const waitSchema = list.result.tools.find(t => t.name === 'wait_agent').inputSchema
     assert.equal(waitSchema.properties.timeout_ms.maximum, 15000)
     assert.match(waitSchema.properties.timeout_ms.description, /^Wait duration\. Values above 15000/)
+    assert.match(waitSchema.properties.timeout_ms.description, /Do NOT busy-loop wait_agent/)
+    const jobSchema = list.result.tools.find(t => t.name === 'job_output').inputSchema
+    assert.equal(jobSchema.properties.timeout_ms.maximum, 15000)
+    assert.match(jobSchema.properties.timeout_ms.description, /Do NOT loop job_output repeatedly/)
     const bashSchema = list.result.tools.find(t => t.name === 'bash').inputSchema
     assert.equal(bashSchema.properties.timeoutMs.maximum, 15000)
     assert.match(bashSchema.properties.timeoutMs.description, /^Timeout\. Foreground calls cap timeoutMs at 15000/)
@@ -104,6 +108,47 @@ test('McpBridgeServer keeps wait_agent, blocking job_output, and job-promoting f
       { command: 'cargo test', timeoutMs: 15000 },
       { command: 'pnpm dev', run_in_background: true },
     ])
+  } finally {
+    await srv.stop()
+  }
+})
+
+test('McpBridgeServer appends passive-wait wakeup hint on repeated still-running job_output polls and resets on completion', async () => {
+  let step = 0
+  const srv = new McpBridgeServer('t', {
+    listTools: () => [
+      { name: 'job_output', description: 'Read job output', inputSchema: { type: 'object', properties: { job_id: { type: 'string' }, wait: { type: 'boolean' }, timeout_ms: { type: 'number' } } } },
+    ],
+    executeTool: async () => {
+      step++
+      if (step <= 2) {
+        return { content: [{ type: 'text', text: '(no new output)\n[status: running]' }] }
+      }
+      return { content: [{ type: 'text', text: 'build ok\n[status: completed, exit code: 0]' }] }
+    },
+  }, 0)
+  await srv.start()
+  try {
+    const poll = async () => {
+      const r = await fetch(srv.serverUrl, {
+        method: 'POST',
+        headers: { authorization: 'Bearer t', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: step + 1,
+          method: 'tools/call',
+          params: { name: 'job_output', arguments: { _dsh_sid: 's1', job_id: 'bash-abc', wait: true } },
+        }),
+      })
+      const j = await r.json()
+      return j.result.content[0].text
+    }
+    const first = await poll()
+    assert.equal(first, '(no new output)\n[status: running]')
+    const second = await poll()
+    assert.match(second, /\[dsh-gemini hint: job bash-abc is still running after 2 checks\. Stop polling job_output/)
+    const third = await poll()
+    assert.equal(third, 'build ok\n[status: completed, exit code: 0]')
   } finally {
     await srv.stop()
   }
