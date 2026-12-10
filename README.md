@@ -47,7 +47,7 @@ flowchart TB
 | `dsh-gemini-xpc` | `crates/xpc/` | 共享 macOS 原生 XPC 传输库（基于 `rama-net-apple-xpc`），实现 Mach 服务 RPC、同 UID 鉴权、对端断连检测与反向匿名端点事件流。 |
 | `DSH Gemini.app` | `crates/daemon/` | Tauri 菜单栏应用与 LaunchAgent XPC 守护进程（`io.dsh.gemini-daemon.xpc`），前端控制面板位于 `crates/daemon/web/`（React + TypeScript）。通过 macOS Accessibility API 操作 Gemini.app，读取额度和模型列表。 |
 | `dsh-gemini-xpc-napi` | `crates/napi/` | 面向 Node.js 的 `napi-rs` 原生 XPC 客户端绑定（编译产物拷贝至 `plugin/native/dsh-gemini-xpc.node`）。 |
-| `@dsh-gemini/plugin` | `plugin/` | DSH Cordis 插件。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 纯内存 Bearer Token），提供 `/dsh-gemini/status` 状态接口并在输入框底部显示 5 小时 / 周额度胶囊及额度用尽提示。运行时只依赖 `ai-tokenizer`，不依赖 `@deepseek-ai/*` 包。 |
+| `@dsh-gemini/plugin` | `plugin/` | DSH Cordis 插件。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 纯内存 Bearer Token），提供 `/dsh-gemini/status` 状态接口并在输入框底部显示 5 小时 / 周额度胶囊及额度用尽提示。运行时不依赖 `@deepseek-ai/*` 包。 |
 | 脚本 | `scripts/` | 构建、多语言静态检查（`lint.sh`）、启动、窗口控制和接力重启。 |
 
 插件启动时先读取默认 Agent Preset 的工具作用域，在 `127.0.0.1:0` 绑定 OS 分配的动态回环端口并生成纯内存随机 Bearer Token（不落盘），按需拉起 `DSH Gemini.app` 后通过 XPC 将 `{ serverUrl, token }` 协商给 daemon 写入 `mcp_config.json`（`0600`）的 `dsh` 条目，最后注册模型提供方。MCP 桥向 Gemini 暴露的工具是默认 Agent Preset、当前活跃 Agent 和全局 `ctx.tools` 的合集；DSH 的工具列表变化（`tools/change`）时，桥会推送 `notifications/tools/list_changed`。
@@ -116,7 +116,7 @@ flowchart TD
 
 这些限制来自底层驱动的是 Gemini 桌面客户端的 UI，而不是无状态 HTTP API。
 
-- **上下文压缩区分忙闲路径**：Gemini 桌面版在云端管理对话上下文，不支持原地截断。会话空闲或溢出恢复触发压缩（`purpose: 'compaction'`）时，插件会在原 Gemini 对话内请求生成结构化检查点摘要并重锚；若压缩触发于某轮对话进行中（会话互斥锁被占用），为避免死锁，插件会自动降级为本地结构化摘要，之后继续复用原 Gemini 对话。
+- **上下文压缩区分忙闲路径（三级自动回退）**：Gemini 桌面版在云端管理对话上下文，不支持原地截断。会话空闲或溢出恢复触发压缩（`purpose: 'compaction'`）时，插件会在原 Gemini 对话内请求生成结构化检查点摘要并重锚；若压缩触发于某轮对话进行中（会话互斥锁被占用）或尚未绑定侧栏对话，为避免死锁，插件优先通过零配置多级免费模型级联（宿主免费插件 → OpenCode v2 → Kilo AI → Pollinations）生成摘要，全部免费上游不可用时自动降级到本地抽取式压缩引擎（ConPACT 硬约束保护 + `Intl.Segmenter` + `minisearch` BM25+ + `graphology` 加权 PageRank + 次模预算选句），之后继续复用原 Gemini 对话。
 - **中途切换模型会立即中断当前步**：与普通无状态 API 提供方“下一 step 生效”不同，会话内切换模型或提供方（`model/selection`）时会立即中止当前正在流式或等待工具的 Gemini turn，使新模型立即生效并避免与切换触发的压缩争锁。
 - **daemon 重启瞬间的流式请求不做 N-API 层自动重发**：`send_turn` 非幂等，N-API 层仅对健康检查、模型列表、停止等幂等控制接口自动重试；若恰好撞上 daemon 重启，流会以 `TRANSPORT` 失败并交由 DSH 上层重试策略接管。
 - **Token 用量是本地估算**：Gemini 桌面版不显示服务端计费的 token 数。插件用 [ai-tokenizer](https://github.com/coder/ai-tokenizer)（Gemini 3 Pro 校准系数）估算每轮的输入、缓存复用、推理和输出 token，上报给 DSH 的 `usage` 通道和控制面板。

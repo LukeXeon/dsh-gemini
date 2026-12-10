@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk } from './dsh-types.js'
+import type { GenerateOptions, RequestMessage, StreamChunk } from './dsh-types.js'
 import type { DaemonClient } from './daemon-client.js'
 import {
   FAKE_COMPACTION_SUMMARY,
@@ -8,6 +8,8 @@ import {
   isMissingChatError,
 } from './adapter-prompt.js'
 import { ABORTED_FINISH_CHUNK, finishError, usageOfStep } from './adapter-failure.js'
+import type { FreeAuxClient } from './aux-llm.js'
+import { buildAdvancedLocalCompactionSummary } from './local-compactor.js'
 import type { SessionSyncStore } from './session-sync.js'
 import type { SessionTitleTracker } from './title-tracker.js'
 import type { TokenUsageTracker } from './tokenizer.js'
@@ -16,11 +18,6 @@ import {
   type SessionTurnQueue,
   type TurnConcurrencyGate,
 } from './turn-bridge.js'
-
-const COMPACTION_INSTRUCTION_MARKER = 'CONTEXT CHECKPOINT COMPACTION'
-const SUMMARY_OPEN_TAG = '<compacted-summary>'
-const SUMMARY_CLOSE_TAG = '</compacted-summary>'
-const MAX_STRUCTURED_SUMMARY_CHARS = 7_500
 
 function extractPlainText(msg: RequestMessage): string {
   if (typeof msg.content === 'string') return msg.content.trim()
@@ -32,20 +29,6 @@ function extractPlainText(msg: RequestMessage): string {
     }
   }
   return out.join('\n').trim()
-}
-
-function stripReminders(text: string): string {
-  return text
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
-    .replace(/^\[[A-Za-z0-9_-]+\s+(?:sid|compact|turn)=[^\]]*\]\s*/gim, '')
-    .trim()
-}
-
-function extractCompactedBody(text: string): string | undefined {
-  const start = text.indexOf(SUMMARY_OPEN_TAG)
-  const end = text.lastIndexOf(SUMMARY_CLOSE_TAG)
-  if (start === -1 || end === -1 || end <= start) return undefined
-  return text.slice(start + SUMMARY_OPEN_TAG.length, end).trim()
 }
 
 /**
@@ -123,129 +106,16 @@ export function buildAuxiliaryPrompt(options: GenerateOptions): string {
   return `${joined.slice(0, MAX_AUXILIARY_PROMPT_CHARS)}\n…[truncated]`
 }
 
-function collectGenericPathsFromArgs(args: Record<string, unknown>): string[] {
-  const paths: string[] = []
-  for (const [key, val] of Object.entries(args)) {
-    if (typeof val === 'string' && val.trim()) {
-      if (/(?:^|_)(?:path|file|dir|workdir|cwd)$/i.test(key) || key === 'file_path') {
-        paths.push(val.trim())
-      } else {
-        for (const match of val.matchAll(/\*\*\* (?:Update|Add|Delete) File:\s*(.+)/g)) {
-          if (match[1]?.trim()) paths.push(match[1].trim())
-        }
-      }
-    } else if (Array.isArray(val) && /(?:paths|files)$/i.test(key)) {
-      for (const item of val) {
-        if (typeof item === 'string' && item.trim()) paths.push(item.trim())
-      }
-    }
-  }
-  return paths
-}
-
 /**
- * Pure in-process deterministic structured summary used ONLY as a zero-background-chat fallback
- * when `purpose: 'compaction'` runs on a session that has no live bound Gemini `chatId` yet
- * (or whose Gemini chat was manually deleted in the sidebar).
- *
- * Completely schema-agnostic: never hardcodes specific DSH or third-party plugin tool names.
+ * Deterministic local compaction fallback powered by `local-compactor.ts`
+ * (ConPACT side-constraint extraction + `Intl.Segmenter` + `minisearch` BM25+
+ *  + `graphology` weighted PageRank + Lin & Bilmes budget-constrained submodular selection).
  */
 export function buildStructuredCompactionSummary(
   messages: readonly RequestMessage[],
   legacyFakeSummary?: string,
 ): string {
-  const priorSummaries: string[] = []
-  const userRequests: string[] = []
-  const touchedFiles = new Map<string, Set<string>>()
-  const recentToolActions: string[] = []
-  const assistantNotes: string[] = []
-
-  const recordFile = (filePath: string, action: string) => {
-    const clean = filePath.trim()
-    if (!clean) return
-    let set = touchedFiles.get(clean)
-    if (!set) {
-      set = new Set()
-      touchedFiles.set(clean, set)
-    }
-    set.add(action)
-  }
-
-  for (const m of messages) {
-    if (!m || m.role === 'system' || m.role === 'developer') continue
-    if (m.role === 'user') {
-      const raw = extractPlainText(m)
-      if (!raw || raw.includes(COMPACTION_INSTRUCTION_MARKER)) continue
-      const prevSummary = extractCompactedBody(raw)
-      if (prevSummary !== undefined) {
-        if (prevSummary && prevSummary !== legacyFakeSummary) {
-          priorSummaries.push(prevSummary)
-        }
-        continue
-      }
-      const cleaned = stripReminders(raw)
-      if (cleaned) {
-        const clipped = cleaned.length > 500 ? `${cleaned.slice(0, 500)}…` : cleaned
-        userRequests.push(clipped)
-      }
-      continue
-    }
-
-    if (m.role === 'assistant' && Array.isArray(m.content)) {
-      for (const b of m.content as ContentBlock[]) {
-        if (!b || typeof b !== 'object') continue
-        if (b.type === 'text' && b.text.trim()) {
-          const note = b.text.trim()
-          assistantNotes.push(note.length > 600 ? `${note.slice(0, 600)}…` : note)
-        } else if (b.type === 'tool-call') {
-          try {
-            const parsed = JSON.parse(b.arguments) as unknown
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              const args = parsed as Record<string, unknown>
-              for (const fp of collectGenericPathsFromArgs(args)) {
-                recordFile(fp, b.name)
-              }
-              const preview = JSON.stringify(args).replace(/\s+/g, ' ')
-              const clipped = preview.length > 140 ? `${preview.slice(0, 140)}…` : preview
-              recentToolActions.push(`${b.name}(${clipped})`)
-            }
-          } catch {
-            recentToolActions.push(b.name)
-          }
-        }
-      }
-    }
-  }
-
-  const sections: string[] = []
-  if (priorSummaries.length > 0) {
-    const mergedPrior = priorSummaries[priorSummaries.length - 1]!
-    sections.push(`### 既有检查点基线\n${mergedPrior.slice(0, 2_200)}`)
-  }
-  if (userRequests.length > 0) {
-    const reqList = userRequests.slice(-8).map((r, idx) => `${idx + 1}. ${r.replace(/\n+/g, ' ')}`).join('\n')
-    sections.push(`### 用户核心诉求时间线\n${reqList}`)
-  }
-  if (touchedFiles.size > 0) {
-    const fileLines = [...touchedFiles.entries()]
-      .slice(-30)
-      .map(([fp, acts]) => `- \`${fp}\` (${[...acts].join(', ')})`)
-      .join('\n')
-    sections.push(`### 已触达的文件路径\n${fileLines}`)
-  }
-  if (recentToolActions.length > 0) {
-    const actionLines = recentToolActions.slice(-10).map(a => `- \`${a}\``).join('\n')
-    sections.push(`### 近期工具操作记录\n${actionLines}`)
-  }
-  if (assistantNotes.length > 0) {
-    const recentNotes = assistantNotes.slice(-3).join('\n\n')
-    sections.push(`### 近期进展与技术结论\n${recentNotes}`)
-  }
-
-  const assembled = sections.join('\n\n').trim() || '会话已完成上下文检查点归档，可按最新指令继续执行。'
-  return assembled.length > MAX_STRUCTURED_SUMMARY_CHARS
-    ? `${assembled.slice(0, MAX_STRUCTURED_SUMMARY_CHARS)}\n…`
-    : assembled
+  return buildAdvancedLocalCompactionSummary(messages, { legacyFakeSummary })
 }
 
 export async function* emitStaticTextResponse(
@@ -273,8 +143,43 @@ export interface CompactionStreamDeps {
   lastKnownModel: string | null
   onTurnComplete?: () => void
   isSessionBusy?: (sid: string) => boolean
+  freeAuxClient?: FreeAuxClient
   streamIdleTimeoutMs?: number
   logger?: { debug?(message: string): void }
+}
+
+async function* runBusyOrUnboundCompactionFallback(
+  options: GenerateOptions,
+  deps: CompactionStreamDeps,
+  reason: string,
+  sessionLabel: string,
+): AsyncIterable<StreamChunk> {
+  if (deps.freeAuxClient) {
+    deps.logger?.debug?.(
+      `dsh-gemini compaction routing to free auxiliary cascade for session ${sessionLabel} (reason=${reason})`,
+    )
+    const outcome = await deps.freeAuxClient.completeCompaction(options)
+    if (outcome.ok) {
+      deps.logger?.debug?.(
+        `dsh-gemini compaction succeeded via free auxiliary model (${outcome.source}) for session ${sessionLabel}`,
+      )
+      yield* emitStaticTextResponse(outcome.text, options.signal)
+      return
+    }
+    if (outcome.aborted || options.signal?.aborted) {
+      yield ABORTED_FINISH_CHUNK
+      return
+    }
+    deps.logger?.debug?.(
+      `dsh-gemini free auxiliary cascade unavailable (${outcome.message}); falling back to local compactor for session ${sessionLabel}`,
+    )
+  } else {
+    deps.logger?.debug?.(
+      `dsh-gemini compaction falling back to local compactor for session ${sessionLabel} (reason=${reason})`,
+    )
+  }
+  const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
+  yield* emitStaticTextResponse(localSummary, options.signal)
 }
 
 /**
@@ -305,8 +210,7 @@ export async function* runCompactionStream(
   }
 
   if (!boundChatId) {
-    const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
-    yield* emitStaticTextResponse(localSummary, options.signal)
+    yield* runBusyOrUnboundCompactionFallback(options, deps, 'unbound', compactSid ?? 'unknown')
     return
   }
 
@@ -314,21 +218,18 @@ export async function* runCompactionStream(
   const sessionBusy = Boolean(compactSid && deps.isSessionBusy?.(compactSid))
   const queueLocked = deps.sessionQueue.isLocked(queueKey)
   if (sessionBusy || queueLocked) {
-    deps.logger?.debug?.(
-      `dsh-gemini compaction falling back to local summary for session ${compactSid ?? boundChatId} (reason=${sessionBusy ? 'busy' : 'locked'})`,
+    yield* runBusyOrUnboundCompactionFallback(
+      options,
+      deps,
+      sessionBusy ? 'busy' : 'locked',
+      compactSid ?? boundChatId,
     )
-    const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
-    yield* emitStaticTextResponse(localSummary, options.signal)
     return
   }
 
   const releaseSession = await deps.sessionQueue.acquireWithDeadline(queueKey, 1_500, options.signal)
   if (releaseSession === 'busy') {
-    deps.logger?.debug?.(
-      `dsh-gemini compaction falling back to local summary for session ${compactSid ?? boundChatId} (reason=deadline)`,
-    )
-    const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
-    yield* emitStaticTextResponse(localSummary, options.signal)
+    yield* runBusyOrUnboundCompactionFallback(options, deps, 'deadline', compactSid ?? boundChatId)
     return
   }
   if (releaseSession === 'aborted') {

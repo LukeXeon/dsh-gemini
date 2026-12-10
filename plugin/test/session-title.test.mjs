@@ -9,10 +9,11 @@ import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
 import { createHttpBackedXpcTransport } from './helpers.mjs'
 
 test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Done sidebar rename polling, late session backfill respecting user pins, and smart local fallback', async () => {
-  // 0. Zero extra user Config knobs and zero external aux-llm / opencode-free bundles in dist/
+  // 0. Zero extra user Config knobs; busy-path compaction bundles exist in dist/ while titles stay sidebar-native
   const distFiles = await readdir(new URL('../dist/', import.meta.url))
-  assert.ok(!distFiles.includes('aux-llm.js'), 'aux-llm.js must be completely removed from dist/')
-  assert.ok(!distFiles.includes('opencode-free.js'), 'opencode-free.js must be completely removed from dist/')
+  assert.ok(distFiles.includes('aux-llm.js'), 'aux-llm.js must be built for busy-path compaction')
+  assert.ok(distFiles.includes('opencode-free.js'), 'opencode-free.js must be built for busy-path compaction')
+  assert.ok(distFiles.includes('local-compactor.js'), 'local-compactor.js must be built for local compaction fallback')
   assert.deepEqual(
     Object.keys(Config.dict ?? {}).sort(),
     [],

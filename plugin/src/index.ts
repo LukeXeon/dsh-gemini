@@ -524,6 +524,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     {
       syncStatePath: defaultSyncStatePath,
       modelCatalogPath: defaultModelCatalogPath,
+      hostLlm: ctx.llm,
       logger: ctx.logger,
       getInFlightMcpCalls: () => mcpRef?.inFlightCalls ?? 0,
       onActiveToolsChange: (sessionKey, tools) => {

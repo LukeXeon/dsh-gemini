@@ -60,6 +60,9 @@
     "typescript": "^5.8.0"
   },
   "dependencies": {
-    "ai-tokenizer": "^1.0.7"
+    "ai-tokenizer": "^1.0.7",
+    "graphology": "^0.26.0",
+    "graphology-metrics": "^2.4.2",
+    "minisearch": "^7.2.0"
   }
 }

@@ -1,6 +1,7 @@
 import { unlink } from 'node:fs/promises'
 import type {
   AttachmentStoreLike,
+  DshLlmServiceLike,
   DshToolDefinition,
   GenerateOptions,
   ImageAttachmentRef,
@@ -64,6 +65,7 @@ import {
   runCompactionStream,
   runEphemeralAuxiliaryStream,
 } from './auxiliary-local.js'
+import { FreeAuxClient } from './aux-llm.js'
 import { SessionSyncStore } from './session-sync.js'
 import { SessionTitleTracker, type SessionTitleTrackerOptions } from './title-tracker.js'
 import {
@@ -101,6 +103,8 @@ export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
   syncStatePath?: string
   modelCatalogPath?: string
   streamIdleTimeoutMs?: number
+  hostLlm?: DshLlmServiceLike
+  freeAuxClient?: FreeAuxClient
   logger?: {
     info?(message: string): void
     warn(message: string): void
@@ -125,6 +129,7 @@ export class GeminiDesktopAdapter {
   private readonly auxConcurrencyGate = new TurnConcurrencyGate(1)
   private readonly modelCatalogPath?: string
   private readonly streamIdleTimeoutMs: number
+  private readonly freeAuxClient?: FreeAuxClient
   private readonly logger?: AdapterExtraOptions['logger']
   private readonly getInFlightMcpCalls?: () => number
   private readonly onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined) => void
@@ -156,6 +161,11 @@ export class GeminiDesktopAdapter {
     this.getInFlightMcpCalls = extraOptions.getInFlightMcpCalls
     this.onActiveToolsChange = extraOptions.onActiveToolsChange
     this.decideExternalCardApproval = extraOptions.decideExternalCardApproval
+    this.freeAuxClient = extraOptions.freeAuxClient ?? (
+      process.env.NODE_TEST_CONTEXT
+        ? undefined
+        : new FreeAuxClient({ hostLlm: extraOptions.hostLlm })
+    )
     const persisted = loadPersistedModelCatalog(this.modelCatalogPath)
     this.cachedModels = persisted.models
     this.lastKnownModel = persisted.currentModel
@@ -274,6 +284,7 @@ export class GeminiDesktopAdapter {
           this.sessionQueue.isLocked(`session:${compactSid}`)
           || Boolean(this.activeRegistry.getTurn?.(compactSid))
         ),
+        freeAuxClient: this.freeAuxClient,
         streamIdleTimeoutMs: this.streamIdleTimeoutMs,
         logger: this.logger,
       })
