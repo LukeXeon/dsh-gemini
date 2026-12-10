@@ -2,6 +2,16 @@ import type { SessionLike, SessionTitleServiceLike } from './dsh-types.js'
 import { isGeminiReplayState } from './adapter.js'
 
 const MAX_SESSION_TITLE_UTF8_BYTES = 80
+const syncedTitlesBySession = new WeakMap<SessionLike, Set<string>>()
+
+function markTitleSynced(session: SessionLike, title: string): void {
+  let set = syncedTitlesBySession.get(session)
+  if (!set) {
+    set = new Set()
+    syncedTitlesBySession.set(session, set)
+  }
+  set.add(title)
+}
 
 export function extractChatIdFromSessionEvents(session: SessionLike | undefined, sid: string): string | undefined {
   const events = session?.snapshotEvents?.()
@@ -109,6 +119,7 @@ export async function syncNativeTitleToSession(
   if (!session || isDisposed()) return
   const safeTitle = truncateUtf8Bytes(cleanTitle, MAX_SESSION_TITLE_UTF8_BYTES)
   if (!safeTitle) return
+  if (syncedTitlesBySession.get(session)?.has(safeTitle)) return
 
   let routeProvider: string | undefined
   try {
@@ -135,7 +146,10 @@ export async function syncNativeTitleToSession(
     )
   }
 
-  if (isPinnedOrCurrent()) return
+  if (isPinnedOrCurrent()) {
+    markTitleSynced(session, safeTitle)
+    return
+  }
 
   if (typeof sessionTitle?.refresh === 'function') {
     try {
@@ -146,6 +160,7 @@ export async function syncNativeTitleToSession(
         || refreshed?.title === safeTitle
         || refreshed?.source?.kind === 'provider'
       ) {
+        markTitleSynced(session, safeTitle)
         return
       }
     } catch {
@@ -153,7 +168,21 @@ export async function syncNativeTitleToSession(
     }
   }
 
-  if (isDisposed() || isPinnedOrCurrent() || typeof session.append !== 'function') return
+  if (isDisposed() || isPinnedOrCurrent() || typeof session.append !== 'function') {
+    markTitleSynced(session, safeTitle)
+    return
+  }
+  // Only fall back to raw session/title append when SessionTitleService still holds a
+  // fallback (or unset) title — never race or overwrite an established provider/user title.
+  try {
+    const snap = sessionTitle?.get?.(session)
+    if (snap?.source?.kind && snap.source.kind !== 'fallback') {
+      markTitleSynced(session, safeTitle)
+      return
+    }
+  } catch {
+    // Proceed to event log check.
+  }
   const { firstUserSeq } = inspectSessionTitleEvents(session)
   if (firstUserSeq === undefined) return
 
@@ -167,6 +196,7 @@ export async function syncNativeTitleToSession(
         ...(model ? { model: { provider, model } } : {}),
       },
     })
+    markTitleSynced(session, safeTitle)
   } catch {
     // Non-fatal if session already closed or disposed.
   }

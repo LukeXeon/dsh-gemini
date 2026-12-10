@@ -26,7 +26,38 @@ const TOKENIZER_ID = 'ai-tokenizer (gemini-3-pro)'
 
 /** Approximate visual token budget per attached image (Gemini standard tile baseline). */
 export const IMAGE_TOKENS_ESTIMATE = 258
+const IMAGE_TILE_EDGE_PX = 768
+const DEFAULT_IMAGE_MAX_EDGE_PX = 2048
 const MESSAGE_OVERHEAD_TOKENS = 4
+
+/**
+ * Estimates Gemini visual tokens for an image using 768px tiling after optional
+ * target downscaling (258 tokens per tile, minimum 1 tile).
+ */
+export function estimateImageVisualTokens(
+  width: number | undefined,
+  height: number | undefined,
+  maxWidth = DEFAULT_IMAGE_MAX_EDGE_PX,
+  maxHeight = DEFAULT_IMAGE_MAX_EDGE_PX,
+): number {
+  if (
+    typeof width !== 'number'
+    || typeof height !== 'number'
+    || !Number.isFinite(width)
+    || !Number.isFinite(height)
+    || width <= 0
+    || height <= 0
+  ) {
+    return IMAGE_TOKENS_ESTIMATE
+  }
+  const scale = (maxWidth > 0 && maxHeight > 0)
+    ? Math.min(1, maxWidth / width, maxHeight / height)
+    : 1
+  const scaledW = Math.max(1, Math.round(width * scale))
+  const scaledH = Math.max(1, Math.round(height * scale))
+  const tiles = Math.ceil(scaledW / IMAGE_TILE_EDGE_PX) * Math.ceil(scaledH / IMAGE_TILE_EDGE_PX)
+  return Math.max(1, tiles) * IMAGE_TOKENS_ESTIMATE
+}
 
 export function estimateTextTokens(text: string | undefined | null): number {
   if (!text) return 0
@@ -52,7 +83,7 @@ export function estimateMessageTokens(msg: RequestMessage): number {
     } else if (block.type === 'tool-call') {
       tokens += estimateTextTokens(block.name) + estimateTextTokens(block.arguments) + 4
     } else if (block.type === 'image' && !block.offloaded) {
-      tokens += IMAGE_TOKENS_ESTIMATE
+      tokens += estimateImageVisualTokens(block.attachment?.width, block.attachment?.height)
     } else if (block.type === 'file' && block.attachment?.name) {
       tokens += estimateTextTokens(block.attachment.name) + 4
     }

@@ -192,6 +192,7 @@ export class ActiveTurnController {
 
   readonly awaitingResults = new Map<string, PendingToolCall>()
   readonly pressedCards = new Set<string>()
+  readonly requestedModel: string | undefined
   activeChatId: string | undefined
   deliveredToGemini = false
   emittedStepsCount = 0
@@ -211,9 +212,11 @@ export class ActiveTurnController {
     private readonly onDelivered?: (chatId: string | undefined, syncedCount: number) => void,
     private readonly onChatTitle?: (rawTitle: string | null | undefined) => void,
     concurrencyLease?: { release: () => void; yieldTemporarily: () => () => void },
+    requestedModel?: string,
   ) {
     this.activeChatId = initialChatId
     this.concurrencyLease = concurrencyLease
+    this.requestedModel = requestedModel
     void this.pumpSse(payload)
   }
 
@@ -450,19 +453,36 @@ export class ActiveTurnController {
     return out
   }
 
-  async nextEvent(signal?: AbortSignal): Promise<TurnQueueItem | 'aborted'> {
+  async nextEvent(signal?: AbortSignal, idleTimeoutMs?: number): Promise<TurnQueueItem | 'aborted' | 'idle-timeout'> {
     if (this.queue.length > 0) {
       return this.queue.shift()!
     }
     if (signal?.aborted) return 'aborted'
-    return await new Promise<TurnQueueItem | 'aborted'>((resolve) => {
+    return await new Promise<TurnQueueItem | 'aborted' | 'idle-timeout'>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        signal?.removeEventListener('abort', onAbort)
+      }
       const onAbort = () => {
+        cleanup()
         this.waiter = null
         resolve('aborted')
       }
+      if (typeof idleTimeoutMs === 'number' && Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          cleanup()
+          this.waiter = null
+          resolve('idle-timeout')
+        }, idleTimeoutMs)
+        timer.unref?.()
+      }
       signal?.addEventListener('abort', onAbort, { once: true })
       this.waiter = () => {
-        signal?.removeEventListener('abort', onAbort)
+        cleanup()
         resolve(this.queue.shift() ?? { kind: 'sse-end' })
       }
     })

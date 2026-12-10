@@ -27,16 +27,44 @@ export interface ImageRequestTarget {
   imageTargetBytes: number
 }
 
+export interface ImageBlock {
+  type: 'image'
+  attachment: ImageAttachmentRef
+  offloaded?: true
+}
+
+export interface LlmImageRequestPrice {
+  visualTokens: number
+  text: string
+}
+
+export interface LlmImageRequestPricing {
+  priceImages(images: readonly ImageBlock[]): readonly LlmImageRequestPrice[]
+}
+
 export interface AttachmentStoreLike {
   readImage(ref: ImageAttachmentRef, signal?: AbortSignal): Promise<StoredImageAttachment>
   readImageRequest?(ref: ImageAttachmentRef, target: ImageRequestTarget, signal?: AbortSignal): Promise<StoredImageAttachment>
   imageHostPath?(ref: ImageAttachmentRef): string | undefined
 }
 
-export interface LlmRetryPolicyLike {
-  readonly maxRetries?: number
-  readonly retryableCodes?: readonly string[]
+export interface ResolvedRetryBackoff {
+  readonly initialDelayMs: number
+  readonly maxDelayMs: number
+  readonly jitterRatio: number
 }
+
+export interface ResolvedNormalRetryPolicy extends ResolvedRetryBackoff {
+  readonly mode: 'normal'
+  readonly maxRetries: number
+  readonly retryableCodes: readonly string[]
+}
+
+export interface ResolvedAlwaysRetryPolicy extends ResolvedRetryBackoff {
+  readonly mode: 'always'
+}
+
+export type LlmRetryPolicyLike = ResolvedNormalRetryPolicy | ResolvedAlwaysRetryPolicy
 
 export type ContentBlock =
   | { type: 'text'; text: string }
@@ -90,6 +118,7 @@ export interface GenerateOptions {
   stop?: string[]
   maxTokens?: number
   temperature?: number
+  reasoningEffort?: string
   signal?: AbortSignal
   sessionId?: string
   purpose?: string

@@ -3,6 +3,7 @@ import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk } from 
 import type { DaemonClient } from './daemon-client.js'
 import {
   FAKE_COMPACTION_SUMMARY,
+  classifyGeminiFailureCode,
   computeMarkdownDelta,
   findLastReplayState,
   isMissingChatError,
@@ -55,9 +56,9 @@ function extractCompactedBody(text: string): string | undefined {
  * recognizes the row as `Row::User`, while omitting `sid=` so the `<System>` MCP rule stays
  * dormant and Gemini outputs a pure text checkpoint without invoking any tools).
  */
-export function buildInThreadCompactionPrompt(): string {
+export function buildInThreadCompactionPrompt(maxTokens?: number): string {
   const nonce = randomBytes(4).toString('hex')
-  return [
+  const lines = [
     `[DSH compact turn=${nonce}]`,
     '上下文压缩检查点（Context Checkpoint Compaction）：',
     '请立即对当前会话截至目前的全部工作生成一份完整、高信息密度的结构化交接总结（Markdown），以便紧接着在下一轮无缝继续执行。',
@@ -69,7 +70,57 @@ export function buildInThreadCompactionPrompt(): string {
     '4. 当前未完成事项与下一步紧接要执行的具体动作。',
     '',
     '硬性要求：本轮严禁调用任何工具（不要调用 MCP 工具，也不要调用任何内置工具），仅直接输出总结正文并在输出完毕后立即结束本轮。',
-  ].join('\n')
+  ]
+  if (typeof maxTokens === 'number' && Number.isFinite(maxTokens) && maxTokens > 0 && maxTokens < 65_536) {
+    lines.push(`输出长度请控制在约 ${Math.round(maxTokens)} tokens 以内。`)
+  }
+  return lines.join('\n')
+}
+
+const MAX_AUXILIARY_PROMPT_CHARS = 96_000
+
+/**
+ * Builds a self-contained, tool-free prompt for arbitrary DSH auxiliary purposes
+ * (e.g. `auto-review`, `timeline-report`, or future DSH features).
+ *
+ * Starts with `[DSH aux ...]` (without `sid=`) so the Rust AX transcript parser
+ * classifies it as `Row::User` while keeping the `<System>` MCP routing rule dormant.
+ */
+export function buildAuxiliaryPrompt(options: GenerateOptions): string {
+  const nonce = randomBytes(4).toString('hex')
+  const purpose = (options.purpose ?? 'auxiliary').replace(/[^\w.-]/g, '_')
+  const parts: string[] = [
+    `[DSH aux purpose=${purpose} turn=${nonce}]`,
+    'Do not call any tools (neither MCP tools nor built-in tools). Follow the instructions below and output ONLY the requested response.',
+  ]
+  if (typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens) && options.maxTokens > 0 && options.maxTokens < 65_536) {
+    parts.push(`Keep your response within approximately ${Math.round(options.maxTokens)} tokens.`)
+  }
+  const systemText = typeof options.system === 'string' ? options.system.trim() : ''
+  if (systemText) {
+    parts.push(`<system-instructions>\n${systemText}\n</system-instructions>`)
+  }
+  const msgParts: string[] = []
+  for (const m of options.messages) {
+    if (!m) continue
+    const text = extractPlainText(m)
+    if (!text) continue
+    if (m.role === 'system' || m.role === 'developer') {
+      msgParts.push(`[${m.role}]\n${text}`)
+    } else if (m.role === 'assistant') {
+      msgParts.push(`[assistant]\n${text}`)
+    } else if (m.role === 'tool') {
+      msgParts.push(`[tool${m.toolCallId ? ` ${m.toolCallId}` : ''}]\n${text}`)
+    } else {
+      msgParts.push(text)
+    }
+  }
+  if (msgParts.length > 0) {
+    parts.push(msgParts.join('\n\n'))
+  }
+  const joined = parts.join('\n\n')
+  if (joined.length <= MAX_AUXILIARY_PROMPT_CHARS) return joined
+  return `${joined.slice(0, MAX_AUXILIARY_PROMPT_CHARS)}\n…[truncated]`
 }
 
 function collectGenericPathsFromArgs(args: Record<string, unknown>): string[] {
@@ -306,7 +357,7 @@ export async function* runCompactionStream(
   let blockOpened = false
   let completed = false
   let aborted = false
-  const prompt = buildInThreadCompactionPrompt()
+  const prompt = buildInThreadCompactionPrompt(options.maxTokens)
   const model = options.model === 'default' ? undefined : options.model
 
   try {
@@ -408,6 +459,204 @@ export async function* runCompactionStream(
   deps.tokenTracker?.record(usage, {
     model: model ?? (deps.lastKnownModel ?? undefined),
     sessionId: compactSid,
+    timestampMs: Date.now(),
+  })
+  deps.onTurnComplete?.()
+  yield { type: 'usage', usage }
+  yield { type: 'finish', reason: { kind: 'stop' } }
+}
+
+export interface EphemeralAuxiliaryDeps {
+  daemon: DaemonClient
+  concurrencyGate: TurnConcurrencyGate
+  tokenTracker?: TokenUsageTracker
+  lastKnownModel: string | null
+  onTurnComplete?: () => void
+  streamIdleTimeoutMs?: number
+}
+
+/**
+ * Executes any unfamiliar DSH `options.purpose` (e.g. `auto-review`, `timeline-report`)
+ * in a fresh isolated Gemini chat without touching the session's active chat or mutex,
+ * and deletes the ephemeral chat in `finally` so the Gemini sidebar stays clean.
+ */
+export async function* runEphemeralAuxiliaryStream(
+  options: GenerateOptions,
+  deps: EphemeralAuxiliaryDeps,
+): AsyncIterable<StreamChunk> {
+  if (options.signal?.aborted) {
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'aborted',
+        failure: { message: 'Aborted by user', code: 'ABORTED' },
+      },
+    }
+    return
+  }
+
+  const lease = await deps.concurrencyGate.acquire(options.signal)
+  if (lease === 'aborted') {
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'aborted',
+        failure: { message: 'Aborted by user', code: 'ABORTED' },
+      },
+    }
+    return
+  }
+
+  const turnId = allocateClientTurnId()
+  const sseAbort = new AbortController()
+  const onCallerAbort = () => sseAbort.abort()
+  options.signal?.addEventListener('abort', onCallerAbort, { once: true })
+
+  const idleMs = deps.streamIdleTimeoutMs
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  const resetIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+    if (typeof idleMs === 'number' && Number.isFinite(idleMs) && idleMs > 0) {
+      idleTimer = setTimeout(() => {
+        timedOut = true
+        sseAbort.abort()
+      }, idleMs)
+      idleTimer.unref?.()
+    }
+  }
+
+  const prompt = buildAuxiliaryPrompt(options)
+  const model = options.model === 'default' ? undefined : options.model
+  let ephemeralChatId: string | undefined
+  let emittedText = ''
+  let blockOpened = false
+  let completed = false
+  let aborted = false
+  let errorMessage: string | undefined
+
+  try {
+    resetIdleTimer()
+    for await (const ev of deps.daemon.sendTurnStream(
+      {
+        turnId,
+        text: prompt,
+        images: [],
+        model,
+      },
+      sseAbort.signal,
+    )) {
+      resetIdleTimer()
+      if (options.signal?.aborted) {
+        aborted = true
+        break
+      }
+      if ('chatId' in ev && ev.chatId) {
+        ephemeralChatId = ev.chatId
+      }
+      if (ev.type === 'error') {
+        errorMessage = ev.message
+        break
+      }
+      if (ev.type === 'observation' || ev.type === 'done') {
+        const { delta, nextBaseline } = computeMarkdownDelta(emittedText, ev.markdown, false)
+        emittedText = nextBaseline
+        if (delta) {
+          if (!blockOpened) {
+            blockOpened = true
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+          }
+          yield { type: 'text-delta', index: 0, text: delta }
+        }
+        if (ev.type === 'done') {
+          if (ev.reason === 'stopped') {
+            aborted = true
+          } else {
+            completed = true
+          }
+          break
+        }
+      }
+    }
+  } catch (err: unknown) {
+    if (timedOut) {
+      errorMessage = 'Gemini Desktop auxiliary request timed out waiting for response'
+    } else if (options.signal?.aborted || sseAbort.signal.aborted) {
+      aborted = true
+    } else {
+      errorMessage = err instanceof Error ? err.message : String(err)
+    }
+  } finally {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+    options.signal?.removeEventListener('abort', onCallerAbort)
+    sseAbort.abort()
+    if (aborted || !completed) {
+      const outcome = await deps.daemon.stopTurn(turnId).catch(() => undefined)
+      if (!ephemeralChatId && outcome?.chatId) {
+        ephemeralChatId = outcome.chatId
+      }
+    }
+    if (ephemeralChatId) {
+      await deps.daemon.deleteChat(ephemeralChatId).catch(() => undefined)
+    }
+    lease.release()
+  }
+
+  if (blockOpened) {
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedText } }
+  }
+
+  if (aborted || options.signal?.aborted) {
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'aborted',
+        failure: { message: 'Aborted by user', code: 'ABORTED' },
+      },
+    }
+    return
+  }
+
+  if (errorMessage) {
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: { message: errorMessage, code: classifyGeminiFailureCode(errorMessage) },
+      },
+    }
+    return
+  }
+
+  if (!emittedText.trim()) {
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: {
+          message: 'Gemini Desktop returned an empty response',
+          code: 'EMPTY_RESPONSE',
+        },
+      },
+    }
+    return
+  }
+
+  const usage = estimateTurnUsage({
+    messages: [{ role: 'user', content: prompt }],
+    syncedCount: 0,
+    reasoningText: '',
+    outputText: emittedText,
+  })
+  deps.tokenTracker?.record(usage, {
+    model: model ?? (deps.lastKnownModel ?? undefined),
+    sessionId: options.sessionId ? String(options.sessionId) : undefined,
     timestampMs: Date.now(),
   })
   deps.onTurnComplete?.()

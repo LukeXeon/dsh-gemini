@@ -69,7 +69,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let lastBroadcastSignature = ''
   let toolsChangeTimer: ReturnType<typeof setTimeout> | null = null
   let cachedHealth: { at: number; status: GeminiStatus | null } = { at: 0, status: null }
-  const observedTools = new Map<string, McpToolSchema>()
+  const activeTurnTools = new Map<string, McpToolSchema[]>()
   const archiveCleanups = new Map<string, ArchiveCleanupAttempt>()
   const pendingCleanupTasks = new Set<Promise<void>>()
   const sseClients = new Set<ServerResponse>()
@@ -229,6 +229,18 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         })
       }
     }
+
+    if (activeTurnTools.size > 0) {
+      for (const schemas of activeTurnTools.values()) {
+        for (const schema of schemas) {
+          if (!isExcludedFromGeminiMcp(schema.name) && !byName.has(schema.name)) {
+            byName.set(schema.name, schema)
+          }
+        }
+      }
+      return [...byName.values()]
+    }
+
     const tryGetAll = (scope?: unknown) => {
       try {
         addAll(ctx.tools.getAll(scope))
@@ -251,16 +263,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       // Ignore if agents.list is unavailable.
     }
     tryGetAll(undefined)
-    for (const [toolName, schema] of observedTools) {
-      if (!isExcludedFromGeminiMcp(toolName) && !byName.has(toolName)) {
-        byName.set(toolName, schema)
-      }
-    }
     return [...byName.values()]
   }
 
   const computeToolsSignature = (tools: readonly McpToolSchema[]): string =>
-    tools.map(t => t.name).sort().join('\u0001')
+    tools
+      .map(t => `${t.name}:${JSON.stringify(t.inputSchema)}`)
+      .sort()
+      .join('\u0001')
 
   const notifyIfToolsCatalogChanged = () => {
     if (pluginDisposed || !mcpRef) return
@@ -287,29 +297,16 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     const beforeCount = collectTools().length
     presetAcquirePromise = (async () => {
       try {
-        const presetIds = new Set<string | undefined>([undefined])
-        try {
-          for (const item of registry.list?.() ?? []) {
-            if (item?.id) presetIds.add(item.id)
-          }
-        } catch {
-          // Registry does not expose preset enumeration; default scope is still acquired.
-        }
         const acquired: AgentPresetScopeLease[] = []
-        for (const id of presetIds) {
-          try {
-            const lease = await registry.acquireScope(id)
-            if (pluginDisposed) {
-              await lease[Symbol.asyncDispose]?.().catch(() => undefined)
-              for (const prev of acquired) {
-                await prev[Symbol.asyncDispose]?.().catch(() => undefined)
-              }
-              return
-            }
-            acquired.push(lease)
-          } catch {
-            // Optional presets (e.g. experimental PTC when not loaded) are skipped cleanly.
+        try {
+          const lease = await registry.acquireScope(undefined)
+          if (pluginDisposed) {
+            await lease[Symbol.asyncDispose]?.().catch(() => undefined)
+            return
           }
+          acquired.push(lease)
+        } catch {
+          // Default preset scope unavailable; fall back to global tools.
         }
         if (acquired.length === 0) return
         presetLeases = acquired
@@ -566,6 +563,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const defaultSyncStatePath = process.env.NODE_TEST_CONTEXT
     ? undefined
     : join(dataDir(), 'session_sync.json')
+  const defaultModelCatalogPath = process.env.NODE_TEST_CONTEXT
+    ? undefined
+    : join(dataDir(), 'models.json')
 
   const adapter = new GeminiDesktopAdapter(
     daemon,
@@ -574,25 +574,32 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     config.mcpServerName,
     tokenTracker,
     pushTelemetry,
-    (tools) => {
-      let added = false
-      for (const def of tools) {
-        if (!def?.name || observedTools.has(def.name)) continue
-        observedTools.set(def.name, {
-          name: def.name,
-          description: def.description ?? '',
-          inputSchema: def.parameters ? structuredClone(def.parameters) : { type: 'object', properties: {} },
-        })
-        added = true
-      }
-      if (added) {
-        notifyIfToolsCatalogChanged()
-      }
-    },
+    undefined,
     {
       syncStatePath: defaultSyncStatePath,
+      modelCatalogPath: defaultModelCatalogPath,
+      logger: ctx.logger,
       getInFlightMcpCalls: () => mcpRef?.inFlightCalls ?? 0,
       hasPendingNextStep: sid => (ctx.agents.get(sid)?.inbox?.nextStep?.length ?? 0) > 0,
+      onActiveToolsChange: (sessionKey, tools) => {
+        if (!tools) {
+          if (activeTurnTools.delete(sessionKey)) {
+            notifyIfToolsCatalogChanged()
+          }
+          return
+        }
+        const projected: McpToolSchema[] = []
+        for (const def of tools) {
+          if (!def?.name || isExcludedFromGeminiMcp(def.name)) continue
+          projected.push({
+            name: def.name,
+            description: def.description ?? '',
+            inputSchema: def.parameters ? structuredClone(def.parameters) : { type: 'object', properties: {} },
+          })
+        }
+        activeTurnTools.set(sessionKey, projected)
+        notifyIfToolsCatalogChanged()
+      },
       decideExternalCardApproval: async ({ sessionId, card, signal }) => {
         const agent = sessionId ? ctx.agents.get(sessionId) : undefined
         if (!approvalRef?.request || !agent) {
@@ -662,6 +669,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       eventDisposers.push(ctx.on('workspace/session-stop', (payload: SessionActivityEventPayload) => {
         const sid = payload?.sessionId ? String(payload.sessionId) : ''
         if (!sid) return
+        if (activeTurnTools.delete(sid)) {
+          notifyIfToolsCatalogChanged()
+        }
         const hadActiveTurn = Boolean(turnBridge.getTurn(sid))
         const resolvedCid = resolveSessionChatId(sid)
         const activeCid = turnBridge.abortTurn(sid)
@@ -674,6 +684,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       eventDisposers.push(ctx.on('workspace/session-archived', (payload: SessionActivityEventPayload) => {
         const sid = payload?.sessionId ? String(payload.sessionId) : ''
         if (!sid) return
+        if (activeTurnTools.delete(sid)) {
+          notifyIfToolsCatalogChanged()
+        }
         const hadActiveTurn = Boolean(turnBridge.getTurn(sid))
         const resolvedCid = resolveSessionChatId(sid)
         const activeCid = turnBridge.abortTurn(sid)

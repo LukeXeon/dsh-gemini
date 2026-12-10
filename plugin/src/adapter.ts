@@ -4,6 +4,7 @@ import type {
   GenerateOptions,
   ImageAttachmentRef,
   ImageRequestTarget,
+  LlmImageRequestPricing,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
@@ -14,12 +15,20 @@ import type {
 import type { DaemonClient } from './daemon-client.js'
 import { estimateTurnUsage, type TokenUsageTracker } from './tokenizer.js'
 import {
+  GEMINI_RETRY_POLICY,
+  buildGeminiModelList,
+  createGeminiImageRequestPricing,
+  loadPersistedModelCatalog,
+  persistModelCatalog,
+  resolveGeminiImageRequestTarget,
+  resolveGeminiModelInfo,
+} from './model-catalog.js'
+import {
   coalesceIncomingToolCalls,
   dispatchConfirmationCard,
   type ExternalCardApprovalContext,
 } from './adapter-cards.js'
 import {
-  DEFAULT_IMAGE_REQUEST_TARGET,
   MAX_GEMINI_IMAGES_PER_TURN,
   buildDeltaPrompt,
   classifyGeminiFailureCode,
@@ -43,6 +52,7 @@ import {
 import {
   emitStaticTextResponse,
   runCompactionStream,
+  runEphemeralAuxiliaryStream,
 } from './auxiliary-local.js'
 import { SessionSyncStore } from './session-sync.js'
 import { SessionTitleTracker, type SessionTitleTrackerOptions } from './title-tracker.js'
@@ -75,10 +85,19 @@ export {
   type PendingToolCall,
 }
 
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
+
 export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
   syncStatePath?: string
+  modelCatalogPath?: string
+  streamIdleTimeoutMs?: number
+  logger?: {
+    info?(message: string): void
+    warn(message: string): void
+  }
   getInFlightMcpCalls?: () => number
   hasPendingNextStep?: (sessionId: string) => boolean
+  onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined) => void
   decideExternalCardApproval?: (ctx: ExternalCardApprovalContext) => Promise<'allow' | 'deny' | 'ignore'>
 }
 
@@ -93,8 +112,12 @@ export class GeminiDesktopAdapter {
   private readonly titleTracker: SessionTitleTracker
   private readonly sessionQueue = new SessionTurnQueue()
   private readonly concurrencyGate = new TurnConcurrencyGate()
+  private readonly modelCatalogPath?: string
+  private readonly streamIdleTimeoutMs: number
+  private readonly logger?: AdapterExtraOptions['logger']
   private readonly getInFlightMcpCalls?: () => number
   private readonly hasPendingNextStep?: (sessionId: string) => boolean
+  private readonly onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined) => void
   private readonly decideExternalCardApproval?: (
     ctx: ExternalCardApprovalContext,
   ) => Promise<'allow' | 'deny' | 'ignore'>
@@ -111,9 +134,22 @@ export class GeminiDesktopAdapter {
   ) {
     this.syncStore = new SessionSyncStore(extraOptions.syncStatePath)
     this.titleTracker = new SessionTitleTracker(daemon, this.syncStore, activeRegistry, extraOptions)
+    this.modelCatalogPath = extraOptions.modelCatalogPath
+    this.streamIdleTimeoutMs = (
+      typeof extraOptions.streamIdleTimeoutMs === 'number'
+      && Number.isFinite(extraOptions.streamIdleTimeoutMs)
+      && extraOptions.streamIdleTimeoutMs > 0
+    )
+      ? extraOptions.streamIdleTimeoutMs
+      : DEFAULT_STREAM_IDLE_TIMEOUT_MS
+    this.logger = extraOptions.logger
     this.getInFlightMcpCalls = extraOptions.getInFlightMcpCalls
     this.hasPendingNextStep = extraOptions.hasPendingNextStep
+    this.onActiveToolsChange = extraOptions.onActiveToolsChange
     this.decideExternalCardApproval = extraOptions.decideExternalCardApproval
+    const persisted = loadPersistedModelCatalog(this.modelCatalogPath)
+    this.cachedModels = persisted.models
+    this.lastKnownModel = persisted.currentModel
   }
 
   /** Returns the currently bound Gemini sidebar `chatId` for `sid`, if known and not deleted. */
@@ -147,61 +183,45 @@ export class GeminiDesktopAdapter {
   }
 
   providerRetryPolicy(_provider: string): LlmRetryPolicyLike {
-    return {
-      maxRetries: 2,
-      retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'TIMEOUT', 'TRANSPORT'],
-    }
+    return GEMINI_RETRY_POLICY
   }
 
-  imageRequestPricing(_provider: string, _model: string): undefined {
-    return undefined
+  imageRequestPricing(provider: string, model: string): LlmImageRequestPricing {
+    return createGeminiImageRequestPricing(image => this.imageRequestTarget(provider, model, image))
   }
 
   imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef): ImageRequestTarget {
-    const scale = Math.min(
-      1,
-      DEFAULT_IMAGE_REQUEST_TARGET.width / Math.max(1, image.width),
-      DEFAULT_IMAGE_REQUEST_TARGET.height / Math.max(1, image.height),
-    )
-    return {
-      width: Math.max(1, Math.round(image.width * scale)),
-      height: Math.max(1, Math.round(image.height * scale)),
-      maxImageBytes: DEFAULT_IMAGE_REQUEST_TARGET.maxImageBytes,
-      imageTargetBytes: DEFAULT_IMAGE_REQUEST_TARGET.imageTargetBytes,
-    }
+    return resolveGeminiImageRequestTarget(image)
   }
 
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     try {
       const res = await this.daemon.listModels()
+      let changed = false
       if (res.models.length > 0) {
-        this.cachedModels = res.models
+        if (
+          res.models.length !== this.cachedModels.length
+          || res.models.some((m, idx) => m !== this.cachedModels[idx])
+        ) {
+          this.cachedModels = [...res.models]
+          changed = true
+        }
       }
-      if (res.currentModel) {
+      if (res.currentModel && res.currentModel !== this.lastKnownModel) {
         this.lastKnownModel = res.currentModel
+        changed = true
+      }
+      if (changed) {
+        persistModelCatalog(this.modelCatalogPath, this.cachedModels, this.lastKnownModel)
       }
     } catch {
       // Keep last known catalog if daemon is still starting up.
     }
-    const list = this.cachedModels.length > 0 ? this.cachedModels : ['default']
-    return list.map(id => ({
-      provider,
-      id,
-      name: id === 'default' ? 'Gemini Desktop (Default)' : id,
-      description: 'Gemini.app Task Mode + Native MCP via DSH Tools',
-      inputModalities: ['text', 'image'] as const,
-    }))
+    return buildGeminiModelList(provider, this.cachedModels)
   }
 
   async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    return {
-      provider,
-      id: model,
-      name: model === 'default' ? 'Gemini Desktop (Default)' : model,
-      inputModalities: ['text', 'image'],
-      context: { contextWindow: 512_000 },
-      defaultMaxTokens: 65_536,
-    }
+    return resolveGeminiModelInfo(provider, model)
   }
 
   async prepareCall(provider: string, model: string): Promise<PreparedAdapterCall> {
@@ -213,14 +233,7 @@ export class GeminiDesktopAdapter {
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (options.stop && options.stop.length > 0) {
-      yield {
-        type: 'finish',
-        reason: {
-          kind: 'error',
-          failure: { message: 'Gemini Desktop does not support stop sequences', code: 'UNSUPPORTED_OPTION' },
-        },
-      }
-      return
+      this.logger?.warn('dsh-gemini ignoring unsupported stop sequences (Gemini Desktop has no stop-sequence control)')
     }
 
     if (options.tools && options.tools.length > 0) {
@@ -261,16 +274,14 @@ export class GeminiDesktopAdapter {
     }
 
     if (options.purpose !== undefined) {
-      yield {
-        type: 'finish',
-        reason: {
-          kind: 'error',
-          failure: {
-            message: `Gemini Desktop does not run auxiliary purpose "${options.purpose}"`,
-            code: 'UNSUPPORTED_OPTION',
-          },
-        },
-      }
+      yield* runEphemeralAuxiliaryStream(options, {
+        daemon: this.daemon,
+        concurrencyGate: this.concurrencyGate,
+        tokenTracker: this.tokenTracker,
+        lastKnownModel: this.lastKnownModel,
+        onTurnComplete: this.onTurnComplete,
+        streamIdleTimeoutMs: this.streamIdleTimeoutMs,
+      })
       return
     }
 
@@ -299,6 +310,11 @@ export class GeminiDesktopAdapter {
     const currentLastAnchor = computeLastSyncedAnchor(options.messages)
     const currentSysInfo = extractSystemAndDeveloperInstructions(options)
     let currentSystemHash = currentSysInfo.hash
+    const turnToolsKey = sid ?? 'default'
+    const hasExplicitTools = Array.isArray(options.tools)
+    if (hasExplicitTools) {
+      this.onActiveToolsChange?.(turnToolsKey, options.tools)
+    }
 
     if (sid && this.activeRegistry.getTurn) {
       const existing = this.activeRegistry.getTurn(sid)
@@ -306,7 +322,15 @@ export class GeminiDesktopAdapter {
         const existingSync = this.syncStore.getSync(sid)
         const isOnlyWaitAgent = existing.awaitingResults.size > 0
           && [...existing.awaitingResults.values()].every(c => c.name === 'wait_agent')
+        const modelChanged = existing.requestedModel !== undefined
+          && existing.requestedModel !== options.model
+        if (modelChanged) {
+          this.logger?.warn(
+            `dsh-gemini model changed mid-turn (${existing.requestedModel} -> ${options.model}); switching Gemini turn`,
+          )
+        }
         const mustInterruptExisting = existing.isPreempted
+          || modelChanged
           || !existing.hasAwaitingResults()
           || hasStepInterruptingInput(
             options.messages,
@@ -354,6 +378,7 @@ export class GeminiDesktopAdapter {
       const queueKey = `session:${sid ?? 'default'}`
       const acquired = await this.sessionQueue.acquire(queueKey, options.signal)
       if (acquired === 'aborted') {
+        if (hasExplicitTools) this.onActiveToolsChange?.(turnToolsKey, undefined)
         yield {
           type: 'finish',
           reason: {
@@ -365,6 +390,7 @@ export class GeminiDesktopAdapter {
       }
       let releaseWindowLock: (() => void) | undefined = acquired
       let concurrencyLease: { release: () => void; yieldTemporarily: () => () => void } | undefined
+      let turnCreated = false
       try {
         const resolved = this.syncStore.resolveReplayState(sid, options.messages)
         replay = resolved.replay
@@ -382,6 +408,7 @@ export class GeminiDesktopAdapter {
         reusedChatId = built.chatId
 
         if (built.imageRefs.length > MAX_GEMINI_IMAGES_PER_TURN) {
+          if (hasExplicitTools) this.onActiveToolsChange?.(turnToolsKey, undefined)
           const offloadImages = built.imageRefs.length - MAX_GEMINI_IMAGES_PER_TURN
           yield {
             type: 'finish',
@@ -399,6 +426,7 @@ export class GeminiDesktopAdapter {
 
         const leaseResult = await this.concurrencyGate.acquire(options.signal)
         if (leaseResult === 'aborted') {
+          if (hasExplicitTools) this.onActiveToolsChange?.(turnToolsKey, undefined)
           yield {
             type: 'finish',
             reason: {
@@ -436,9 +464,11 @@ export class GeminiDesktopAdapter {
             ? (rawTitle) => { this.titleTracker.recordNativeTitle(sid, rawTitle, options.model) }
             : undefined,
           concurrencyLease,
+          options.model,
         )
         releaseWindowLock = undefined
         concurrencyLease = undefined
+        turnCreated = true
         if (sid) {
           this.activeRegistry.registerTurn?.(sid, turn)
           if (this.hasPendingNextStep?.(sid)) {
@@ -446,6 +476,9 @@ export class GeminiDesktopAdapter {
           }
         }
       } finally {
+        if (!turnCreated && hasExplicitTools) {
+          this.onActiveToolsChange?.(turnToolsKey, undefined)
+        }
         concurrencyLease?.release()
         if (releaseWindowLock) {
           releaseWindowLock()
@@ -552,6 +585,7 @@ export class GeminiDesktopAdapter {
           ? (rawTitle) => { this.titleTracker.recordNativeTitle(sid, rawTitle, options.model) }
           : undefined,
         heldLease,
+        options.model,
       )
       turn.attachSessionLeave(heldLeave)
       if (sid) {
@@ -565,9 +599,14 @@ export class GeminiDesktopAdapter {
 
     try {
       while (true) {
-        const item = await turn.nextEvent(options.signal)
+        const item = await turn.nextEvent(options.signal, this.streamIdleTimeoutMs)
         if (item === 'aborted') {
           finishedReason = 'aborted'
+          break
+        }
+        if (item === 'idle-timeout') {
+          finishedReason = 'error'
+          errorMessage = `Gemini Desktop stream timed out waiting for response (idle > ${Math.round(this.streamIdleTimeoutMs / 1000)}s)`
           break
         }
         if (item.kind === 'preempt-next-step') {
@@ -792,6 +831,9 @@ export class GeminiDesktopAdapter {
       }
     } finally {
       if (finishedReason !== 'tool-calls') {
+        if (hasExplicitTools) {
+          this.onActiveToolsChange?.(turnToolsKey, undefined)
+        }
         const shouldAbortGemini = finishedReason === 'aborted' || !completedNormally
         if (sid) {
           if (shouldAbortGemini) {
@@ -822,6 +864,9 @@ export class GeminiDesktopAdapter {
     if (finishedReason === 'tool-calls') {
       const parked = turn
       parked.parkUntilNextStep(options.signal, () => {
+        if (hasExplicitTools) {
+          this.onActiveToolsChange?.(turnToolsKey, undefined)
+        }
         if (sid && this.activeRegistry.abortTurn) {
           this.activeRegistry.abortTurn(sid)
           return

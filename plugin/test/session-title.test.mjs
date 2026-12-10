@@ -358,7 +358,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       effectCleanup?.()
     }
 
-    // 3d. Unknown auxiliary purpose fails cleanly without touching Gemini Desktop
+    // 3d. Unknown auxiliary purpose runs in an isolated ephemeral Gemini chat instead of failing
     const unknownAux = []
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
@@ -369,8 +369,8 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
     })) {
       unknownAux.push(ch)
     }
-    assert.equal(unknownAux.at(-1).reason.kind, 'error')
-    assert.equal(unknownAux.at(-1).reason.failure.code, 'UNSUPPORTED_OPTION')
+    assert.equal(unknownAux.at(-1).reason.kind, 'stop')
+    assert.ok(unknownAux.some(ch => ch.type === 'text-delta' && ch.text.length > 0))
   } finally {
     await new Promise(resolve => mockDaemon.close(resolve))
   }
