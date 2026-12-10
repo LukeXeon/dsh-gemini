@@ -554,23 +554,40 @@ function isAmbientRuntimeReminder(msg: RequestMessage): boolean {
   return isSystemReminderBlock(msg)
 }
 
+function isDirectUserSteer(msg: RequestMessage): boolean {
+  const kind = getMessageSourceKind(msg)
+  return !kind || kind === 'user' || kind === 'human' || kind === 'steer'
+}
+
+export interface AppendNewInputResult {
+  hasUserSteer: boolean
+  firstUserSteerIndex?: number
+}
+
 /**
- * Appends `user` messages spliced into a multi-step turn while tools ran into `<dsh-new-input>`.
+ * Appends `user` messages spliced into a multi-step turn while tools ran:
+ * - ambient runtime reminders -> `<dsh-runtime-context>`
+ * - direct human steers -> `<dsh-user-steer priority="high">`
+ * - non-human notices (subagent relays, background-job completions) -> `<dsh-new-input>`
  */
 export async function appendNewInput(
   result: McpToolResult,
   messages: readonly RequestMessage[],
   attachments?: AttachmentStoreLike,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<AppendNewInputResult> {
   let start = messages.length
   while (start > 0 && messages[start - 1]?.role !== 'assistant') start--
-  if (start === 0) return
-  const texts: string[] = []
+  if (start === 0) return { hasUserSteer: false }
+  const steerTexts: string[] = []
+  const steerImages: McpToolContentBlock[] = []
+  const noticeTexts: string[] = []
+  const noticeImages: McpToolContentBlock[] = []
   const runtimeReminders: string[] = []
-  const images: McpToolContentBlock[] = []
-  for (const m of messages.slice(start)) {
-    if (m.role !== 'user' || isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m)) continue
+  let firstUserSteerIndex: number | undefined
+  for (let i = start; i < messages.length; i++) {
+    const m = messages[i]
+    if (!m || m.role !== 'user' || isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m)) continue
     if (isAmbientRuntimeReminder(m)) {
       const reminderText = extractTextFromMessage(m, attachments)
       if (reminderText) runtimeReminders.push(reminderText)
@@ -581,12 +598,20 @@ export async function appendNewInput(
       attachments,
       signal,
     )
+    const isSteer = isDirectUserSteer(m)
+    const targetImages = isSteer ? steerImages : noticeImages
+    const targetTexts = isSteer ? steerTexts : noticeTexts
     const parts: string[] = []
     for (const b of blocks) {
-      if (b.type === 'image') images.push(b)
+      if (b.type === 'image') targetImages.push(b)
       else if (b.text !== '(empty output)') parts.push(b.text)
     }
-    if (parts.length > 0) texts.push(parts.join('\n'))
+    if (parts.length > 0) targetTexts.push(parts.join('\n'))
+    if (isSteer && (parts.length > 0 || blocks.some(b => b.type === 'image'))) {
+      if (firstUserSteerIndex === undefined) {
+        firstUserSteerIndex = i
+      }
+    }
   }
   if (runtimeReminders.length > 0) {
     result.content.push({
@@ -594,16 +619,28 @@ export async function appendNewInput(
       text: `<dsh-runtime-context>\n${runtimeReminders.join('\n\n')}\n</dsh-runtime-context>`,
     })
   }
-  if (texts.length > 0 || images.length > 0) {
-    const body = texts.length > 0 ? texts.join('\n\n') : '(见附带的图片)'
+  if (noticeTexts.length > 0 || noticeImages.length > 0) {
+    const body = noticeTexts.length > 0 ? noticeTexts.join('\n\n') : '(见附带的图片)'
     result.content.push(
       {
         type: 'text',
         text: `<dsh-new-input>\n以下是执行工具期间新收到的用户插话、上下文注入或系统通知，请立即结合这些最新指示调整后续操作：\n${body}\n</dsh-new-input>`,
       },
-      ...images,
+      ...noticeImages,
     )
   }
+  const hasUserSteer = steerTexts.length > 0 || steerImages.length > 0
+  if (hasUserSteer) {
+    const body = steerTexts.length > 0 ? steerTexts.join('\n\n') : '(见附带的图片)'
+    result.content.push(
+      {
+        type: 'text',
+        text: `<dsh-user-steer priority="high">\n以下是执行工具期间用户发出的最新插话/指示，请优先结合此要求调整后续操作，并在回复中明确回应用户的调整：\n${body}\n</dsh-user-steer>`,
+      },
+      ...steerImages,
+    )
+  }
+  return { hasUserSteer, ...(firstUserSteerIndex !== undefined ? { firstUserSteerIndex } : {}) }
 }
 
 function summarizeHistoryMessage(msg: RequestMessage, attachments?: AttachmentStoreLike): string | undefined {
@@ -747,7 +784,7 @@ export function buildDeltaPrompt(
   deliveredCount = 0,
   attachments?: AttachmentStoreLike,
   prevSystemParagraphs?: ReadonlySet<string>,
-): { text: string; imageRefs: ImageAttachmentRef[]; chatId?: string; systemHash: string } {
+): { text: string; imageRefs: ImageAttachmentRef[]; chatId?: string; systemHash: string; turnNonce: string } {
   const messages = options.messages
   const sysInfo = extractSystemAndDeveloperInstructions(options)
   const hasCompaction = messages.some(isCompactionCheckpointMessage)
@@ -901,11 +938,11 @@ export function buildDeltaPrompt(
   if (!canReuse) {
     headerLines.push(
       `你正在通过 DeepSeek Harness (DSH) 的本地 MCP 服务器 "${mcpServerName}" 为用户执行本地编码任务。` +
-      `调用 "${mcpServerName}" 工具时请传入 _dsh_sid="${sid}"。` +
+      `调用 "${mcpServerName}" 工具时请传入 _dsh_sid="${sid}" 和 _dsh_turn="${nonce}"。` +
       `所有本地文件读写、搜索、终端命令及 git 操作都必须通过 "${mcpServerName}" MCP 工具执行（不要调用 Gemini 内置的 git MCP 或其他本地工具），不要凭空猜测文件内容。`,
     )
   } else {
-    headerLines.push(`(调用 "${mcpServerName}" MCP 工具时请继续传入 _dsh_sid="${sid}")`)
+    headerLines.push(`(调用 "${mcpServerName}" MCP 工具时请继续传入 _dsh_sid="${sid}"、_dsh_turn="${nonce}")`)
   }
 
   let promptBody = latestText
@@ -920,5 +957,6 @@ export function buildDeltaPrompt(
     imageRefs,
     chatId: canReuse ? replay.geminiChatId : undefined,
     systemHash: sysInfo.hash,
+    turnNonce: nonce,
   }
 }

@@ -278,6 +278,8 @@ export interface CompactionStreamDeps {
   tokenTracker?: TokenUsageTracker
   lastKnownModel: string | null
   onTurnComplete?: () => void
+  isSessionBusy?: (sid: string) => boolean
+  streamIdleTimeoutMs?: number
 }
 
 /**
@@ -323,7 +325,18 @@ export async function* runCompactionStream(
   }
 
   const queueKey = `session:${compactSid ?? boundChatId}`
-  const releaseSession = await deps.sessionQueue.acquire(queueKey, options.signal)
+  if ((compactSid && deps.isSessionBusy?.(compactSid)) || deps.sessionQueue.isLocked(queueKey)) {
+    const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
+    yield* emitStaticTextResponse(localSummary, options.signal)
+    return
+  }
+
+  const releaseSession = await deps.sessionQueue.acquireWithDeadline(queueKey, 1_500, options.signal)
+  if (releaseSession === 'busy') {
+    const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
+    yield* emitStaticTextResponse(localSummary, options.signal)
+    return
+  }
   if (releaseSession === 'aborted') {
     yield {
       type: 'finish',
@@ -353,6 +366,23 @@ export async function* runCompactionStream(
   const onCallerAbort = () => sseAbort.abort()
   options.signal?.addEventListener('abort', onCallerAbort, { once: true })
 
+  const idleMs = deps.streamIdleTimeoutMs
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  const resetIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+    if (typeof idleMs === 'number' && Number.isFinite(idleMs) && idleMs > 0) {
+      idleTimer = setTimeout(() => {
+        timedOut = true
+        sseAbort.abort()
+      }, idleMs)
+      idleTimer.unref?.()
+    }
+  }
+
   let emittedSummary = ''
   let blockOpened = false
   let completed = false
@@ -361,6 +391,7 @@ export async function* runCompactionStream(
   const model = options.model === 'default' ? undefined : options.model
 
   try {
+    resetIdleTimer()
     for await (const ev of deps.daemon.sendTurnStream(
       {
         turnId,
@@ -371,6 +402,7 @@ export async function* runCompactionStream(
       },
       sseAbort.signal,
     )) {
+      resetIdleTimer()
       if (options.signal?.aborted) {
         aborted = true
         break
@@ -405,7 +437,9 @@ export async function* runCompactionStream(
       }
     }
   } catch (err: unknown) {
-    if (options.signal?.aborted || sseAbort.signal.aborted) {
+    if (timedOut) {
+      // Handled below as TIMEOUT error.
+    } else if (options.signal?.aborted || sseAbort.signal.aborted) {
       aborted = true
     } else {
       const msg = err instanceof Error ? err.message : String(err)
@@ -414,6 +448,10 @@ export async function* runCompactionStream(
       }
     }
   } finally {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
     options.signal?.removeEventListener('abort', onCallerAbort)
     sseAbort.abort()
     if (aborted || !completed) {
@@ -421,6 +459,23 @@ export async function* runCompactionStream(
     }
     lease.release()
     releaseSession()
+  }
+
+  if (timedOut) {
+    if (blockOpened) {
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedSummary } }
+    }
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: {
+          message: 'Gemini Desktop compaction timed out waiting for response',
+          code: 'TIMEOUT',
+        },
+      },
+    }
+    return
   }
 
   if (aborted || options.signal?.aborted) {
@@ -469,6 +524,7 @@ export async function* runCompactionStream(
 export interface EphemeralAuxiliaryDeps {
   daemon: DaemonClient
   concurrencyGate: TurnConcurrencyGate
+  auxConcurrencyGate?: TurnConcurrencyGate
   tokenTracker?: TokenUsageTracker
   lastKnownModel: string | null
   onTurnComplete?: () => void
@@ -495,8 +551,23 @@ export async function* runEphemeralAuxiliaryStream(
     return
   }
 
+  const auxLease = deps.auxConcurrencyGate
+    ? await deps.auxConcurrencyGate.acquire(options.signal)
+    : undefined
+  if (auxLease === 'aborted') {
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'aborted',
+        failure: { message: 'Aborted by user', code: 'ABORTED' },
+      },
+    }
+    return
+  }
+
   const lease = await deps.concurrencyGate.acquire(options.signal)
   if (lease === 'aborted') {
+    auxLease?.release()
     yield {
       type: 'finish',
       reason: {
@@ -606,6 +677,7 @@ export async function* runEphemeralAuxiliaryStream(
       await deps.daemon.deleteChat(ephemeralChatId).catch(() => undefined)
     }
     lease.release()
+    auxLease?.release()
   }
 
   if (blockOpened) {

@@ -479,7 +479,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       listTools(): McpToolSchema[] {
         return collectTools()
       },
-      async executeTool(sid, toolName, args, signal) {
+      async executeTool(sid, toolName, args, signal, turnNonce) {
         const agent = sid ? ctx.agents.get(sid) : undefined
         if (agent && typeof ctx.tools.get === 'function') {
           const globalTool = ctx.tools.get(toolName)
@@ -505,7 +505,19 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           }
         }
 
-        const bridged = turnBridge.dispatchMcpToolCall(sid, toolName, args, signal)
+        const isToolAllowedForTurn = (activeSid: string, name: string): boolean => {
+          const list = activeTurnTools.get(activeSid) ?? activeTurnTools.get('default')
+          if (!list) return true
+          return list.some(t => t.name === name)
+        }
+        const bridged = turnBridge.dispatchMcpToolCall(
+          sid,
+          toolName,
+          args,
+          signal,
+          turnNonce,
+          isToolAllowedForTurn,
+        )
         if (bridged) {
           const result = await bridged
           setTimeout(pushTelemetry, 0)
@@ -644,6 +656,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     let disposed = false
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let telemetryTimer: ReturnType<typeof setInterval> | null = null
+    let reaperTimer: ReturnType<typeof setInterval> | null = null
 
     if (!webRouteOwnedByInject && webServerRef) {
       const disposeWebRoutes = registerWebRoutes(webServerRef)
@@ -653,6 +666,41 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     if (typeof ctx.on === 'function') {
       eventDisposers.push(ctx.on('tools/change', () => {
         scheduleToolsCatalogSync()
+      }))
+
+      eventDisposers.push(ctx.on('session/event', (session: unknown, event: unknown) => {
+        const ev = event as { type?: unknown; data?: Record<string, unknown> } | undefined
+        const sid = String((session as { id?: unknown })?.id ?? '')
+        if (!sid || !ev) return
+        if (ev.type === 'model/selection') {
+          const active = turnBridge.getTurn(sid)
+          if (!active) return
+          const nextProvider = typeof ev.data?.provider === 'string' ? ev.data.provider : undefined
+          const nextModel = typeof ev.data?.model === 'string' ? ev.data.model : undefined
+          const providerChanged = Boolean(nextProvider && nextProvider !== config.provider)
+          const modelChanged = Boolean(
+            nextModel && active.requestedModel !== undefined && nextModel !== active.requestedModel,
+          )
+          if (providerChanged || modelChanged) {
+            if (activeTurnTools.delete(sid)) {
+              notifyIfToolsCatalogChanged()
+            }
+            ctx.logger.info(
+              `dsh-gemini aborting parked/active turn for ${sid} on model/selection (${active.requestedModel ?? 'default'} -> ${nextProvider ?? config.provider}/${nextModel ?? 'default'})`,
+            )
+            turnBridge.abortTurn(sid)
+          }
+          return
+        }
+        if (ev.type === 'turn/end') {
+          const active = turnBridge.getTurn(sid)
+          if (!active?.isParked) return
+          if (activeTurnTools.delete(sid)) {
+            notifyIfToolsCatalogChanged()
+          }
+          ctx.logger.warn(`dsh-gemini reclaiming orphaned parked turn for ${sid} after turn/end`)
+          turnBridge.abortTurn(sid)
+        }
       }))
 
       eventDisposers.push(ctx.on('workspace/session-stop', (payload: SessionActivityEventPayload) => {
@@ -799,6 +847,33 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       }, 5000)
       telemetryTimer.unref?.()
 
+      reaperTimer = setInterval(() => {
+        if (disposed) return
+        const reaped = turnBridge.reapStaleParkedTurns(10 * 60_000, (sid) => {
+          const agent = ctx.agents.get(sid)
+          if (!agent) return false
+          if ((agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0) {
+            return true
+          }
+          if (typeof ctx.agents.turnBoundaryOf === 'function') {
+            try {
+              const boundary = ctx.agents.turnBoundaryOf(agent.session)
+              if (boundary && boundary.openTurnStartSeq === null) return false
+            } catch {
+              // Fall through conservatively.
+            }
+          }
+          return true
+        })
+        for (const sid of reaped) {
+          if (activeTurnTools.delete(sid)) {
+            notifyIfToolsCatalogChanged()
+          }
+          ctx.logger.warn(`dsh-gemini reaped stale parked turn for session ${sid}`)
+        }
+      }, 30_000)
+      reaperTimer.unref?.()
+
       await syncModelsIfChanged()
     })()
 
@@ -807,6 +882,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       pluginDisposed = true
       if (reconnectTimer) clearTimeout(reconnectTimer)
       if (telemetryTimer) clearInterval(telemetryTimer)
+      if (reaperTimer) clearInterval(reaperTimer)
       if (toolsChangeTimer) clearTimeout(toolsChangeTimer)
       for (const client of sseClients) {
         try { client.end() } catch {}
@@ -820,6 +896,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       }
       archiveCleanups.clear()
       turnBridge.disposeAll()
+      adapter.flushSyncState()
       disposeAdapter()
       daemon.close()
       const leases = presetLeases

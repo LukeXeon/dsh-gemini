@@ -1,0 +1,535 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { apply } from '../dist/index.js'
+import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
+import { SessionSyncStore } from '../dist/session-sync.js'
+import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
+import { createMcpCaptureXpcTransport } from './helpers.mjs'
+
+function createMockDaemon(overrides = {}) {
+  return {
+    xpcServiceName: 'io.dsh.gemini-daemon.xpc.test',
+    listModels: async () => ({ models: ['Carbon', 'Pro'], currentModel: 'Carbon' }),
+    listChats: async () => [],
+    stopTurn: async () => ({ stopped: true, submitted: false }),
+    stopChat: async () => true,
+    deleteChat: async () => true,
+    pressCard: async () => true,
+    sendTurnStream: async function* () {},
+    ...overrides,
+  }
+}
+
+async function drain(adapter, options) {
+  const chunks = []
+  for await (const c of adapter.stream(options)) chunks.push(c)
+  return chunks
+}
+
+test('L0: parked turn holding session mutex does not deadlock pre-step compaction', async () => {
+  const registry = new TurnBridgeRegistry()
+  let releaseStream
+  const daemon = createMockDaemon({
+    sendTurnStream: async function* (_payload, signal) {
+      yield { type: 'started', chatId: 'chat_l0' }
+      yield { type: 'observation', chatId: 'chat_l0', steps: [], markdown: '' }
+      await new Promise((resolve) => {
+        releaseStream = resolve
+        signal?.addEventListener('abort', () => resolve(), { once: true })
+      })
+      if (!signal?.aborted) {
+        yield { type: 'done', chatId: 'chat_l0', markdown: 'finished', reason: 'completed' }
+      }
+    },
+  })
+
+  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const step1 = drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    sessionId: 'sess_l0',
+    messages: [{ role: 'user', content: 'run tool' }],
+  })
+
+  await new Promise(r => setTimeout(r, 25))
+  const mcpPromise = registry.dispatchMcpToolCall('sess_l0', 'read', { file_path: 'a.ts' })
+  const step1Chunks = await step1
+  assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
+  assert.equal(registry.getTurn('sess_l0')?.isParked, true)
+
+  // Now run compaction while the turn is parked and holding session:sess_l0 mutex.
+  const startedAt = Date.now()
+  const compactChunks = await drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    sessionId: 'sess_l0',
+    purpose: 'compaction',
+    messages: [
+      { role: 'user', content: 'run tool' },
+      { role: 'assistant', content: 'calling read' },
+    ],
+  })
+  const elapsedMs = Date.now() - startedAt
+  assert.ok(elapsedMs < 500, `compaction must not block on parked turn mutex (took ${elapsedMs}ms)`)
+  assert.equal(compactChunks.at(-1).reason.kind, 'stop')
+  const compactText = compactChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+  assert.ok(compactText.length > 0, 'compaction fallback must emit structured summary text')
+
+  // Clean up parked turn.
+  registry.abortTurn('sess_l0')
+  releaseStream?.()
+  await mcpPromise
+})
+
+test('L1: daemon stream ending without done emits TRANSPORT error; teardown during nextEvent emits aborted', async () => {
+  // Sub-case A: daemon stream ends without `done`
+  {
+    const registry = new TurnBridgeRegistry()
+    const daemon = createMockDaemon({
+      sendTurnStream: async function* () {
+        yield { type: 'started', chatId: 'chat_l1a' }
+        yield { type: 'observation', chatId: 'chat_l1a', steps: [], markdown: 'partial truncated answer' }
+        // Stream terminates without `done` (e.g. daemon crashed / XPC dropped)
+      },
+    })
+    const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+    const chunks = await drain(adapter, {
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      sessionId: 'sess_l1a',
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+    const finish = chunks.at(-1)
+    assert.equal(finish.reason.kind, 'error')
+    assert.equal(finish.reason.failure.code, 'TRANSPORT')
+  }
+
+  // Sub-case B: external teardown (`abortTurn`) while adapter is awaiting `nextEvent()`
+  {
+    const registry = new TurnBridgeRegistry()
+    const daemon = createMockDaemon({
+      sendTurnStream: async function* (_payload, signal) {
+        yield { type: 'started', chatId: 'chat_l1b' }
+        await new Promise((resolve) => {
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+      },
+    })
+    const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+    const streamPromise = drain(adapter, {
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      sessionId: 'sess_l1b',
+      messages: [{ role: 'user', content: 'wait forever' }],
+    })
+    await new Promise(r => setTimeout(r, 25))
+    assert.ok(registry.getTurn('sess_l1b'))
+    registry.abortTurn('sess_l1b')
+    const chunks = await streamPromise
+    const finish = chunks.at(-1)
+    assert.equal(finish.reason.kind, 'aborted')
+  }
+})
+
+test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn while accepting current turn', async () => {
+  const registry = new TurnBridgeRegistry()
+  const sentPrompts = []
+  let turnSeq = 0
+  const daemon = createMockDaemon({
+    sendTurnStream: async function* (payload, signal) {
+      sentPrompts.push(payload.text)
+      const idx = ++turnSeq
+      yield { type: 'started', chatId: 'chat_l2' }
+      yield { type: 'observation', chatId: 'chat_l2', steps: [], markdown: '' }
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, idx === 1 ? 5_000 : 120)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(t)
+          resolve()
+        }, { once: true })
+      })
+      if (!signal?.aborted) {
+        yield { type: 'done', chatId: 'chat_l2', markdown: 'turn 2 done', reason: 'completed' }
+      }
+    },
+  })
+
+  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+
+  // Turn 1 parks on a tool call.
+  const step1 = drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    sessionId: 'sess_l2',
+    messages: [{ role: 'user', content: 'step 1' }],
+  })
+  await new Promise(r => setTimeout(r, 25))
+  const oldNonce = registry.getTurn('sess_l2')?.turnNonce
+  assert.ok(oldNonce && /^[0-9a-f]{8}$/.test(oldNonce), 'turn 1 must have an 8-hex turnNonce')
+  assert.match(sentPrompts[0], new RegExp(`turn=${oldNonce}`))
+  assert.match(sentPrompts[0], new RegExp(`_dsh_turn="${oldNonce}"`))
+
+  const call1Promise = registry.dispatchMcpToolCall('sess_l2', 'read', { file_path: 'a.ts' }, undefined, oldNonce)
+  const step1Chunks = await step1
+  assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
+
+  // Mid-turn model switch disposes Turn 1 and opens Turn 2 with a new turnNonce.
+  const step2 = drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Pro',
+    sessionId: 'sess_l2',
+    messages: [
+      { role: 'user', content: 'step 1' },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }], isError: false },
+    ],
+  })
+  await call1Promise
+  await new Promise(r => setTimeout(r, 30))
+  const newNonce = registry.getTurn('sess_l2')?.turnNonce
+  assert.ok(newNonce && newNonce !== oldNonce, 'turn 2 must allocate a distinct turnNonce')
+
+  // Late MCP call carrying Turn 1's stale nonce must be rejected immediately without entering Turn 2!
+  const staleRes = await registry.dispatchMcpToolCall('sess_l2', 'bash', { command: 'rm -rf /tmp/x' }, undefined, oldNonce)
+  assert.equal(staleRes.isError, true)
+  assert.match(staleRes.content[0].text, /Stale turn token/)
+
+  // Turn 2 finishes normally without ever yielding the stale tool call.
+  const step2Chunks = await step2
+  assert.equal(step2Chunks.at(-1).reason.kind, 'stop')
+  assert.equal(step2Chunks.some(c => c.type === 'tool-call-delta'), false)
+})
+
+test('L3: unacknowledged parked human steer stays before syncedCount watermark so next turn replays it', async () => {
+  const registry = new TurnBridgeRegistry()
+  let finishTurn
+  const sentPrompts = []
+  const daemon = createMockDaemon({
+    sendTurnStream: async function* (payload, signal) {
+      sentPrompts.push(payload.text)
+      yield { type: 'started', chatId: 'chat_l3' }
+      yield { type: 'observation', chatId: 'chat_l3', steps: [], markdown: 'Working on original task...' }
+      if (sentPrompts.length === 1) {
+        await new Promise((resolve) => {
+          finishTurn = resolve
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        // Model finishes with identical markdown (zero new text after seeing the human steer).
+        yield { type: 'done', chatId: 'chat_l3', markdown: 'Working on original task...', reason: 'completed' }
+      } else {
+        yield { type: 'done', chatId: 'chat_l3', markdown: 'Switched to plan B as requested.', reason: 'completed' }
+      }
+    },
+  })
+
+  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const msg1 = { role: 'user', content: 'Do plan A' }
+  const step1 = drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    sessionId: 'sess_l3',
+    messages: [msg1],
+  })
+  await new Promise(r => setTimeout(r, 25))
+  const call1Promise = registry.dispatchMcpToolCall('sess_l3', 'read', { file_path: 'a.ts' })
+  const step1Chunks = await step1
+  const toolBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+
+  // User steers mid-turn while parked.
+  const steerMsg = { role: 'user', content: 'Stop plan A and do plan B instead' }
+  const step2Messages = [
+    msg1,
+    { role: 'assistant', content: [toolBlock], source: { replayState: step1Chunks.at(-1).replayState } },
+    { role: 'tool', toolCallId: toolBlock.id, content: [{ type: 'text', text: 'file contents' }], isError: false },
+    steerMsg,
+  ]
+  const step2 = drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    sessionId: 'sess_l3',
+    messages: step2Messages,
+  })
+
+  const mcpRes = await call1Promise
+  const mcpText = mcpRes.content.map(b => b.text).join('\n')
+  assert.match(mcpText, /<dsh-user-steer priority="high">/)
+  assert.match(mcpText, /Stop plan A and do plan B instead/)
+
+  // Gemini ends the turn without emitting any new text after the steer.
+  finishTurn()
+  const step2Chunks = await step2
+  const step2Finish = step2Chunks.at(-1)
+  assert.equal(step2Finish.reason.kind, 'stop')
+  // syncedCount must NOT swallow index 3 (steerMsg)!
+  assert.equal(step2Finish.replayState.response.syncedCount, 3)
+
+  // Next turn's delta prompt must still include `steerMsg`!
+  const turn2Messages = [
+    ...step2Messages,
+    { role: 'assistant', content: 'Working on original task...', source: { replayState: step2Finish.replayState } },
+    { role: 'user', content: 'Did you switch to plan B?' },
+  ]
+  const turn2Chunks = await drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    sessionId: 'sess_l3',
+    messages: turn2Messages,
+  })
+  assert.equal(turn2Chunks.at(-1).reason.kind, 'stop')
+  assert.match(sentPrompts[1], /Stop plan A and do plan B instead/)
+})
+
+test('L4 & L5: model/selection and turn/end abort parked turns immediately; reaper reclaims stale parked turns', async () => {
+  const { registrations, transport } = createMcpCaptureXpcTransport({
+    stop_turn: () => ({ stopped: true, submitted: true, chatId: 'chat_l45' }),
+  })
+  transport.openStream = async () => {
+    let closed = false
+    let wakeClose
+    const initial = [
+      JSON.stringify({ type: 'started', chatId: 'chat_l45' }),
+      JSON.stringify({ type: 'observation', chatId: 'chat_l45', steps: [], markdown: '' }),
+    ]
+    return {
+      async nextEvent() {
+        if (initial.length > 0) return initial.shift()
+        if (closed) return null
+        await new Promise((resolve) => { wakeClose = resolve })
+        return null
+      },
+      close() {
+        closed = true
+        wakeClose?.()
+      },
+    }
+  }
+  setXpcTransportFactoryForTest(() => transport)
+
+  let registeredAdapter
+  const listeners = new Map()
+  const disposeCallbacks = []
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    llm: {
+      registerAdapter(_providers, adapter) {
+        registeredAdapter = adapter
+        return () => {}
+      },
+    },
+    agents: { get: () => undefined, list: () => [] },
+    tools: {
+      getAll: () => [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
+      execute: async () => ({ results: [{ callId: 'x', result: { content: [{ type: 'text', text: 'ok' }] } }] }),
+    },
+    on(event, fn) {
+      const arr = listeners.get(event) ?? []
+      arr.push(fn)
+      listeners.set(event, arr)
+      return () => {}
+    },
+    effect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') disposeCallbacks.push(cleanup)
+      return () => {}
+    },
+    emit() {},
+  }
+
+  try {
+    apply(ctx, { autoStartDaemon: false, autoRegisterMcp: true })
+    await new Promise(r => setTimeout(r, 80))
+    const reg = registrations.at(-1)
+    assert.ok(reg?.serverUrl)
+
+    // Start a turn that parks on an MCP call.
+    const step1 = drain(registeredAdapter, {
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      sessionId: 'sess_l5',
+      tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
+      messages: [{ role: 'user', content: 'start' }],
+    })
+    await new Promise(r => setTimeout(r, 40))
+
+    // L6: missing _dsh_sid with undeclared tool must be rejected even with 1 active turn!
+    const badRes = await fetch(reg.serverUrl, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${reg.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'bash', arguments: { command: 'whoami' } },
+      }),
+    }).then(r => r.json())
+    assert.equal(badRes.result.isError, true)
+    assert.match(badRes.result.content[0].text, /not declared in the active DSH turn/)
+
+    // Valid call parks the turn.
+    const goodCallPromise = fetch(reg.serverUrl, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${reg.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'read', arguments: { _dsh_sid: 'sess_l5' } },
+      }),
+    }).then(r => r.json())
+
+    const step1Chunks = await step1
+    assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
+
+    // Emit `model/selection` event -> parked turn must be aborted immediately (before pre-step compaction!).
+    for (const fn of listeners.get('session/event') ?? []) {
+      fn({ id: 'sess_l5' }, { type: 'model/selection', data: { provider: 'gemini-desktop', model: 'Pro' } })
+    }
+    const abortedCall = await goodCallPromise
+    assert.equal(abortedCall.result.isError, true)
+    assert.match(abortedCall.result.content[0].text, /turn ended/)
+
+    // Also test `turn/end` reclaiming an orphaned parked turn (L4).
+    const step2 = drain(registeredAdapter, {
+      provider: 'gemini-desktop',
+      model: 'Pro',
+      sessionId: 'sess_l4_end',
+      messages: [{ role: 'user', content: 'start 2' }],
+    })
+    await new Promise(r => setTimeout(r, 40))
+    const call2Promise = fetch(reg.serverUrl, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${reg.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'read', arguments: { _dsh_sid: 'sess_l4_end' } },
+      }),
+    }).then(r => r.json())
+    await step2
+
+    for (const fn of listeners.get('session/event') ?? []) {
+      fn({ id: 'sess_l4_end' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'blocked' } } })
+    }
+    const call2Res = await call2Promise
+    assert.equal(call2Res.result.isError, true)
+    assert.match(call2Res.result.content[0].text, /turn ended/)
+  } finally {
+    for (const fn of disposeCallbacks) fn()
+    setXpcTransportFactoryForTest(null)
+  }
+
+  // Unit test TurnBridgeRegistry.reapStaleParkedTurns directly.
+  {
+    const registry = new TurnBridgeRegistry()
+    const daemon = createMockDaemon({
+      sendTurnStream: async function* (_p, signal) {
+        yield { type: 'started', chatId: 'chat_reap' }
+        await new Promise(r => signal?.addEventListener('abort', () => r(), { once: true }))
+      },
+    })
+    const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+    const p = drain(adapter, {
+      provider: 'gemini-desktop',
+      model: 'Carbon',
+      sessionId: 'sess_reap',
+      messages: [{ role: 'user', content: 'park me' }],
+    })
+    await new Promise(r => setTimeout(r, 25))
+    const callP = registry.dispatchMcpToolCall('sess_reap', 'read', {})
+    await p
+    const turn = registry.getTurn('sess_reap')
+    assert.ok(turn?.isParked && turn.parkedSince !== null)
+
+    // Still running -> not reaped
+    assert.deepEqual(
+      registry.reapStaleParkedTurns(1000, () => true, turn.parkedSince + 5000),
+      [],
+    )
+    // Not running + expired -> reaped!
+    assert.deepEqual(
+      registry.reapStaleParkedTurns(1000, () => false, turn.parkedSince + 5000),
+      ['sess_reap'],
+    )
+    assert.equal(registry.getTurn('sess_reap'), undefined)
+    await callP
+  }
+})
+
+test('L7: SessionSyncStore debounces repeated mid-turn deliveries and flushes on demand', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-gemini-l7-'))
+  const syncPath = join(dir, 'session_sync.json')
+  try {
+    const store = new SessionSyncStore(syncPath, 1_500)
+    let persistCount = 0
+    const origPersist = store.persist.bind(store)
+    store.persist = () => {
+      persistCount++
+      origPersist()
+    }
+
+    // 100 identical observation deliveries should schedule at most 1 debounced write (0 immediate writes).
+    for (let i = 0; i < 100; i++) {
+      store.recordTurnDelivered('sess_l7', 'chat_l7', 3, { systemHash: 'abc' })
+    }
+    assert.equal(persistCount, 0, 'debounced recordTurnDelivered must not write synchronously on every observation')
+
+    store.flush()
+    assert.equal(persistCount, 1, 'flush must write exactly once')
+    const saved = JSON.parse(readFileSync(syncPath, 'utf8'))
+    assert.equal(saved.sync.sess_l7.geminiChatId, 'chat_l7')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('L9: compaction idle watchdog times out stalled stream with TIMEOUT and stops daemon turn', async () => {
+  const stoppedTurns = []
+  const daemon = createMockDaemon({
+    stopTurn: async (turnId) => {
+      stoppedTurns.push(turnId)
+      return { stopped: true, submitted: true }
+    },
+    sendTurnStream: async function* (_payload, signal) {
+      yield { type: 'started', chatId: 'chat_l9' }
+      // Hang until aborted by idle watchdog
+      await new Promise(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    },
+  })
+
+  const adapter = new GeminiDesktopAdapter(
+    daemon,
+    new TurnBridgeRegistry(),
+    () => undefined,
+    'dsh',
+    undefined,
+    undefined,
+    undefined,
+    { streamIdleTimeoutMs: 60 },
+  )
+
+  const chunks = await drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    sessionId: 'sess_l9',
+    purpose: 'compaction',
+    messages: [
+      { role: 'user', content: 'hi' },
+      {
+        role: 'assistant',
+        content: 'hello',
+        source: { replayState: { response: { geminiChatId: 'chat_l9', syncedCount: 2, sessionId: 'sess_l9' } } },
+      },
+    ],
+  })
+
+  const finish = chunks.at(-1)
+  assert.equal(finish.reason.kind, 'error')
+  assert.equal(finish.reason.failure.code, 'TIMEOUT')
+  assert.equal(stoppedTurns.length, 1)
+})

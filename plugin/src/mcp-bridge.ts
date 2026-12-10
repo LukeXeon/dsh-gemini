@@ -19,6 +19,7 @@ export interface McpBridgeHooks {
     toolName: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    turnNonce?: string,
   ) => Promise<{ content: McpToolContentBlock[]; isError?: boolean }>
 }
 
@@ -458,6 +459,10 @@ export class McpBridgeServer {
           : {}
         const sid = typeof rawArgs._dsh_sid === 'string' ? rawArgs._dsh_sid : undefined
         delete rawArgs._dsh_sid
+        const turnNonce = typeof rawArgs._dsh_turn === 'string' && rawArgs._dsh_turn.trim().length > 0
+          ? rawArgs._dsh_turn.trim()
+          : undefined
+        delete rawArgs._dsh_turn
         if (name === 'bash' && this._bashPromotesToJob === null) {
           this._bashPromotesToJob = detectBashBackgroundPromotion(this.hooks.listTools())
         }
@@ -480,7 +485,7 @@ export class McpBridgeServer {
         this._inFlightCalls++
         let res: { content: McpToolContentBlock[]; isError?: boolean }
         try {
-          res = await this.hooks.executeTool(sid, name, rawArgs, signal)
+          res = await this.hooks.executeTool(sid, name, rawArgs, signal, turnNonce)
         } finally {
           this._inFlightCalls = Math.max(0, this._inFlightCalls - 1)
         }
@@ -560,7 +565,7 @@ function withParamHint(description: string, schema: Record<string, unknown>): st
       ? schema.required.filter((k): k is string => typeof k === 'string')
       : [],
   )
-  const keys = Object.keys(props).filter(k => k !== '_dsh_sid')
+  const keys = Object.keys(props).filter(k => k !== '_dsh_sid' && k !== '_dsh_turn')
   if (keys.length === 0) return base
   // List required parameters first so truncated previews still show mandatory keys.
   const ordered = [
@@ -664,6 +669,12 @@ function withSessionIdParam(schema: Record<string, unknown> | undefined | null):
     properties._dsh_sid = {
       type: 'string',
       description: 'Required DSH session ID copied verbatim from the [DSH sid=...] message header so concurrent sessions route tool calls accurately.',
+    }
+  }
+  if (!('_dsh_turn' in properties)) {
+    properties._dsh_turn = {
+      type: 'string',
+      description: 'Turn epoch token copied verbatim from the [DSH sid=... turn=...] message header so stale tool calls from stopped turns are rejected.',
     }
   }
   const existingReq = Array.isArray(base.required)

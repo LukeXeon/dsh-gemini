@@ -82,12 +82,11 @@ export async function coalesceIncomingToolCalls(
   signal?: AbortSignal,
 ): Promise<PendingToolCall[]> {
   const batch: PendingToolCall[] = [firstCall]
-  if (turn.isPreempted) return batch
   const deadline = Date.now() + 220
   await new Promise(r => setTimeout(r, 35))
   batch.push(...turn.drainQueuedToolCalls())
 
-  while (!signal?.aborted && !turn.isPreempted && Date.now() < deadline) {
+  while (!signal?.aborted && Date.now() < deadline) {
     const inFlight = getInFlightMcpCalls?.() ?? 0
     const quietMs = Date.now() - turn.lastToolCallArrivedAt
     const awaitingMore = inFlight > (turn.awaitingResults.size + batch.length)

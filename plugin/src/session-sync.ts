@@ -13,6 +13,7 @@ import {
 } from './adapter-prompt.js'
 
 export const MAX_SYNC_SESSIONS = 200
+const DEFAULT_PERSIST_DEBOUNCE_MS = 1_500
 
 interface PersistedSyncStore {
   version: 1
@@ -31,8 +32,13 @@ export class SessionSyncStore {
   private readonly sessionDelivered = new Map<string, number>()
   private readonly deletedChatIds = new Set<string>()
   private readonly chatSystemParagraphs = new Map<string, Set<string>>()
+  private persistTimer: ReturnType<typeof setTimeout> | null = null
+  private dirty = false
 
-  constructor(private readonly syncStatePath?: string) {
+  constructor(
+    private readonly syncStatePath?: string,
+    private readonly persistDebounceMs = DEFAULT_PERSIST_DEBOUNCE_MS,
+  ) {
     this.loadPersistedSyncState()
   }
 
@@ -69,6 +75,11 @@ export class SessionSyncStore {
   }
 
   persist(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+    }
+    this.dirty = false
     if (!this.syncStatePath) return
     try {
       const dir = dirname(this.syncStatePath)
@@ -84,6 +95,33 @@ export class SessionSyncStore {
       renameSync(tmp, this.syncStatePath)
     } catch {
       // Ephemeral / read-only sandbox runs fall back cleanly to in-memory tracking.
+    }
+  }
+
+  schedulePersist(): void {
+    if (!this.syncStatePath) return
+    this.dirty = true
+    if (this.persistDebounceMs <= 0) {
+      this.persist()
+      return
+    }
+    if (this.persistTimer) return
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null
+      if (this.dirty) {
+        this.persist()
+      }
+    }, this.persistDebounceMs)
+    this.persistTimer.unref?.()
+  }
+
+  flush(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+    }
+    if (this.dirty) {
+      this.persist()
     }
   }
 
@@ -187,20 +225,40 @@ export class SessionSyncStore {
     this.persist()
   }
 
-  private setDeliveredWatermark(sid: string, syncedCount: number, force = false): void {
-    if (syncedCount <= 0) return
+  private setDeliveredWatermark(sid: string, syncedCount: number, force = false): boolean {
+    if (syncedCount <= 0) return false
     const prev = this.sessionDelivered.get(sid)
     if (prev !== undefined) {
-      if (!force && syncedCount <= prev) return
+      if (!force && syncedCount <= prev) return false
+      if (prev === syncedCount) return false
       this.sessionDelivered.delete(sid)
     } else if (this.sessionDelivered.size >= MAX_SYNC_SESSIONS) {
       const oldest = this.sessionDelivered.keys().next().value
       if (oldest !== undefined) this.sessionDelivered.delete(oldest)
     }
     this.sessionDelivered.set(sid, syncedCount)
+    return true
   }
 
-  setSessionSync(sid: string, state: GeminiReplayState): void {
+  private isSameReplayState(a: GeminiReplayState | undefined, b: GeminiReplayState): boolean {
+    return Boolean(
+      a
+      && a.geminiChatId === b.geminiChatId
+      && a.syncedCount === b.syncedCount
+      && a.sessionId === b.sessionId
+      && a.systemHash === b.systemHash
+      && a.lastSyncedAnchor === b.lastSyncedAnchor
+      && a.compactionHash === b.compactionHash,
+    )
+  }
+
+  setSessionSync(sid: string, state: GeminiReplayState, immediate = true): void {
+    const prev = this.sessionSyncState.get(sid)
+    const unchanged = this.isSameReplayState(prev, state) && this.sessionDelivered.get(sid) === state.syncedCount
+    if (unchanged) {
+      if (immediate && this.dirty) this.persist()
+      return
+    }
     if (this.sessionSyncState.has(sid)) {
       this.sessionSyncState.delete(sid)
     } else if (this.sessionSyncState.size >= MAX_SYNC_SESSIONS) {
@@ -209,7 +267,11 @@ export class SessionSyncStore {
     }
     this.sessionSyncState.set(sid, state)
     this.setDeliveredWatermark(sid, state.syncedCount, true)
-    this.persist()
+    if (immediate) {
+      this.persist()
+    } else {
+      this.schedulePersist()
+    }
   }
 
   /**
@@ -235,11 +297,12 @@ export class SessionSyncStore {
         ...(systemHash ? { systemHash } : {}),
         ...(lastSyncedAnchor ? { lastSyncedAnchor } : {}),
         ...(compactionHash ? { compactionHash } : {}),
-      })
+      }, false)
       return true
     }
-    this.setDeliveredWatermark(sid, syncedCount)
-    this.persist()
+    if (this.setDeliveredWatermark(sid, syncedCount)) {
+      this.schedulePersist()
+    }
     return false
   }
 

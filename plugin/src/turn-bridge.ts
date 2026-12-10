@@ -18,7 +18,7 @@ export class TurnConcurrencyGate {
 
   constructor(private readonly capacity = MAX_CONCURRENT_GEMINI_TURNS) {}
 
-  async acquire(signal?: AbortSignal): Promise<({ release: () => void; yieldTemporarily: () => () => void }) | 'aborted'> {
+  async acquire(signal?: AbortSignal): Promise<{ release: () => void } | 'aborted'> {
     if (signal?.aborted) return 'aborted'
     if (this.active < this.capacity) {
       this.active++
@@ -53,7 +53,7 @@ export class TurnConcurrencyGate {
     }
   }
 
-  private makeLease(): { release: () => void; yieldTemporarily: () => () => void } {
+  private makeLease(): { release: () => void } {
     let held = true
     let closed = false
     return {
@@ -63,20 +63,6 @@ export class TurnConcurrencyGate {
         if (held) {
           held = false
           this.grantNextOrDecrement()
-        }
-      },
-      yieldTemporarily: () => {
-        if (closed || !held) return () => {}
-        held = false
-        this.grantNextOrDecrement()
-        let reclaimed = false
-        return () => {
-          if (reclaimed || closed) return
-          reclaimed = true
-          // Reclaim synchronously without deadlocking active turns; temporary slight over-subscription
-          // upon parent wakeup drains naturally as turns complete.
-          held = true
-          this.active++
         }
       },
     }
@@ -99,8 +85,8 @@ export interface PendingToolCall {
 export type TurnQueueItem =
   | { kind: 'sse'; ev: DaemonStreamEvent }
   | { kind: 'tool-call'; call: PendingToolCall }
-  | { kind: 'preempt-next-step' }
-  | { kind: 'sse-error'; message: string; isAbort: boolean }
+  | { kind: 'turn-teardown' }
+  | { kind: 'sse-error'; message: string; isAbort: boolean; missingDone?: boolean }
   | { kind: 'sse-end' }
 
 let nextClientTurnSeq = (Date.now() % 1_000_000_000) * 1000
@@ -120,6 +106,10 @@ export class SessionTurnQueue {
     locked: boolean
     waiters: Array<{ grant: (release: () => void) => void; cancel: () => void }>
   }>()
+
+  isLocked(key: string): boolean {
+    return Boolean(this.queues.get(key)?.locked)
+  }
 
   async acquire(key: string, signal?: AbortSignal): Promise<(() => void) | 'aborted'> {
     if (signal?.aborted) return 'aborted'
@@ -156,6 +146,76 @@ export class SessionTurnQueue {
     })
   }
 
+  async acquireWithDeadline(
+    key: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<(() => void) | 'aborted' | 'busy'> {
+    if (signal?.aborted) return 'aborted'
+    let q = this.queues.get(key)
+    if (!q) {
+      q = { locked: false, waiters: [] }
+      this.queues.set(key, q)
+    }
+    if (!q.locked) {
+      q.locked = true
+      return this.makeRelease(key, q)
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      return 'busy'
+    }
+    const bucket = q
+    return await new Promise<(() => void) | 'aborted' | 'busy'>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const removeWaiter = () => {
+        const idx = bucket.waiters.indexOf(entry)
+        if (idx !== -1) bucket.waiters.splice(idx, 1)
+        if (!bucket.locked && bucket.waiters.length === 0) {
+          this.queues.delete(key)
+        }
+      }
+      const entry = {
+        grant: (release: () => void) => {
+          if (settled) {
+            release()
+            return
+          }
+          settled = true
+          cleanup()
+          resolve(release)
+        },
+        cancel: () => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve('aborted')
+        },
+      }
+      const onAbort = () => {
+        removeWaiter()
+        entry.cancel()
+      }
+      timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        removeWaiter()
+        resolve('busy')
+      }, timeoutMs)
+      timer.unref?.()
+      signal?.addEventListener('abort', onAbort, { once: true })
+      bucket.waiters.push(entry)
+    })
+  }
+
   private makeRelease(
     key: string,
     bucket: { locked: boolean; waiters: Array<{ grant: (release: () => void) => void; cancel: () => void }> },
@@ -183,18 +243,20 @@ export class ActiveTurnController {
   private waiter: (() => void) | null = null
   private readonly sseAbort = new AbortController()
   private disposed = false
-  private preempted = false
   private parked = false
+  private parkedAt: number | null = null
   private settlePromise: Promise<void> | null = null
   private unpark: (() => void) | undefined
   private leaveSession: (() => void) | undefined
-  private concurrencyLease: { release: () => void; yieldTemporarily: () => () => void } | undefined
+  private concurrencyLease: { release: () => void } | undefined
 
   readonly awaitingResults = new Map<string, PendingToolCall>()
   readonly pressedCards = new Set<string>()
   readonly requestedModel: string | undefined
+  readonly turnNonce: string | undefined
   activeChatId: string | undefined
   deliveredToGemini = false
+  pendingSteerFromIndex: number | null = null
   emittedStepsCount = 0
   emittedText = ''
   totalReasoning = ''
@@ -211,12 +273,14 @@ export class ActiveTurnController {
     private releaseWindowLock?: () => void,
     private readonly onDelivered?: (chatId: string | undefined, syncedCount: number) => void,
     private readonly onChatTitle?: (rawTitle: string | null | undefined) => void,
-    concurrencyLease?: { release: () => void; yieldTemporarily: () => () => void },
+    concurrencyLease?: { release: () => void },
     requestedModel?: string,
+    turnNonce?: string,
   ) {
     this.activeChatId = initialChatId
     this.concurrencyLease = concurrencyLease
     this.requestedModel = requestedModel
+    this.turnNonce = turnNonce
     void this.pumpSse(payload)
   }
 
@@ -226,7 +290,7 @@ export class ActiveTurnController {
     return fn
   }
 
-  detachConcurrencyLease(): { release: () => void; yieldTemporarily: () => () => void } | undefined {
+  detachConcurrencyLease(): { release: () => void } | undefined {
     const lease = this.concurrencyLease
     this.concurrencyLease = undefined
     return lease
@@ -242,24 +306,12 @@ export class ActiveTurnController {
     return fn
   }
 
-  get isPreempted(): boolean {
-    return this.preempted
-  }
-
   get isParked(): boolean {
     return this.parked
   }
 
-  /**
-   * Marks this turn preempted when DSH splices new `next-step` input (`⬆️` steer or context injection).
-   * If the turn is actively thinking/streaming (`!this.parked`), wakes `nextEvent()` immediately so the
-   * adapter stops `Gemini.app` and loops straight to the next step with the supplemented input.
-   */
-  preemptForNextStep(): boolean {
-    if (this.disposed || this.preempted || this.parked) return false
-    this.preempted = true
-    this.push({ kind: 'preempt-next-step' })
-    return true
+  get parkedSince(): number | null {
+    return this.parkedAt
   }
 
   private push(item: TurnQueueItem): void {
@@ -270,31 +322,55 @@ export class ActiveTurnController {
   }
 
   private async pumpSse(payload: SendTurnPayload): Promise<void> {
+    let sawDone = false
+    let sawError = false
     try {
       for await (const ev of this.daemon.sendTurnStream(payload, this.sseAbort.signal)) {
         if (this.disposed) return
         if (ev.type === 'submitted') {
+          const prevDelivered = this.deliveredToGemini
+          const prevChatId = this.activeChatId
           this.deliveredToGemini = true
           if (ev.chatId) {
             this.activeChatId = ev.chatId
           }
-          this.onDelivered?.(this.activeChatId, this.syncedCount)
+          if (!prevDelivered || this.activeChatId !== prevChatId) {
+            this.onDelivered?.(this.activeChatId, this.syncedCount)
+          }
         } else if (ev.type === 'started' || ev.type === 'observation' || ev.type === 'done') {
+          const prevDelivered = this.deliveredToGemini
+          const prevChatId = this.activeChatId
           if (ev.chatId) {
             this.activeChatId = ev.chatId
           }
           if (ev.type === 'started' || ev.type === 'observation') {
             this.deliveredToGemini = true
-            this.onDelivered?.(this.activeChatId, this.syncedCount)
+            if (!prevDelivered || this.activeChatId !== prevChatId) {
+              this.onDelivered?.(this.activeChatId, this.syncedCount)
+            }
           }
           if ((ev.type === 'observation' || ev.type === 'done') && ev.chatTitle) {
             this.onChatTitle?.(ev.chatTitle)
           }
+          if (ev.type === 'done') {
+            sawDone = true
+          }
+        } else if (ev.type === 'error') {
+          sawError = true
         }
         this.push({ kind: 'sse', ev })
       }
       if (!this.disposed) {
-        this.push({ kind: 'sse-end' })
+        if (sawDone) {
+          this.push({ kind: 'sse-end' })
+        } else if (!sawError) {
+          this.push({
+            kind: 'sse-error',
+            message: 'Gemini daemon stream ended unexpectedly without done',
+            isAbort: false,
+            missingDone: true,
+          })
+        }
       }
     } catch (err: unknown) {
       if (this.disposed) return
@@ -375,6 +451,7 @@ export class ActiveTurnController {
   parkUntilNextStep(signal: AbortSignal | undefined, onAbort: () => void): void {
     this.unpark?.()
     this.parked = true
+    this.parkedAt = Date.now()
     if (!signal || this.disposed) return
     if (signal.aborted) {
       onAbort()
@@ -393,6 +470,7 @@ export class ActiveTurnController {
 
   resumeStep(): void {
     this.parked = false
+    this.parkedAt = null
     this.unpark?.()
   }
 
@@ -421,7 +499,12 @@ export class ActiveTurnController {
     }
     const delivered = resolved.length
     if (delivered > 0) {
-      await appendNewInput(resolved[delivered - 1]!.result, messages, attachments, signal)
+      const inputInfo = await appendNewInput(resolved[delivered - 1]!.result, messages, attachments, signal)
+      if (inputInfo.hasUserSteer && inputInfo.firstUserSteerIndex !== undefined) {
+        this.pendingSteerFromIndex = this.pendingSteerFromIndex === null
+          ? inputInfo.firstUserSteerIndex
+          : Math.min(this.pendingSteerFromIndex, inputInfo.firstUserSteerIndex)
+      }
       for (const { pending, result } of resolved) {
         pending.resolve(result)
       }
@@ -457,6 +540,7 @@ export class ActiveTurnController {
     if (this.queue.length > 0) {
       return this.queue.shift()!
     }
+    if (this.disposed) return { kind: 'turn-teardown' }
     if (signal?.aborted) return 'aborted'
     return await new Promise<TurnQueueItem | 'aborted' | 'idle-timeout'>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -483,7 +567,7 @@ export class ActiveTurnController {
       signal?.addEventListener('abort', onAbort, { once: true })
       this.waiter = () => {
         cleanup()
-        resolve(this.queue.shift() ?? { kind: 'sse-end' })
+        resolve(this.queue.shift() ?? { kind: 'turn-teardown' })
       }
     })
   }
@@ -492,6 +576,7 @@ export class ActiveTurnController {
     if (this.disposed) return
     this.disposed = true
     this.parked = false
+    this.parkedAt = null
     this.unpark?.()
     const leave = this.leaveSession
     this.leaveSession = undefined
@@ -511,6 +596,7 @@ export class ActiveTurnController {
       }
     }
     this.queue.length = 0
+    this.queue.push({ kind: 'turn-teardown' })
     const w = this.waiter
     this.waiter = null
     w?.()
@@ -590,7 +676,6 @@ export interface ActiveSessionRegistry {
   registerTurn?(sessionId: string, controller: ActiveTurnController): void
   getTurn?(sessionId: string): ActiveTurnController | undefined
   deleteTurn?(sessionId: string, controller: ActiveTurnController): void
-  preemptForNextStep?(sessionId: string): boolean
   abortTurn?(sessionId: string): string | undefined
   markAborted?(sessionId: string): void
   wasRecentlyAborted?(sessionId: string): boolean
@@ -630,11 +715,6 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     if (this.turns.get(sessionId) === controller) {
       this.turns.delete(sessionId)
     }
-  }
-
-  preemptForNextStep(sessionId: string): boolean {
-    const active = this.turns.get(sessionId)
-    return active ? active.preemptForNextStep() : false
   }
 
   markAborted(sessionId: string): void {
@@ -683,18 +763,71 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     return pending ? await pending : undefined
   }
 
+  /**
+   * Reclaims parked turns that have outlived `maxParkedMs` while their DSH session is no longer running
+   * (e.g., DSH ended a turn with `blocked` without aborting the prior step's signal).
+   */
+  reapStaleParkedTurns(
+    maxParkedMs: number,
+    isSessionRunning: (sid: string) => boolean,
+    now = Date.now(),
+  ): string[] {
+    const reaped: string[] = []
+    for (const [sid, turn] of this.turns.entries()) {
+      if (!turn.isParked || turn.parkedSince === null) continue
+      if (now - turn.parkedSince < maxParkedMs) continue
+      if (isSessionRunning(sid)) continue
+      this.abortTurn(sid)
+      reaped.push(sid)
+    }
+    return reaped
+  }
+
   dispatchMcpToolCall(
     sid: string | undefined,
     toolName: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    turnNonce?: string,
+    isToolAllowedForTurn?: (activeSid: string, toolName: string) => boolean,
   ): Promise<McpToolResult> | undefined {
     if (sid) {
       const exact = this.turns.get(sid)
-      return exact ? exact.enqueueToolCall(toolName, args, signal) : undefined
+      if (!exact) return undefined
+      if (turnNonce && exact.turnNonce && turnNonce !== exact.turnNonce) {
+        return Promise.resolve({
+          content: [{
+            type: 'text',
+            text: `Stale turn token (_dsh_turn="${turnNonce}") does not match active turn; call ignored.`,
+          }],
+          isError: true,
+        })
+      }
+      return exact.enqueueToolCall(toolName, args, signal)
     }
     if (this.turns.size === 1) {
-      return this.turns.values().next().value?.enqueueToolCall(toolName, args, signal)
+      const entry = this.turns.entries().next().value
+      if (!entry) return undefined
+      const [soleSid, soleTurn] = entry
+      if (turnNonce && soleTurn.turnNonce && turnNonce !== soleTurn.turnNonce) {
+        return Promise.resolve({
+          content: [{
+            type: 'text',
+            text: `Stale turn token (_dsh_turn="${turnNonce}") does not match active turn; call ignored.`,
+          }],
+          isError: true,
+        })
+      }
+      if (isToolAllowedForTurn && !isToolAllowedForTurn(soleSid, toolName)) {
+        return Promise.resolve({
+          content: [{
+            type: 'text',
+            text: `Missing _dsh_sid and tool "${toolName}" is not declared in the active DSH turn; pass _dsh_sid verbatim from the [DSH sid=...] message header.`,
+          }],
+          isError: true,
+        })
+      }
+      return soleTurn.enqueueToolCall(toolName, args, signal)
     }
     return undefined
   }
