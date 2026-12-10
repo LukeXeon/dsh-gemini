@@ -388,7 +388,7 @@ fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStr
                     && !outcome.stopped
                     && (ctrl.cancel.load(Ordering::Acquire) || tx.is_closed())
                 {
-                    st_clone.active_turns.lock().remove(&turn_id);
+                    let removed_active = st_clone.active_turns.lock().remove(&turn_id);
                     if let Some(ref cid) = outcome.chat_id {
                         st_clone.gemini.unwatch(cid, Some(turn_id));
                         if !ctrl.stopped_once.swap(true, Ordering::AcqRel) {
@@ -396,6 +396,16 @@ fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStr
                         }
                     }
                     outcome.stopped = true;
+                    let (chat_title, markdown) = removed_active
+                        .map(|a| (a.last_chat_title, a.last_markdown))
+                        .unwrap_or((None, String::new()));
+                    let _ = tx.send(StreamEvent::Done {
+                        chat_id: outcome.chat_id.clone().unwrap_or_default(),
+                        turn_id,
+                        chat_title,
+                        reason: "stopped".into(),
+                        markdown,
+                    });
                     let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
                     return;
                 }

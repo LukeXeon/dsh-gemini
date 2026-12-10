@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type {
   ImageAttachmentRef,
@@ -38,6 +39,8 @@ export interface PersistedModelCatalog {
   currentModel: string | null
 }
 
+let catalogTmpSeq = 0
+
 /** Loads the last known Gemini model catalog from disk so cold starts do not fall back to `['default']`. */
 export function loadPersistedModelCatalog(catalogPath: string | undefined): PersistedModelCatalog {
   if (!catalogPath) return { models: [], currentModel: null }
@@ -63,17 +66,23 @@ export function persistModelCatalog(
   currentModel: string | null,
 ): void {
   if (!catalogPath || models.length === 0) return
+  let tmp: string | undefined
   try {
-    mkdirSync(dirname(catalogPath), { recursive: true })
+    mkdirSync(dirname(catalogPath), { recursive: true, mode: 0o700 })
     const payload = JSON.stringify({
       models,
       ...(currentModel ? { currentModel } : {}),
       updatedAtMs: Date.now(),
     })
-    const tmp = `${catalogPath}.tmp.${process.pid}`
+    tmp = `${catalogPath}.tmp.${process.pid}.${++catalogTmpSeq}.${randomBytes(4).toString('hex')}`
     writeFileSync(tmp, payload, { mode: 0o600 })
+    chmodSync(tmp, 0o600)
     renameSync(tmp, catalogPath)
+    tmp = undefined
   } catch {
+    if (tmp) {
+      try { unlinkSync(tmp) } catch {}
+    }
     // Non-fatal persistence failure.
   }
 }

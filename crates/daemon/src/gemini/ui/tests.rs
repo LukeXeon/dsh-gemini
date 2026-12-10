@@ -366,3 +366,132 @@ fn parse_assistant_preserves_bracket_prefixed_answers_and_plain_text_after_steps
         other => panic!("expected assistant row, got {other:?}"),
     }
 }
+
+#[test]
+fn parse_rows_does_not_misclassify_lone_heading_after_assistant_or_usage_limit() {
+    let Some(s) = sel_lang("zh_CN").or_else(|| sel_lang("en")) else {
+        return;
+    };
+    let el = El::app(std::process::id() as i32);
+    let leaf_with_id = |role: &str, id: &str, value: &str, desc: &str| Tree {
+        node: Node {
+            role: role.into(),
+            id: id.into(),
+            value: value.into(),
+            desc: desc.into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![],
+    };
+    let row = |kids: Vec<Tree>| {
+        let host = Tree {
+            node: Node {
+                role: "AXGroup".into(),
+                subrole: "AXHostingView".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids,
+        };
+        let cell = Tree {
+            node: Node {
+                role: "AXCell".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![host],
+        };
+        Tree {
+            node: Node {
+                role: "AXRow".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![cell],
+        }
+    };
+
+    let quota_text = s
+        .quota_exhausted
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "已达到当前用量限额".to_string());
+
+    let rows = vec![
+        // First unmarked heading is still treated as a manual user prompt.
+        row(vec![leaf_with_id("AXHeading", "", "", "初始问题")]),
+        // Assistant answer body.
+        row(vec![leaf_with_id("AXStaticText", "", "阶段一回答", "")]),
+        // Lone non-processing heading after Assistant must stay Assistant, not User.
+        row(vec![leaf_with_id("AXHeading", "", "", "总结与下一步")]),
+        // Usage limit banner.
+        row(vec![leaf_with_id("AXStaticText", "", &quota_text, "")]),
+        // Lone non-processing heading after UsageLimit must stay Assistant, not User.
+        row(vec![leaf_with_id("AXHeading", "", "", "降级说明")]),
+        // Explicit [DSH ... or userMessage* heading is still recognized as User.
+        row(vec![leaf_with_id(
+            "AXHeading",
+            "",
+            "",
+            "[DSH sid=s turn=2] 追问",
+        )]),
+        row(vec![leaf_with_id(
+            "AXHeading",
+            "userMessage_3",
+            "",
+            "第三次提问",
+        )]),
+    ];
+
+    let parsed = parse_rows(&s, &rows);
+    assert_eq!(parsed.len(), 7);
+    assert!(matches!(parsed[0], Row::User(ref t) if t == "初始问题"));
+    assert!(matches!(parsed[1], Row::Assistant(_)));
+    assert!(matches!(parsed[2], Row::Assistant(_)));
+    assert!(matches!(parsed[3], Row::UsageLimit));
+    assert!(matches!(parsed[4], Row::Assistant(_)));
+    assert!(matches!(parsed[5], Row::User(ref t) if t.starts_with("[DSH ")));
+    assert!(matches!(parsed[6], Row::User(ref t) if t == "第三次提问"));
+}
+
+#[test]
+fn transcript_table_update_ignores_transient_none_parent() {
+    let initial = El::app(std::process::id() as i32);
+    let replacement = El::app(std::process::id() as i32);
+    let mut slot = Some(initial);
+
+    transcript::update_transcript_table_from_parent(&mut slot, None);
+    assert!(
+        slot.is_some(),
+        "transient None parent must not clear an already-located transcript_table"
+    );
+
+    transcript::update_transcript_table_from_parent(&mut slot, Some(replacement));
+    assert!(slot.is_some());
+}
+
+#[test]
+fn usage_digit_extractors_handle_multi_number_and_hyphenated_strings() {
+    assert_eq!(usage::extract_digits_u8("5 小时 18%"), Some(18));
+    assert_eq!(usage::extract_digits_u8("5 小时 18 %"), Some(18));
+    assert_eq!(usage::extract_digits_u8("18% used (5 hours)"), Some(18));
+    assert_eq!(usage::extract_digits_u8("5 小时 18"), Some(18));
+    assert_eq!(usage::extract_digits_u8("2026年 42"), Some(42));
+    assert_eq!(usage::extract_digits_u8("已使用 100%"), Some(100));
+    assert_eq!(usage::extract_digits_u8("no digits"), None);
+
+    assert_eq!(usage::extract_digits_i64("100-200"), Some(100));
+    assert_eq!(usage::extract_digits_i64("-42"), Some(-42));
+    assert_eq!(usage::extract_digits_i64("-100-200"), Some(-100));
+    assert_eq!(
+        usage::extract_digits_i64("剩余点数：1,250-2,500"),
+        Some(1250)
+    );
+    assert_eq!(usage::extract_digits_i64("---"), None);
+
+    assert_eq!(
+        usage::normalize_reset_text("重置时间：12月 1520:02"),
+        "重置时间：12月15日 20:02"
+    );
+}

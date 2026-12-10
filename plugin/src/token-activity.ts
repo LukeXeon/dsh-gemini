@@ -420,21 +420,16 @@ export function extractGeminiTurnsFromSessionEvents(
         const totTok = nonNegInt(rawUsage.totalTokens) || (inTok + cacheTok + outTok)
         // Skip synthetic 0-token auxiliary responses (e.g. compaction / title generation).
         if (totTok > 0 || inTok > 0 || outTok > 0) {
-          if (!acc.reportedUsage) {
-            acc.reportedUsage = {
-              turns: 1,
-              inputTokens: inTok,
-              cacheReadTokens: cacheTok,
-              outputTokens: outTok,
-              reasoningTokens: reasonTok,
-              totalTokens: totTok,
-            }
-          } else {
-            acc.reportedUsage.inputTokens += inTok
-            acc.reportedUsage.cacheReadTokens += cacheTok
-            acc.reportedUsage.outputTokens += outTok
-            acc.reportedUsage.reasoningTokens += reasonTok
-            acc.reportedUsage.totalTokens += totTok
+          // Each step in a multi-step tool-calling turn emits cumulative usage for the turn
+          // (matching online TokenUsageTracker.record() which records only the final stop step).
+          // Replace rather than sum so intermediate tool-call steps are never double-counted.
+          acc.reportedUsage = {
+            turns: 1,
+            inputTokens: inTok,
+            cacheReadTokens: cacheTok,
+            outputTokens: outTok,
+            reasoningTokens: reasonTok,
+            totalTokens: totTok,
           }
         }
       } else if (msgObj && hasGeminiReplayMarker(msgObj)) {

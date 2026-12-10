@@ -15,9 +15,10 @@ BUNDLE_ID="io.dsh.gemini-daemon"
 XPC_SERVICE="io.dsh.gemini-daemon.xpc"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$LAUNCH_AGENTS_DIR/${BUNDLE_ID}.plist"
+PLIST_TMP="${PLIST_PATH}.tmp.$$"
 
 cleanup_stage() {
-  rm -rf "$STAGE_APP" "$OLD_APP" 2>/dev/null || true
+  rm -rf "$STAGE_APP" "$OLD_APP" "$PLIST_TMP" 2>/dev/null || true
 }
 trap cleanup_stage EXIT
 
@@ -127,7 +128,6 @@ rm -rf "$OLD_APP"
 # Install/update the user LaunchAgent plist registering the XPC Mach service.
 # Note: we intentionally do NOT bootout/kickstart here so building never interrupts a live daemon.
 mkdir -p "$LAUNCH_AGENTS_DIR"
-PLIST_TMP="${PLIST_PATH}.tmp.$$"
 cat > "$PLIST_TMP" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

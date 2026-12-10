@@ -194,8 +194,15 @@ export function computeMarkdownDelta(
   }
 
   if (next.length > prev.length && lcp > 0) {
+    let sliceStart = Math.max(lcp, prev.length)
+    if (sliceStart > 0 && sliceStart < next.length) {
+      const beforeCode = next.charCodeAt(sliceStart - 1)
+      if (beforeCode >= 0xd800 && beforeCode <= 0xdbff) {
+        sliceStart--
+      }
+    }
     return {
-      delta: next.slice(Math.max(lcp, prev.length)),
+      delta: next.slice(sliceStart),
       nextBaseline: next,
     }
   }

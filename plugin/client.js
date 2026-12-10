@@ -169,8 +169,11 @@ window.__ModuleLoader__.load({
       let pollTimer = null
       let sseConnected = false
       let disposed = false
+      let snapshotVersion = 0
+      let fetchSeq = 0
 
       const emit = (next) => {
+        snapshotVersion += 1
         snapshot = next
         listeners.forEach((fn) => {
           try { fn(next) } catch {}
@@ -182,11 +185,14 @@ window.__ModuleLoader__.load({
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
           return
         }
+        const reqSeq = ++fetchSeq
+        const startVersion = snapshotVersion
         try {
           const res = await fetch(resolveEndpoint('dsh-gemini/status'), {
             credentials: 'same-origin',
             cache: 'no-store',
           })
+          if (disposed || reqSeq !== fetchSeq || snapshotVersion !== startVersion) return
           if (!res.ok) {
             if (res.status !== 401 && snapshot) {
               emit({ ...snapshot, online: false, phase: 'offline' })
@@ -194,9 +200,10 @@ window.__ModuleLoader__.load({
             return
           }
           const json = await res.json()
-          if (!disposed) emit(json)
+          if (disposed || reqSeq !== fetchSeq || snapshotVersion !== startVersion) return
+          emit(json)
         } catch {
-          if (!disposed && snapshot) {
+          if (!disposed && reqSeq === fetchSeq && snapshotVersion === startVersion && snapshot) {
             emit({ ...snapshot, online: false, phase: 'offline' })
           }
         }
@@ -407,10 +414,13 @@ window.__ModuleLoader__.load({
 
           React.useEffect(() => {
             statusStore.setSelectedProvider(selectedProvider)
+          }, [selectedProvider])
+
+          React.useEffect(() => {
             const current = statusStore.getSnapshot()
             if (current) setStatus(current)
             return statusStore.subscribe(next => setStatus(next))
-          }, [selectedProvider])
+          }, [])
 
           React.useEffect(() => {
             if (!open) return undefined

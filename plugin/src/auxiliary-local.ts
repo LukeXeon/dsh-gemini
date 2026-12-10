@@ -306,9 +306,6 @@ export async function* runCompactionStream(
   }
 
   const compactSid = options.sessionId ? String(options.sessionId) : undefined
-  if (compactSid) {
-    deps.syncStore.clearDelivered(compactSid)
-  }
 
   let boundChatId = compactSid ? deps.syncStore.getKnownChatId(compactSid) : undefined
   if (!boundChatId) {
@@ -359,6 +356,10 @@ export async function* runCompactionStream(
       },
     }
     return
+  }
+
+  if (compactSid) {
+    deps.syncStore.clearDelivered(compactSid)
   }
 
   const turnId = allocateClientTurnId()

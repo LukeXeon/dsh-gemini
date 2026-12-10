@@ -170,6 +170,10 @@ export class GeminiDesktopAdapter {
     this.syncStore.flush()
   }
 
+  dispose(): void {
+    this.titleTracker.dispose()
+  }
+
   hasPendingTitleRequest(sid: string): boolean {
     return this.titleTracker.hasPendingRequest(sid)
   }

@@ -1,17 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply } from '../dist/index.js'
 import {
   GeminiDesktopAdapter,
   isGeminiReplayState,
   isOwnMcpConfirmationCard,
 } from '../dist/adapter.js'
+import { dispatchConfirmationCard } from '../dist/adapter-cards.js'
+import { computeMarkdownDelta } from '../dist/adapter-prompt.js'
+import { runCompactionStream } from '../dist/auxiliary-local.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { spawnTarget } from '../dist/daemon-launcher.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
+import { persistModelCatalog } from '../dist/model-catalog.js'
 import { SessionSyncStore } from '../dist/session-sync.js'
-import { TurnBridgeRegistry } from '../dist/turn-bridge.js'
+import { SessionTitleTracker } from '../dist/title-tracker.js'
+import { extractGeminiTurnsFromSessionEvents } from '../dist/token-activity.js'
+import { SessionTurnQueue, TurnBridgeRegistry, TurnConcurrencyGate } from '../dist/turn-bridge.js'
 import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
 import { createHttpBackedXpcTransport } from './helpers.mjs'
 
@@ -544,4 +553,429 @@ test('P2-8: isGeminiReplayState validates fields and SessionSyncStore checks com
   ]
   const resolved = store.resolveReplayState('sess_compact_wm', postCompactMessages)
   assert.equal(resolved.deliveredCount, 0, 'Pre-compaction sessionDelivered watermark must be ignored after compaction')
+})
+
+test('P2-9: extractGeminiTurnsFromSessionEvents uses final step cumulative usage on multi-step tool-calling turns', () => {
+  const base = 1796700000000
+  const turns = extractGeminiTurnsFromSessionEvents([
+    { seq: 0, time: base, type: 'request/header', data: { header: { config: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } } } },
+    { seq: 1, time: base + 100, type: 'turn/start', data: { turn: 1 } },
+    // Step 1: intermediate tool-calls step
+    {
+      seq: 2,
+      time: base + 1000,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        usage: { inputTokens: 800, cacheReadTokens: 1200, outputTokens: 100, reasoningTokens: 40, totalTokens: 2100 },
+        message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'read' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
+      },
+    },
+    // Step 2: final stop step with cumulative usage for the whole turn
+    {
+      seq: 3,
+      time: base + 3000,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        usage: { inputTokens: 1000, cacheReadTokens: 1500, outputTokens: 350, reasoningTokens: 90, totalTokens: 2850 },
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Done!' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
+      },
+    },
+    // Synthetic 0-token auxiliary message must not overwrite final usage
+    {
+      seq: 4,
+      time: base + 3100,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 3,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Title' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
+      },
+    },
+  ])
+  assert.equal(turns.length, 1)
+  assert.deepEqual(turns[0].usage, {
+    inputTokens: 1000,
+    cacheReadTokens: 1500,
+    outputTokens: 350,
+    reasoningTokens: 90,
+    totalTokens: 2850,
+  })
+})
+
+test('P2-10: computeMarkdownDelta fallback slice protects UTF-16 surrogate pair boundaries', () => {
+  // Diverge early so anchor match fails, and align prev.length inside the surrogate pair of 😀 (\uD83D\uDE00)
+  const prev = 'abX123456' // length 9
+  const next = 'abY12345😀tail' // index 8 is \uD83D (high surrogate), index 9 is \uDE00 (low surrogate)
+  assert.equal(prev.length, 9)
+  assert.equal(next.charCodeAt(8), 0xd83d)
+  assert.equal(next.charCodeAt(9), 0xde00)
+
+  const { delta, nextBaseline } = computeMarkdownDelta(prev, next, false)
+  assert.equal(nextBaseline, next)
+  const firstCode = delta.charCodeAt(0)
+  assert.equal(firstCode >= 0xdc00 && firstCode <= 0xdfff, false, 'delta must not start with a lone low surrogate')
+  assert.equal(delta, '😀tail')
+})
+
+test('P2-11: dispatchConfirmationCard skips daemon.pressCard if signal aborts while decideExternalCardApproval is pending', async () => {
+  let pressCalls = 0
+  let resolveDecision
+  const ac = new AbortController()
+  const turn = { pressedCards: new Set() }
+  const daemon = {
+    async pressCard() {
+      pressCalls++
+      return true
+    },
+  }
+  dispatchConfirmationCard({
+    daemon,
+    mcpServerName: 'dsh',
+    knownToolNames: new Set(['read']),
+    decideExternalCardApproval: () => new Promise((resolve) => { resolveDecision = resolve }),
+    turn,
+    sid: 'sess_card_abort',
+    chatId: 'chat_card_1',
+    card: { key: 'ext_card_1', title: 'Allow Calendar access?', buttons: [{ id: 'btn_allow', title: 'Allow' }] },
+    signal: ac.signal,
+  })
+  ac.abort()
+  resolveDecision('allow')
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(pressCalls, 0)
+  assert.equal(turn.pressedCards.has('ext_card_1'), false)
+})
+
+test('P2-12: runCompactionStream defers syncStore.clearDelivered until lock acquisition succeeds', async () => {
+  const syncStore = new SessionSyncStore()
+  syncStore.recordTurnDelivered('sess_cmp', 'chat_cmp_1', 6)
+  assert.equal(syncStore.getDelivered('sess_cmp'), 6)
+
+  const queue = new SessionTurnQueue()
+  const gate = new TurnConcurrencyGate(1)
+  const mockDaemon = {
+    async *sendTurnStream() {
+      yield { type: 'done', chatId: 'chat_cmp_1', turnId: 1, reason: 'completed', markdown: 'summary' }
+    },
+    async stopTurn() { return { submitted: false } },
+  }
+  const titleTracker = new SessionTitleTracker(mockDaemon, syncStore, { getTurn: () => undefined })
+
+  // 1. Busy session -> returns local structured summary without clearing delivered watermark
+  const busyChunks = []
+  for await (const c of runCompactionStream(
+    { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', messages: [{ role: 'user', content: 'hi' }] },
+    { daemon: mockDaemon, syncStore, sessionQueue: queue, concurrencyGate: gate, titleTracker, isSessionBusy: () => true },
+  )) {
+    busyChunks.push(c)
+  }
+  assert.equal(busyChunks.at(-1).reason.kind, 'stop')
+  assert.equal(syncStore.getDelivered('sess_cmp'), 6, 'Busy compaction fallback must not drop delivered watermark')
+
+  // 2. Aborted while waiting on concurrency gate -> must not clear delivered watermark
+  const heldLease = await gate.acquire()
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(), 15)
+  const abortedChunks = []
+  for await (const c of runCompactionStream(
+    { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', signal: ac.signal, messages: [{ role: 'user', content: 'hi' }] },
+    { daemon: mockDaemon, syncStore, sessionQueue: queue, concurrencyGate: gate, titleTracker, isSessionBusy: () => false },
+  )) {
+    abortedChunks.push(c)
+  }
+  heldLease.release()
+  assert.equal(abortedChunks.at(-1).reason.kind, 'aborted')
+  assert.equal(syncStore.getDelivered('sess_cmp'), 6, 'Aborted compaction must not drop delivered watermark')
+
+  // 3. Normal compaction execution -> clears delivered watermark
+  const okChunks = []
+  for await (const c of runCompactionStream(
+    { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', messages: [{ role: 'user', content: 'hi' }] },
+    { daemon: mockDaemon, syncStore, sessionQueue: queue, concurrencyGate: gate, titleTracker, isSessionBusy: () => false },
+  )) {
+    okChunks.push(c)
+  }
+  assert.equal(okChunks.at(-1).reason.kind, 'stop')
+  assert.equal(syncStore.getDelivered('sess_cmp'), undefined)
+})
+
+test('P2-13: SessionTitleTracker.dispose stops post-turn polling and session-unarchiving still forgets actually-deleted chat', async () => {
+  // Part A: SessionTitleTracker.dispose() halts harvestPostTurnTitle immediately
+  let listCalls = 0
+  const titled = []
+  const tracker = new SessionTitleTracker(
+    {
+      async listChats() {
+        listCalls++
+        return [{ chatId: 'chat_t1', title: 'New Chat' }]
+      },
+      async health() { return { phase: 'ready', chats: [] } },
+    },
+    new SessionSyncStore(),
+    { getTurn: () => undefined },
+    {
+      titlePostTurnPollIntervalMs: 30,
+      titlePostTurnMaxPolls: 20,
+      onSessionTitle: (sid, title) => titled.push({ sid, title }),
+    },
+  )
+  tracker.harvestPostTurnTitle('sess_t1', 'chat_t1', 'Gemini 3.1 Pro')
+  await new Promise(r => setTimeout(r, 15))
+  const callsBeforeDispose = listCalls
+  tracker.dispose()
+  await new Promise(r => setTimeout(r, 90))
+  assert.ok(listCalls <= callsBeforeDispose + 1, 'Polling must stop immediately after dispose()')
+  assert.equal(titled.length, 0)
+
+  // Part B: in-flight deleteChat returning true while session-unarchiving cancels attempt must still forgetSessionChat
+  let resolveDelete
+  const deleteStarted = new Promise((resolve) => {
+    resolveDelete = resolve
+  })
+  let finishDelete
+  const deleteGate = new Promise((resolve) => { finishDelete = resolve })
+
+  const fakeDaemon = createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+    res.setHeader('content-type', 'application/json')
+    if (req.method === 'POST' && req.url === '/turns') {
+      res.setHeader('content-type', 'text/event-stream')
+      res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_unarchive_race', turnId: body.turnId })}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'done', chatId: 'chat_unarchive_race', turnId: body.turnId, reason: 'completed', markdown: 'ok' })}\n\n`)
+      res.end()
+      return
+    }
+    if (req.method === 'DELETE' && req.url?.startsWith('/chats/')) {
+      resolveDelete()
+      await deleteGate
+      res.end(JSON.stringify({ ok: true, deleted: true }))
+      return
+    }
+    res.end(JSON.stringify({ ok: true, phase: 'ready', models: ['Gemini 3.1 Pro'], chats: [] }))
+  })
+  await new Promise(r => fakeDaemon.listen(0, '127.0.0.1', r))
+  const port = fakeDaemon.address().port
+  setXpcTransportFactoryForTest(() => createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
+
+  const listeners = new Map()
+  let registeredAdapter = null
+  let effectDispose = null
+  try {
+    apply({
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+      tools: { list: () => [], get: () => undefined, execute: async () => ({ content: '' }) },
+      agents: { get: () => undefined },
+      llm: {
+        registerAdapter(_providers, adapter) {
+          registeredAdapter = adapter
+          return () => {}
+        },
+      },
+      on(event, fn) {
+        listeners.set(event, fn)
+        return () => listeners.delete(event)
+      },
+      effect(fn) {
+        effectDispose = fn()
+      },
+    }, {
+      provider: 'gemini-desktop',
+      autoStartDaemon: false,
+      autoRegisterMcp: false,
+      cleanupChatOnArchive: true,
+    })
+
+    await drainStream(registeredAdapter, {
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_unarch',
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+    assert.equal(registeredAdapter.getKnownChatId('sess_unarch'), 'chat_unarchive_race')
+
+    listeners.get('workspace/session-archived')?.({ sessionId: 'sess_unarch' })
+    await deleteStarted
+    // Unarchive arrives while deleteChat is already in flight
+    const unarchPromise = listeners.get('workspace/session-unarchiving')?.({ sessionId: 'sess_unarch' })
+    finishDelete()
+    await unarchPromise
+    assert.equal(
+      registeredAdapter.getKnownChatId('sess_unarch'),
+      undefined,
+      'Actually-deleted chatId must still be forgotten even when session-unarchiving cancelled the attempt',
+    )
+  } finally {
+    effectDispose?.()
+    setXpcTransportFactoryForTest(null)
+    await new Promise(r => fakeDaemon.close(r))
+  }
+})
+
+test('P2-14: SessionSyncStore and persistModelCatalog clean up orphan .tmp files on rename failure and enforce 0700/0600 modes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-atomic-'))
+  try {
+    // Create directories at the target file paths so renameSync(tmp, target) throws EISDIR
+    const syncTargetDir = join(dir, 'sync-as-dir.json')
+    const catalogTargetDir = join(dir, 'catalog-as-dir.json')
+    await mkdir(syncTargetDir)
+    await mkdir(catalogTargetDir)
+
+    const store = new SessionSyncStore(syncTargetDir, 0)
+    store.recordTurnDelivered('sess_atomic', 'chat_atomic', 2)
+    store.persist()
+
+    persistModelCatalog(catalogTargetDir, ['Gemini 3.1 Pro'], 'Gemini 3.1 Pro')
+
+    const entries = await readdir(dir)
+    assert.deepEqual(
+      entries.filter(name => name.includes('.tmp.')),
+      [],
+      'Orphan .tmp files must be removed when renameSync fails',
+    )
+
+    // Verify 0700 dir + 0600 file on successful persistModelCatalog
+    const nestedDir = join(dir, 'secure-sub')
+    const okCatalog = join(nestedDir, 'models.json')
+    persistModelCatalog(okCatalog, ['Gemini 3.1 Pro'], 'Gemini 3.1 Pro')
+    const dirStat = await stat(nestedDir)
+    const fileStat = await stat(okCatalog)
+    assert.equal(dirStat.mode & 0o777, 0o700)
+    assert.equal(fileStat.mode & 0o777, 0o600)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('P2-15: client.js keeps SSE alive across provider switches and ignores slow fetchOnce after newer SSE snapshot', async () => {
+  const clientSrc = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  let loadedModule = null
+  const prevWindow = globalThis.window
+  const prevFetch = globalThis.fetch
+  const prevEventSource = globalThis.EventSource
+  let esCreated = 0
+  let esClosed = 0
+  const esInstances = []
+  let resolveSlowFetch
+  const slowFetchPromise = new Promise((resolve) => { resolveSlowFetch = resolve })
+
+  try {
+    globalThis.window = {
+      __ModuleLoader__: { load(def) { loadedModule = def } },
+    }
+    globalThis.EventSource = class MockEventSource {
+      constructor(url) {
+        this.url = url
+        esCreated++
+        esInstances.push(this)
+      }
+      close() {
+        esClosed++
+      }
+    }
+    globalThis.fetch = () => slowFetchPromise
+
+    new Function(clientSrc)()
+    assert.ok(loadedModule)
+
+    // Minimal React hook runner that honors dependency arrays for useEffect
+    const stateValues = []
+    const effectRecords = []
+    let stateIdx = 0
+    let effectIdx = 0
+    const mockReact = {
+      createElement(type, props, ...children) { return { type, props, children } },
+      useSyncExternalStore(_sub, getSnap) { return getSnap() },
+      useState(init) {
+        const i = stateIdx++
+        if (!(i in stateValues)) stateValues[i] = init
+        return [stateValues[i], (v) => { stateValues[i] = typeof v === 'function' ? v(stateValues[i]) : v }]
+      },
+      useRef(init) { return { current: init } },
+      useEffect(fn, deps) {
+        const i = effectIdx++
+        const prev = effectRecords[i]
+        const changed = !prev || !deps || !prev.deps
+          || deps.length !== prev.deps.length
+          || deps.some((d, k) => !Object.is(d, prev.deps[k]))
+        if (changed) {
+          prev?.cleanup?.()
+          const cleanup = fn()
+          effectRecords[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null }
+        }
+      },
+    }
+
+    const pluginDef = loadedModule.factory((mod) => {
+      if (mod === 'react') return mockReact
+      throw new Error(`unexpected require: ${mod}`)
+    })
+    let composerComp = null
+    let pluginCleanup = null
+    pluginDef.apply({
+      get: () => undefined,
+      effect(fn) { pluginCleanup = fn() },
+      slots: {
+        inject: (_s, fn) => fn(),
+        register(meta, comp) {
+          if (meta?.name === 'conversation.composer.dock') composerComp = comp
+          return () => {}
+        },
+      },
+    })
+    assert.ok(composerComp)
+
+    const renderWithProvider = (prov) => {
+      stateIdx = 0
+      effectIdx = 0
+      composerComp({ modelSelection: { next: { provider: prov } } })
+    }
+
+    renderWithProvider('gemini-desktop')
+    assert.equal(esCreated, 1)
+    assert.equal(esClosed, 0)
+
+    // Switching provider must NOT disconnect/recreate EventSource
+    renderWithProvider('deepseek-official')
+    renderWithProvider('gemini-desktop')
+    assert.equal(esCreated, 1, 'Switching selectedProvider must not reconnect EventSource')
+    assert.equal(esClosed, 0)
+
+    // Newer SSE snapshot arrives while initial fetchOnce is still in flight
+    esInstances[0].onmessage({
+      data: JSON.stringify({ provider: 'gemini-desktop', online: true, phase: 'ready', quota: 'ok', version: 'sse-new' }),
+    })
+    assert.equal(stateValues[0]?.version, 'sse-new')
+
+    // Slow fetchOnce now resolves with stale data -> must NOT overwrite SSE snapshot
+    resolveSlowFetch({
+      ok: true,
+      async json() {
+        return { provider: 'gemini-desktop', online: true, phase: 'ready', quota: 'ok', version: 'fetch-stale' }
+      },
+    })
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(stateValues[0]?.version, 'sse-new', 'Stale fetchOnce response must not overwrite newer SSE snapshot')
+
+    for (const rec of effectRecords) rec?.cleanup?.()
+    pluginCleanup?.()
+  } finally {
+    globalThis.window = prevWindow
+    globalThis.fetch = prevFetch
+    globalThis.EventSource = prevEventSource
+  }
+})
+
+test('P2-16: scripts/build-app.sh registers PLIST_TMP in cleanup_stage EXIT trap', async () => {
+  const scriptSrc = await readFile(new URL('../../scripts/build-app.sh', import.meta.url), 'utf8')
+  const declIdx = scriptSrc.indexOf('PLIST_TMP="${PLIST_PATH}.tmp.$$"')
+  const trapIdx = scriptSrc.indexOf('cleanup_stage()')
+  assert.ok(declIdx !== -1 && trapIdx !== -1 && declIdx < trapIdx, 'PLIST_TMP must be declared before cleanup_stage()')
+  assert.match(scriptSrc, /cleanup_stage\(\)\s*\{\s*rm -rf "\$STAGE_APP" "\$OLD_APP" "\$PLIST_TMP"/)
 })

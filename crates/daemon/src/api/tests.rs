@@ -841,3 +841,105 @@ async fn blank_chat_id_cannot_bypass_concurrency_cap_and_max_turn_id_does_not_wr
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn cancelled_send_turn_with_submitted_outcome_emits_stopped_done_event() {
+    use crate::gemini::worker::Cmd;
+
+    let (gemini, rx) = GeminiHandle::with_receiver_for_test();
+    let state = AppState::new(gemini);
+    let (server, endpoint) = XpcServer::bind_anonymous(
+        tokio::runtime::Handle::current(),
+        xpc_handler(state.clone()),
+    )
+    .unwrap();
+    let client = XpcClient::connect_endpoint(&endpoint).unwrap();
+
+    let stop_called = Arc::new(AtomicBool::new(false));
+    let stop_called_worker = stop_called.clone();
+    let worker_thread = std::thread::spawn(move || {
+        let cmd = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (cancel, reply) = match cmd {
+            Cmd::SendTurn { cancel, reply, .. } => (cancel, reply),
+            _ => panic!("expected Cmd::SendTurn"),
+        };
+        // Wait until stop_turn_by_id marks ctrl.cancel = true while send_turn is still in flight.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancel.load(Ordering::Acquire),
+            "expected cancel flag to be set"
+        );
+        // Simulate race where send_turn returns submitted=true, stopped=false despite cancel.
+        let _ = reply.send(Ok(SendTurnOutcome {
+            submitted: true,
+            chat_id: Some("c_cancel_done".into()),
+            stopped: false,
+        }));
+        // Handle follow-up Unwatch / StopIfTurn commands triggered by start_turn_stream.
+        let drain_until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < drain_until {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Cmd::Stop {
+                    expected_turn_id,
+                    reply,
+                    ..
+                }) => {
+                    assert_eq!(expected_turn_id, Some(9101));
+                    stop_called_worker.store(true, Ordering::Release);
+                    let _ = reply.send(Ok(()));
+                    break;
+                }
+                Ok(Cmd::Unwatch { .. }) => {}
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    let mut stream = client
+        .open_stream(
+            "send_turn",
+            br#"{"turnId":9101,"text":"cancel race"}"#,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+
+    // Wait for turn control registration, then cancel while send_turn is in flight.
+    let wait_ctrl = Instant::now() + Duration::from_secs(2);
+    while !state.turn_controls.lock().contains_key(&9101) && Instant::now() < wait_ctrl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stop_outcome = state.stop_turn_by_id(9101).await.unwrap();
+    assert!(stop_outcome.submitted);
+    assert!(stop_outcome.stopped);
+    assert_eq!(stop_outcome.chat_id.as_deref(), Some("c_cancel_done"));
+
+    // Stream must receive an explicit terminal `done` event with reason="stopped", not silent EOF.
+    let mut saw_stopped_done = false;
+    while let Some(ev) = stream.next_event().await {
+        let ev = ev.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&ev.payload).unwrap();
+        if v["type"] == "done" {
+            assert_eq!(v["reason"], "stopped");
+            assert_eq!(v["turnId"], 9101);
+            assert_eq!(v["chatId"], "c_cancel_done");
+            saw_stopped_done = true;
+        }
+    }
+    assert!(
+        saw_stopped_done,
+        "expected explicit Done(reason=stopped) event on stream"
+    );
+    assert!(
+        stop_called.load(Ordering::Acquire),
+        "expected stop_if_turn to be invoked"
+    );
+
+    let _ = worker_thread.join();
+    server.shutdown();
+}

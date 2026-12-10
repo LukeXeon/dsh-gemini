@@ -30,6 +30,8 @@ export class SessionTitleTracker {
   private readonly titleMaxWaitMs: number
   private readonly titlePostTurnPollIntervalMs: number
   private readonly titlePostTurnMaxPolls: number
+  private readonly harvestSleepResolvers = new Set<() => void>()
+  private disposed = false
 
   constructor(
     private readonly daemon: DaemonClient,
@@ -42,6 +44,18 @@ export class SessionTitleTracker {
     this.titleMaxWaitMs = options.titleMaxWaitMs ?? 45_000
     this.titlePostTurnPollIntervalMs = options.titlePostTurnPollIntervalMs ?? 650
     this.titlePostTurnMaxPolls = options.titlePostTurnMaxPolls ?? 8
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    for (const wake of this.harvestSleepResolvers) {
+      wake()
+    }
+    this.harvestSleepResolvers.clear()
+    for (const sid of this.titleWaiters.keys()) {
+      this.notifyWaiters(sid)
+    }
   }
 
   hasTitle(sid: string): boolean {
@@ -135,7 +149,7 @@ export class SessionTitleTracker {
     rawTitle: string | null | undefined,
     model?: string,
   ): string | undefined {
-    if (!sid) return undefined
+    if (!sid || this.disposed) return undefined
     const clean = extractCleanGeminiSidebarTitle(rawTitle)
     if (!clean) return undefined
     const prev = this.sessionTitles.get(sid)
@@ -158,7 +172,7 @@ export class SessionTitleTracker {
     chatId: string,
     signal?: AbortSignal,
   ): Promise<{ status: 'clean'; title: string } | { status: 'raw' } | { status: 'unavailable' }> {
-    if (!chatId || this.syncStore.isDeletedChat(chatId)) {
+    if (this.disposed || !chatId || this.syncStore.isDeletedChat(chatId)) {
       return { status: 'unavailable' }
     }
     let chats: ChatSummary[] | undefined
@@ -186,7 +200,8 @@ export class SessionTitleTracker {
 
   harvestPostTurnTitle(sid: string, chatId: string, model: string | undefined): void {
     if (
-      !sid
+      this.disposed
+      || !sid
       || !chatId
       || this.sessionTitles.has(sid)
       || this.syncStore.isDeletedChat(chatId)
@@ -202,17 +217,32 @@ export class SessionTitleTracker {
     void (async () => {
       try {
         for (let i = 0; i < this.titlePostTurnMaxPolls; i++) {
-          if (this.sessionTitles.has(sid) || this.syncStore.isDeletedChat(chatId) || this.hasPendingRequest(sid)) {
+          if (
+            this.disposed
+            || this.sessionTitles.has(sid)
+            || this.syncStore.isDeletedChat(chatId)
+            || this.hasPendingRequest(sid)
+          ) {
             return
           }
           const probe = await this.probeSidebarChatTitle(sid, chatId)
+          if (this.disposed) return
           if (probe.status === 'clean') {
             this.recordNativeTitle(sid, probe.title, model)
             return
           }
           if (probe.status === 'unavailable') return
           await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, this.titlePostTurnPollIntervalMs)
+            let done = false
+            const finish = () => {
+              if (done) return
+              done = true
+              clearTimeout(t)
+              this.harvestSleepResolvers.delete(finish)
+              resolve()
+            }
+            this.harvestSleepResolvers.add(finish)
+            const t = setTimeout(finish, this.titlePostTurnPollIntervalMs)
             t.unref?.()
           })
         }

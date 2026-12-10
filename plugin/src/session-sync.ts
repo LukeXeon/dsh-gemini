@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { RequestMessage } from './dsh-types.js'
 import {
@@ -14,6 +15,7 @@ import {
 
 export const MAX_SYNC_SESSIONS = 200
 const DEFAULT_PERSIST_DEBOUNCE_MS = 1_500
+let syncTmpSeq = 0
 
 interface PersistedSyncStore {
   version: 1
@@ -92,6 +94,7 @@ export class SessionSyncStore {
     }
     this.dirty = false
     if (!this.syncStatePath) return
+    let tmp: string | undefined
     try {
       const dir = dirname(this.syncStatePath)
       mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -102,10 +105,15 @@ export class SessionSyncStore {
         deliveredCompaction: Object.fromEntries(this.sessionDeliveredCompaction.entries()),
         deletedChats: [...this.deletedChatIds].slice(-MAX_SYNC_SESSIONS),
       }
-      const tmp = `${this.syncStatePath}.tmp.${process.pid}`
+      tmp = `${this.syncStatePath}.tmp.${process.pid}.${++syncTmpSeq}.${randomBytes(4).toString('hex')}`
       writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 })
+      try { chmodSync(tmp, 0o600) } catch {}
       renameSync(tmp, this.syncStatePath)
+      tmp = undefined
     } catch {
+      if (tmp) {
+        try { unlinkSync(tmp) } catch {}
+      }
       // Ephemeral / read-only sandbox runs fall back cleanly to in-memory tracking.
     }
   }

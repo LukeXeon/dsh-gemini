@@ -667,6 +667,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     const disposeAdapter = ctx.llm.registerAdapter([config.provider], adapter)
     const eventDisposers: Array<() => void> = []
     let disposed = false
+    let startupPresetTimer: ReturnType<typeof setTimeout> | null = null
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let telemetryTimer: ReturnType<typeof setInterval> | null = null
     let reaperTimer: ReturnType<typeof setInterval> | null = null
@@ -758,7 +759,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           const targetCid = settledCid ?? initialCid ?? resolveSessionChatId(sid)
           if (!targetCid || disposed || attempt.cancelled) return
           const deleted = await daemon.deleteChat(targetCid)
-          if (deleted && !disposed && !attempt.cancelled) {
+          if (deleted && !disposed) {
             adapter.forgetSessionChat(sid, targetCid)
           }
         })()
@@ -791,8 +792,15 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       if (agentPresetsRef) {
         await Promise.race([
           ensurePresetScope(agentPresetsRef),
-          new Promise<void>(r => setTimeout(r, 3000)),
+          new Promise<void>((r) => {
+            startupPresetTimer = setTimeout(r, 3000)
+            startupPresetTimer.unref?.()
+          }),
         ])
+        if (startupPresetTimer) {
+          clearTimeout(startupPresetTimer)
+          startupPresetTimer = null
+        }
         if (disposed) return
       }
 
@@ -850,6 +858,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
               }
             })()
           }, 2500)
+          reconnectTimer.unref?.()
         }
       }
 
@@ -893,6 +902,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     return () => {
       disposed = true
       pluginDisposed = true
+      if (startupPresetTimer) clearTimeout(startupPresetTimer)
       if (reconnectTimer) clearTimeout(reconnectTimer)
       if (telemetryTimer) clearInterval(telemetryTimer)
       if (reaperTimer) clearInterval(reaperTimer)
@@ -910,6 +920,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       archiveCleanups.clear()
       turnBridge.disposeAll()
       adapter.flushSyncState()
+      adapter.dispose()
       disposeAdapter()
       daemon.close()
       const leases = presetLeases

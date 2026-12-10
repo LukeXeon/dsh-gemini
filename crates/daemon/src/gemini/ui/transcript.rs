@@ -327,8 +327,10 @@ pub fn parse_rows(sel: &Selectors, rows: &[Tree]) -> Vec<Row> {
             } else if sel.processing_headers.iter().any(|h| h == d) {
                 false
             } else {
-                // A lone heading right after a user row is the assistant's status line.
-                !matches!(out.last(), Some(Row::User(_)))
+                // Only treat an unmarked lone heading as a user row when it is the first row.
+                // After an existing User, Assistant, or UsageLimit row, a lone heading without
+                // a `[DSH ` or `userMessage` marker is an assistant status/section heading.
+                out.is_empty()
             }
         } else {
             false
@@ -435,7 +437,7 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
             }
             if n.role == "AXColumn" && n.id == ids::CONTENT_COLUMN {
                 // The table is the column's parent.
-                p.transcript_table = t.el.parent();
+                update_transcript_table_from_parent(&mut p.transcript_table, t.el.parent());
             }
             if n.role == "AXButton" {
                 if sel
@@ -498,4 +500,10 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
         0,
     );
     p
+}
+
+pub(super) fn update_transcript_table_from_parent(slot: &mut Option<El>, parent: Option<El>) {
+    if let Some(parent) = parent {
+        *slot = Some(parent);
+    }
 }

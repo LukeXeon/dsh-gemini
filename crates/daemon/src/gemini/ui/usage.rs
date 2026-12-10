@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // Usage Limits (SettingsWindow -> UsageLimitsSettingsView)
@@ -102,36 +103,53 @@ fn classify_pool_kind(
     }
 }
 
-fn extract_digits_u8(raw: &str) -> Option<u8> {
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
+pub(super) fn extract_digits_u8(raw: &str) -> Option<u8> {
+    static PCT_NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let pct_re = PCT_NUM_RE.get_or_init(|| Regex::new(r"(\d{1,3})\s*[%％]").unwrap());
+    if let Some(cap) = pct_re.captures(raw) {
+        if let Ok(v) = cap[1].parse::<u16>() {
+            return Some(v.min(100) as u8);
+        }
     }
-    digits.parse::<u16>().ok().map(|v| v.min(100) as u8)
+
+    static NUM_RUN_RE: OnceLock<Regex> = OnceLock::new();
+    let num_re = NUM_RUN_RE.get_or_init(|| Regex::new(r"\d+").unwrap());
+    let mut last_valid: Option<u8> = None;
+    let mut last_any: Option<u16> = None;
+    for m in num_re.find_iter(raw) {
+        if let Ok(v) = m.as_str().parse::<u16>() {
+            last_any = Some(v);
+            if v <= 100 {
+                last_valid = Some(v as u8);
+            }
+        }
+    }
+    last_valid.or_else(|| last_any.map(|v| v.min(100) as u8))
 }
 
-fn extract_digits_i64(raw: &str) -> Option<i64> {
-    let digits: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<i64>().ok()
+pub(super) fn extract_digits_i64(raw: &str) -> Option<i64> {
+    static INT_RE: OnceLock<Regex> = OnceLock::new();
+    let int_re = INT_RE.get_or_init(|| Regex::new(r"-?\d+(?:,\d{3})*").unwrap());
+    let m = int_re.find(raw)?;
+    let cleaned = m.as_str().replace(',', "");
+    cleaned.parse::<i64>().ok()
 }
 
-fn normalize_reset_text(raw: &str) -> String {
+pub(super) fn normalize_reset_text(raw: &str) -> String {
     // Gemini's zh_CN `重置时间：%1$@%2$@` concatenates e.g. `"12月 15"` + `"20:02"` into `"重置时间：12月 1520:02"`.
-    let glued_zh = Regex::new(r"(\d{1,2})月\s*(\d{1,2})(\d{2}:\d{2})").unwrap();
+    static GLUED_ZH_RE: OnceLock<Regex> = OnceLock::new();
+    let glued_zh =
+        GLUED_ZH_RE.get_or_init(|| Regex::new(r"(\d{1,2})月\s*(\d{1,2})(\d{2}:\d{2})").unwrap());
     glued_zh
         .replace(raw.trim(), "${1}月${2}日 ${3}")
         .into_owned()
 }
 
 pub fn parse_usage_limits_lines(sel: &Selectors, lines: &[String]) -> QuotaDetails {
-    let fallback_pct =
-        Regex::new(r"(?i)^(?:已使用\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*used)$").unwrap();
+    static FALLBACK_PCT_RE: OnceLock<Regex> = OnceLock::new();
+    let fallback_pct = FALLBACK_PCT_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:已使用\s*(\d{1,3})\s*%|(\d{1,3})\s*%\s*used)$").unwrap()
+    });
     let mut details = QuotaDetails {
         synced_at_ms: now_ms(),
         ..Default::default()

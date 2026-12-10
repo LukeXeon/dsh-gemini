@@ -574,14 +574,41 @@ impl Driver {
                 healed_sidebar_once = true;
                 self.ensure_sidebar_ready();
                 if let Ok(p) = self.pane() {
-                    if p.mode_task.is_some() && p.stop.is_none() && !p.input_value.trim().is_empty()
-                    {
-                        if let Some(ref inp) = p.input {
-                            let _ = inp.set_bool("AXFocused", true);
+                    match decide_sidebar_heal_action(
+                        cancel.load(Ordering::Acquire),
+                        p.mode_task.is_some(),
+                        p.stop.is_some(),
+                        &p.input_value,
+                    ) {
+                        SidebarHealAction::RetrySend => {
+                            if let Some(ref inp) = p.input {
+                                let _ = inp.set_bool("AXFocused", true);
+                            }
+                            if cancel.load(Ordering::Acquire) {
+                                if let Some(ref inp) = p.input {
+                                    let _ = inp.set_str("AXValue", "");
+                                }
+                                return Ok(SendTurnOutcome {
+                                    submitted: false,
+                                    chat_id: None,
+                                    stopped: true,
+                                });
+                            }
+                            if let Some((sbtn, true)) = p.send {
+                                let _ = sbtn.press();
+                            }
                         }
-                        if let Some((sbtn, true)) = p.send {
-                            let _ = sbtn.press();
+                        SidebarHealAction::ClearDraftAndCancel => {
+                            if let Some(ref inp) = p.input {
+                                let _ = inp.set_str("AXValue", "");
+                            }
+                            return Ok(SendTurnOutcome {
+                                submitted: false,
+                                chat_id: None,
+                                stopped: true,
+                            });
                         }
+                        SidebarHealAction::Noop => {}
                     }
                 }
             } else if !reloaded_chats_once && wait_start.elapsed() >= Duration::from_millis(4500) {
@@ -727,6 +754,29 @@ impl Driver {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarHealAction {
+    RetrySend,
+    ClearDraftAndCancel,
+    Noop,
+}
+
+fn decide_sidebar_heal_action(
+    cancelled: bool,
+    has_mode_task: bool,
+    has_stop: bool,
+    input_value: &str,
+) -> SidebarHealAction {
+    if !has_mode_task || has_stop || input_value.trim().is_empty() {
+        return SidebarHealAction::Noop;
+    }
+    if cancelled {
+        SidebarHealAction::ClearDraftAndCancel
+    } else {
+        SidebarHealAction::RetrySend
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,5 +799,29 @@ mod tests {
 
         let d = Driver::new();
         assert!(d.open_chat("bad/id?x=1").is_err());
+    }
+
+    #[test]
+    fn sidebar_heal_respects_cancel_and_clears_draft_instead_of_resending() {
+        assert_eq!(
+            decide_sidebar_heal_action(false, true, false, "hello draft"),
+            SidebarHealAction::RetrySend
+        );
+        assert_eq!(
+            decide_sidebar_heal_action(true, true, false, "hello draft"),
+            SidebarHealAction::ClearDraftAndCancel
+        );
+        assert_eq!(
+            decide_sidebar_heal_action(true, true, true, "hello draft"),
+            SidebarHealAction::Noop
+        );
+        assert_eq!(
+            decide_sidebar_heal_action(false, true, false, "   "),
+            SidebarHealAction::Noop
+        );
+        assert_eq!(
+            decide_sidebar_heal_action(false, false, false, "hello draft"),
+            SidebarHealAction::Noop
+        );
     }
 }
