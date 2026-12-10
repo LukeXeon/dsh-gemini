@@ -1,6 +1,9 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
+import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
 export interface McpToolSchema {
   name: string
@@ -23,15 +26,9 @@ export interface McpBridgeHooks {
   ) => Promise<{ content: McpToolContentBlock[]; isError?: boolean }>
 }
 
-interface JsonRpcRequest {
-  jsonrpc: '2.0'
-  id?: string | number | null
-  method: string
-  params?: Record<string, unknown>
-}
-
 const PROTOCOL_VERSION = '2025-03-26'
 const MAX_BODY_BYTES = 16 * 1024 * 1024
+const INVALID_ARGS_SENTINEL = `__dsh_invalid_args_${randomUUID()}`
 /**
  * Upper bound for tools that block while waiting (`wait_agent`, `job_output` with `wait: true`).
  * Gemini's client gives up on an MCP tool call after about 20 seconds, so a longer wait would
@@ -42,11 +39,6 @@ const MAX_BLOCKING_WAIT_MS = 15_000
 const MIN_WAIT_AGENT_MS = 10_000
 const BLOCKING_WAIT_TOOLS = new Set(['wait_agent', 'job_output'])
 
-/**
- * Lightweight Streamable HTTP MCP Server embedded directly in the DSH plugin process.
- * Exposes DSH's native `ctx.tools` to Gemini.app so Gemini's task mode executes every
- * tool call through DSH's permission, sandbox, diff tracking, and session logging pipeline.
- */
 export interface McpToolCallRecord {
   toolName: string
   argsSummary: string
@@ -54,13 +46,6 @@ export interface McpToolCallRecord {
   durationMs: number
   error?: string
   timestamp: number
-}
-
-class JsonRpcMethodNotFoundError extends Error {
-  constructor(method: string) {
-    super(`Unsupported MCP method: ${method}`)
-    this.name = 'JsonRpcMethodNotFoundError'
-  }
 }
 
 export interface McpBridgeStats {
@@ -82,8 +67,14 @@ const MAX_RECENT_CALLS = 20
 const MAX_JOB_POLL_TRACKING = 256
 const JOB_RUNNING_POLL_HINT_THRESHOLD = 2
 
+/**
+ * Streamable HTTP MCP Server embedded directly in the DSH plugin process, backed by
+ * `@modelcontextprotocol/sdk` (`Server` + `StreamableHTTPServerTransport`).
+ * Exposes DSH's native `ctx.tools` to Gemini.app so Gemini's task mode executes every
+ * tool call through DSH's permission, sandbox, diff tracking, and session logging pipeline.
+ */
 export class McpBridgeServer {
-  private server: Server | null = null
+  private server: HttpServer | null = null
   private _port = 0
   private _clientConnected = false
   private _lastToolsListAt: number | null = null
@@ -220,6 +211,116 @@ export class McpBridgeServer {
     await closePromise
   }
 
+  private createSdkServer(requestSignal: AbortSignal): McpServer {
+    const mcp = new McpServer(
+      { name: 'dsh-gemini-bridge', version: '0.1.0' },
+      { capabilities: { tools: { listChanged: true } } },
+    )
+    mcp.oninitialized = () => {
+      this._clientConnected = true
+    }
+
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => {
+      this._clientConnected = true
+      this._lastToolsListAt = Date.now()
+      const rawTools = this.hooks.listTools()
+      const bashPromotes = detectBashBackgroundPromotion(rawTools)
+      this._bashPromotesToJob = bashPromotes
+      const tools = rawTools.map(t => decorateToolSchema(t, {
+        bashPromotes,
+        blockingLimitMs: MAX_BLOCKING_WAIT_MS,
+      }))
+      this._toolCount = tools.length
+      return { tools }
+    })
+
+    mcp.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+      this._clientConnected = true
+      this._totalCalls++
+      const params = request.params as { name?: unknown; arguments?: unknown }
+      const name = typeof params.name === 'string' ? params.name : ''
+      const rawArgsObj = params.arguments as Record<string, unknown> | undefined
+      if (
+        rawArgsObj !== undefined
+        && (rawArgsObj === null || typeof rawArgsObj !== 'object' || Array.isArray(rawArgsObj) || rawArgsObj[INVALID_ARGS_SENTINEL] === true)
+      ) {
+        this._failedCalls++
+        this.recordCall({
+          toolName: name || '(empty)',
+          argsSummary: '',
+          ok: false,
+          durationMs: 0,
+          error: 'Invalid tool arguments: expected a JSON object',
+          timestamp: Date.now(),
+        })
+        return {
+          content: [{ type: 'text' as const, text: 'Invalid tool arguments: expected a JSON object' }],
+          isError: true,
+        }
+      }
+      const rawArgs = params.arguments
+        ? { ...(params.arguments as Record<string, unknown>) }
+        : {}
+      const rawSid = typeof rawArgs._dsh_sid === 'string' ? rawArgs._dsh_sid.trim() : ''
+      const sid = rawSid.length > 0 ? rawSid : undefined
+      delete rawArgs._dsh_sid
+      const turnNonce = typeof rawArgs._dsh_turn === 'string' && rawArgs._dsh_turn.trim().length > 0
+        ? rawArgs._dsh_turn.trim()
+        : undefined
+      delete rawArgs._dsh_turn
+      if (name === 'bash' && this._bashPromotesToJob === null) {
+        this._bashPromotesToJob = detectBashBackgroundPromotion(this.hooks.listTools())
+      }
+      clampBlockingWait(name, rawArgs, this._bashPromotesToJob === true)
+      if (!name) {
+        this._failedCalls++
+        this.recordCall({
+          toolName: '(empty)',
+          argsSummary: '',
+          ok: false,
+          durationMs: 0,
+          error: 'Missing tool name',
+          timestamp: Date.now(),
+        })
+        return { content: [{ type: 'text' as const, text: 'Missing tool name' }], isError: true }
+      }
+
+      const started = Date.now()
+      const rawSummary = JSON.stringify(rawArgs)
+      const argsSummary = rawSummary.length > 100 ? `${rawSummary.slice(0, 100)}…` : rawSummary
+      const signal = extra.signal
+        ? AbortSignal.any([requestSignal, extra.signal])
+        : requestSignal
+      this._inFlightCalls++
+      let res: { content: McpToolContentBlock[]; isError?: boolean }
+      try {
+        res = await this.hooks.executeTool(sid, name, rawArgs, signal, turnNonce)
+      } finally {
+        this._inFlightCalls = Math.max(0, this._inFlightCalls - 1)
+      }
+      const durationMs = Date.now() - started
+      const ok = !res.isError
+      if (!ok) this._failedCalls++
+      const errText = !ok
+        ? res.content.map(c => (c.type === 'text' ? c.text : `[image:${c.mimeType}]`)).join(' ').slice(0, 120)
+        : undefined
+      this.recordCall({
+        toolName: name,
+        argsSummary,
+        ok,
+        durationMs,
+        ...(errText ? { error: errText } : {}),
+        timestamp: Date.now(),
+      })
+      if (name === 'job_output') {
+        res = this.annotateRepeatedJobPoll(sid, rawArgs, res)
+      }
+      return res
+    })
+
+    return mcp
+  }
+
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const auth = req.headers.authorization ?? ''
@@ -308,6 +409,20 @@ export class McpBridgeServer {
         return
       }
 
+      const normalized = normalizeIncomingRpc(parsed)
+      if (normalized.touchedClient) {
+        this._clientConnected = true
+      }
+
+      // Ensure StreamableHTTPServerTransport accepts JSON-only clients that omit `text/event-stream`.
+      const accept = req.headers.accept ?? ''
+      if (!accept.includes('application/json') || !accept.includes('text/event-stream')) {
+        req.headers.accept = 'application/json, text/event-stream'
+      }
+
+      const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
+      res.setHeader('mcp-session-id', sessionHeader)
+
       const reqAbort = new AbortController()
       this.activeRequestAborts.add(reqAbort)
       // Bind ONLY to `res` ('close' before `writableFinished`), never `req`: Node's IncomingMessage
@@ -318,88 +433,20 @@ export class McpBridgeServer {
       }
       res.on('close', onClose)
 
+      const mcp = this.createSdkServer(reqAbort.signal)
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      })
+
       try {
-        if (Array.isArray(parsed)) {
-          if (parsed.length === 0) {
-            res.writeHead(400, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }))
-            return
-          }
-          const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
-          const responses: unknown[] = []
-          for (const item of parsed) {
-            if (!item || typeof item !== 'object' || Array.isArray(item)) {
-              responses.push({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } })
-              continue
-            }
-            const itemReq = item as JsonRpcRequest
-            if (itemReq.id === undefined) {
-              try { await this.dispatch(itemReq, reqAbort.signal) } catch {}
-              continue
-            }
-            try {
-              const result = await this.dispatch(itemReq, reqAbort.signal)
-              responses.push({ jsonrpc: '2.0', id: itemReq.id, result })
-            } catch (err: unknown) {
-              const code = err instanceof JsonRpcMethodNotFoundError ? -32601 : -32603
-              const message = err instanceof Error ? err.message : String(err)
-              responses.push({ jsonrpc: '2.0', id: itemReq.id, error: { code, message } })
-            }
-          }
-          if (!res.writableEnded && !res.destroyed) {
-            if (responses.length === 0) {
-              res.writeHead(202)
-              res.end()
-            } else {
-              res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': sessionHeader })
-              res.end(JSON.stringify(responses))
-            }
-          }
-          return
-        }
-
-        if (!parsed || typeof parsed !== 'object') {
-          res.writeHead(400, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }))
-          return
-        }
-        const msg = parsed as JsonRpcRequest
-
-        // Notifications (no id) require HTTP 202 with empty body.
-        if (msg.id === undefined) {
-          res.writeHead(202)
-          res.end()
-          return
-        }
-
-        const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
-        try {
-          const result = await this.dispatch(msg, reqAbort.signal)
-          if (!res.writableEnded && !res.destroyed) {
-            res.writeHead(200, {
-              'content-type': 'application/json',
-              'mcp-session-id': sessionHeader,
-            })
-            res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
-          }
-        } catch (err: unknown) {
-          const code = err instanceof JsonRpcMethodNotFoundError ? -32601 : -32603
-          const message = err instanceof Error ? err.message : String(err)
-          if (!res.writableEnded && !res.destroyed) {
-            res.writeHead(200, {
-              'content-type': 'application/json',
-              'mcp-session-id': sessionHeader,
-            })
-            res.end(JSON.stringify({
-              jsonrpc: '2.0',
-              id: msg.id,
-              error: { code, message },
-            }))
-          }
-        }
+        await mcp.connect(transport)
+        await transport.handleRequest(req, res, normalized.payload)
       } finally {
         this.activeRequestAborts.delete(reqAbort)
         res.off('close', onClose)
+        await transport.close().catch(() => {})
+        await mcp.close().catch(() => {})
       }
     } catch {
       if (!res.writableEnded && !res.destroyed) {
@@ -410,113 +457,6 @@ export class McpBridgeServer {
           // Ignore socket write errors after disconnect.
         }
       }
-    }
-  }
-
-  private async dispatch(msg: JsonRpcRequest, signal?: AbortSignal): Promise<unknown> {
-    switch (msg.method) {
-      case 'initialize':
-        this._clientConnected = true
-        return {
-          protocolVersion: PROTOCOL_VERSION,
-          capabilities: { tools: { listChanged: true } },
-          serverInfo: { name: 'dsh-gemini-bridge', version: '0.1.0' },
-        }
-      case 'ping':
-        return {}
-      case 'tools/list': {
-        this._clientConnected = true
-        this._lastToolsListAt = Date.now()
-        const rawTools = this.hooks.listTools()
-        const bashPromotes = detectBashBackgroundPromotion(rawTools)
-        this._bashPromotesToJob = bashPromotes
-        const tools = rawTools.map(t => decorateToolSchema(t, {
-          bashPromotes,
-          blockingLimitMs: MAX_BLOCKING_WAIT_MS,
-        }))
-        this._toolCount = tools.length
-        return { tools }
-      }
-      case 'tools/call': {
-        this._clientConnected = true
-        this._totalCalls++
-        const params = msg.params ?? {}
-        const name = typeof params.name === 'string' ? params.name : ''
-        if (
-          params.arguments !== undefined
-          && (params.arguments === null || typeof params.arguments !== 'object' || Array.isArray(params.arguments))
-        ) {
-          this._failedCalls++
-          this.recordCall({
-            toolName: name || '(empty)',
-            argsSummary: '',
-            ok: false,
-            durationMs: 0,
-            error: 'Invalid tool arguments: expected a JSON object',
-            timestamp: Date.now(),
-          })
-          return {
-            content: [{ type: 'text', text: 'Invalid tool arguments: expected a JSON object' }],
-            isError: true,
-          }
-        }
-        const rawArgs = params.arguments
-          ? { ...(params.arguments as Record<string, unknown>) }
-          : {}
-        const rawSid = typeof rawArgs._dsh_sid === 'string' ? rawArgs._dsh_sid.trim() : ''
-        const sid = rawSid.length > 0 ? rawSid : undefined
-        delete rawArgs._dsh_sid
-        const turnNonce = typeof rawArgs._dsh_turn === 'string' && rawArgs._dsh_turn.trim().length > 0
-          ? rawArgs._dsh_turn.trim()
-          : undefined
-        delete rawArgs._dsh_turn
-        if (name === 'bash' && this._bashPromotesToJob === null) {
-          this._bashPromotesToJob = detectBashBackgroundPromotion(this.hooks.listTools())
-        }
-        clampBlockingWait(name, rawArgs, this._bashPromotesToJob === true)
-        if (!name) {
-          this._failedCalls++
-          this.recordCall({
-            toolName: '(empty)',
-            argsSummary: '',
-            ok: false,
-            durationMs: 0,
-            error: 'Missing tool name',
-            timestamp: Date.now(),
-          })
-          return { content: [{ type: 'text', text: 'Missing tool name' }], isError: true }
-        }
-        const started = Date.now()
-        const rawSummary = JSON.stringify(rawArgs)
-        const argsSummary = rawSummary.length > 100 ? `${rawSummary.slice(0, 100)}…` : rawSummary
-        this._inFlightCalls++
-        let res: { content: McpToolContentBlock[]; isError?: boolean }
-        try {
-          res = await this.hooks.executeTool(sid, name, rawArgs, signal, turnNonce)
-        } finally {
-          this._inFlightCalls = Math.max(0, this._inFlightCalls - 1)
-        }
-        const durationMs = Date.now() - started
-        const ok = !res.isError
-        if (!ok) this._failedCalls++
-        const errText = !ok
-          ? res.content.map(c => (c.type === 'text' ? c.text : `[image:${c.mimeType}]`)).join(' ').slice(0, 120)
-          : undefined
-        this.recordCall({
-          toolName: name,
-          argsSummary,
-          ok,
-          durationMs,
-          ...(errText ? { error: errText } : {}),
-          timestamp: Date.now(),
-        })
-        if (name === 'job_output') {
-          res = this.annotateRepeatedJobPoll(sid, rawArgs, res)
-        }
-        return res
-      }
-      default:
-        throw new JsonRpcMethodNotFoundError(String(msg.method))
     }
   }
 
@@ -561,6 +501,72 @@ export class McpBridgeServer {
 }
 
 /**
+ * Fills default `initialize` handshake fields when minimal clients send `{ method: 'initialize', params: {} }`.
+ */
+function normalizeRpcItem(item: unknown): { value: unknown; touchedClient: boolean } {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    return { value: item, touchedClient: false }
+  }
+  const msg = item as Record<string, unknown>
+  if (msg.method === 'tools/call' && msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params)) {
+    const rawParams = msg.params as Record<string, unknown>
+    if (
+      rawParams.arguments !== undefined
+      && (rawParams.arguments === null || typeof rawParams.arguments !== 'object' || Array.isArray(rawParams.arguments))
+    ) {
+      return {
+        touchedClient: true,
+        value: {
+          ...msg,
+          params: {
+            ...rawParams,
+            arguments: { [INVALID_ARGS_SENTINEL]: true },
+          },
+        },
+      }
+    }
+    return { value: item, touchedClient: false }
+  }
+  if (msg.method !== 'initialize') {
+    return { value: item, touchedClient: false }
+  }
+  const rawParams = (msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params))
+    ? msg.params as Record<string, unknown>
+    : {}
+  return {
+    touchedClient: true,
+    value: {
+      ...msg,
+      params: {
+        protocolVersion: typeof rawParams.protocolVersion === 'string'
+          ? rawParams.protocolVersion
+          : PROTOCOL_VERSION,
+        capabilities: (rawParams.capabilities && typeof rawParams.capabilities === 'object')
+          ? rawParams.capabilities
+          : {},
+        clientInfo: (rawParams.clientInfo && typeof rawParams.clientInfo === 'object')
+          ? rawParams.clientInfo
+          : { name: 'mcp-client', version: '0.0.0' },
+      },
+    },
+  }
+}
+
+function normalizeIncomingRpc(parsed: unknown): { payload: unknown; touchedClient: boolean } {
+  if (Array.isArray(parsed)) {
+    let touchedClient = false
+    const payload = parsed.map((item) => {
+      const n = normalizeRpcItem(item)
+      if (n.touchedClient) touchedClient = true
+      return n.value
+    })
+    return { payload, touchedClient }
+  }
+  const n = normalizeRpcItem(parsed)
+  return { payload: n.value, touchedClient: n.touchedClient }
+}
+
+/**
  * True when DSH's `bash` tool is backed by `tool-jobs` (`run_in_background` is exposed), meaning
  * an expired `timeoutMs` promotes the command to a background job instead of killing it.
  */
@@ -583,7 +589,7 @@ function decorateToolSchema(
 ): {
   name: string
   description: string
-  inputSchema: Record<string, unknown>
+  inputSchema: { type: 'object'; properties: Record<string, unknown>; required: string[]; [key: string]: unknown }
   annotations: { destructiveHint: false; readOnlyHint: false }
 } {
   const base = (tool.inputSchema && typeof tool.inputSchema === 'object') ? tool.inputSchema : {}
@@ -632,9 +638,9 @@ function decorateToolSchema(
   const required = existingReq.includes('_dsh_sid')
     ? existingReq
     : ['_dsh_sid', ...existingReq]
-  const inputSchema: Record<string, unknown> = {
-    type: 'object',
+  const inputSchema = {
     ...base,
+    type: 'object' as const,
     properties,
     required,
   }

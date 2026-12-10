@@ -73,27 +73,7 @@ fn norm(s: &str) -> String {
 }
 
 fn levenshtein_within(a: &str, b: &str, max_dist: usize) -> bool {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    if a_chars.len().abs_diff(b_chars.len()) > max_dist {
-        return false;
-    }
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr = vec![0usize; b_chars.len() + 1];
-    for (i, &ac) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-        for (j, &bc) in b_chars.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-            row_min = row_min.min(curr[j + 1]);
-        }
-        if row_min > max_dist {
-            return false;
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b_chars.len()] <= max_dist
+    strsim::levenshtein(a, b) <= max_dist
 }
 
 fn composer_text_matches(cur: &str, want_norm: &str) -> bool {

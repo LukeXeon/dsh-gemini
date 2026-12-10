@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use objc2_core_graphics::{
     CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
-    CGConfigureDisplayOrigin, CGConfigureOption, CGDisplayBounds, CGError, CGMainDisplayID,
+    CGConfigureDisplayOrigin, CGConfigureOption, CGDisplayBounds, CGDisplayChangeSummaryFlags,
+    CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGError,
+    CGGetActiveDisplayList, CGMainDisplayID,
 };
 use parking_lot::Mutex;
 use waterkit_automation::{
@@ -51,27 +53,6 @@ impl DisplayRect {
             && self.y < other.y + other.h
             && self.y + self.h > other.y
     }
-}
-
-const K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
-
-type DisplayReconfigCallback = unsafe extern "C" fn(u32, u32, *mut c_void);
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGGetActiveDisplayList(
-        max_displays: u32,
-        active_displays: *mut u32,
-        display_count: *mut u32,
-    ) -> i32;
-    fn CGDisplayRegisterReconfigurationCallback(
-        callback: DisplayReconfigCallback,
-        user_info: *mut c_void,
-    ) -> i32;
-    fn CGDisplayRemoveReconfigurationCallback(
-        callback: DisplayReconfigCallback,
-        user_info: *mut c_void,
-    ) -> i32;
 }
 
 static REARRANGING_DISPLAY: AtomicBool = AtomicBool::new(false);
@@ -123,8 +104,12 @@ impl Drop for RearrangeGuard {
     }
 }
 
-unsafe extern "C" fn on_display_reconfigured(_display: u32, flags: u32, user_info: *mut c_void) {
-    if (flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0 || user_info.is_null() {
+unsafe extern "C-unwind" fn on_display_reconfigured(
+    _display: u32,
+    flags: CGDisplayChangeSummaryFlags,
+    user_info: *mut c_void,
+) {
+    if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) || user_info.is_null() {
         return;
     }
     if REARRANGING_DISPLAY.load(Ordering::Acquire) {
@@ -311,14 +296,14 @@ impl VirtualDisplayOwner {
         let reconfig_token = register_reconfig_handle(handle.clone());
         let rc = unsafe {
             CGDisplayRegisterReconfigurationCallback(
-                on_display_reconfigured,
+                Some(on_display_reconfigured),
                 reconfig_token as *mut c_void,
             )
         };
-        let reconfig_token = if rc == 0 {
+        let reconfig_token = if rc == CGError::Success {
             reconfig_token
         } else {
-            log::warn!("CGDisplayRegisterReconfigurationCallback failed (rc={rc})");
+            log::warn!("CGDisplayRegisterReconfigurationCallback failed (rc={rc:?})");
             unregister_reconfig_handle(reconfig_token);
             0
         };
@@ -344,7 +329,7 @@ impl Drop for VirtualDisplayOwner {
             unregister_reconfig_handle(token);
             unsafe {
                 let _ = CGDisplayRemoveReconfigurationCallback(
-                    on_display_reconfigured,
+                    Some(on_display_reconfigured),
                     token as *mut c_void,
                 );
             }
@@ -356,7 +341,8 @@ impl Drop for VirtualDisplayOwner {
 fn physical_display_rects(virtual_id: u32) -> Vec<DisplayRect> {
     let mut ids = [0u32; 16];
     let mut count: u32 = 0;
-    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0
+    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) }
+        == CGError::Success
         && count > 0;
     let mut out = Vec::new();
     let slice: &[u32] = if ok { &ids[..count as usize] } else { &[] };
@@ -520,7 +506,7 @@ mod tests {
 
         // Invoking the C callback with a stale unregistered token must be a safe no-op.
         unsafe {
-            on_display_reconfigured(42, 0, token as *mut c_void);
+            on_display_reconfigured(42, CGDisplayChangeSummaryFlags(0), token as *mut c_void);
         }
     }
 

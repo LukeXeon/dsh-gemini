@@ -1,3 +1,4 @@
+import { createParser } from 'eventsource-parser'
 import type { ContentBlock, RequestMessage } from './dsh-types.js'
 import { extractPostThinkContent } from './opencode-free.js'
 
@@ -298,9 +299,39 @@ export async function readHttpCompletionStream(
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let rawAll = ''
-  let sseBuffer = ''
   let assembled = ''
   let sawSseFrame = false
+  let doneEarly = false
+  let failedEarly = false
+
+  const parser = createParser({
+    onEvent(event) {
+      if (doneEarly || failedEarly) return
+      sawSseFrame = true
+      const payload = event.data.trim()
+      if (!payload) return
+      if (payload === '[DONE]') {
+        doneEarly = true
+        return
+      }
+      try {
+        const parsed = JSON.parse(payload) as {
+          error?: unknown
+          choices?: Array<{ delta?: { content?: unknown }; message?: { content?: unknown } }>
+        }
+        if (parsed.error) {
+          failedEarly = true
+          return
+        }
+        const piece = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content
+        if (typeof piece === 'string' && piece.length > 0) {
+          assembled += piece
+        }
+      } catch {
+        // Ignore partial or non-JSON SSE lines.
+      }
+    },
+  })
 
   try {
     while (true) {
@@ -308,36 +339,17 @@ export async function readHttpCompletionStream(
       if (done) break
       const chunkText = decoder.decode(value, { stream: true })
       rawAll += chunkText
-      sseBuffer += chunkText
-
-      let nlIdx: number
-      while ((nlIdx = sseBuffer.indexOf('\n')) >= 0) {
-        const line = sseBuffer.slice(0, nlIdx).trim()
-        sseBuffer = sseBuffer.slice(nlIdx + 1)
-        if (!line || line.startsWith(':')) continue
-        if (!line.startsWith('data:')) continue
-        sawSseFrame = true
-        const payload = line.slice(5).trim()
-        if (!payload) continue
-        if (payload === '[DONE]') {
-          return sanitizeCompactionOutput(assembled, minChars)
-        }
-        try {
-          const parsed = JSON.parse(payload) as {
-            error?: unknown
-            choices?: Array<{ delta?: { content?: unknown }; message?: { content?: unknown } }>
-          }
-          if (parsed.error) return undefined
-          const piece = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content
-          if (typeof piece === 'string' && piece.length > 0) {
-            assembled += piece
-          }
-        } catch {
-          // Ignore partial or non-JSON SSE lines.
-        }
-      }
+      parser.feed(chunkText)
+      if (failedEarly) return undefined
+      if (doneEarly) return sanitizeCompactionOutput(assembled, minChars)
     }
-    rawAll += decoder.decode()
+    const tail = decoder.decode()
+    if (tail) {
+      rawAll += tail
+      parser.feed(tail)
+    }
+    if (failedEarly) return undefined
+    if (doneEarly) return sanitizeCompactionOutput(assembled, minChars)
   } finally {
     try {
       reader.releaseLock()

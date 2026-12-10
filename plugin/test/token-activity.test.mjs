@@ -255,22 +255,21 @@ test('extractGeminiTurnsFromSessionEvents estimates fallback tokens for legacy p
   assert.ok(turns[0].usage.totalTokens > 10)
 })
 
-test('React + TypeScript TokenActivityCard renders 36-week GitHub heatmap, streaks, stacked trend chart, model breakdown, and anti-clipping CSS clearance', async () => {
+test('React + TypeScript TokenActivityCard renders 36-week ECharts heatmap, streaks, stacked trend chart, and model breakdown', async () => {
   const webRoot = new URL('../../crates/daemon/web/', import.meta.url)
   const activityCss = await readFile(new URL('src/styles/activity.css', webRoot), 'utf8')
 
-  // Guard against edge clipping when rightmost/top/bottom cells scale + render 2px selection ring
   assert.match(
     activityCss,
-    /\.heatmap-cells\s*\{[^}]*padding:\s*4px\s+5px;/,
-    '.heatmap-cells must keep >=4px vertical and >=5px horizontal clearance inside .heatmap-scroll',
+    /\.heatmap-echart\s*\{[^}]*min-width:\s*478px;/,
+    '.heatmap-echart must preserve minimum horizontal width inside .heatmap-scroll',
   )
 
   const viteRequire = createRequire(new URL('node_modules/vite/package.json', webRoot))
   const { build, stop } = viteRequire('esbuild')
   const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-gemini-web-ssr-'))
   const bundleFile = join(tmpDir, 'ssr-bundle.cjs')
-  let renderCard, renderApp, computePeakHoursWindow, normalizeTokenUsage, summarizeRange
+  let renderCard, renderApp, buildHeatmapModel, computePeakHoursWindow, normalizeTokenUsage, summarizeRange
   try {
     const bundled = await build({
       stdin: {
@@ -306,6 +305,7 @@ test('React + TypeScript TokenActivityCard renders 36-week GitHub heatmap, strea
     ;({
       renderCard,
       renderApp,
+      buildHeatmapModel,
       computePeakHoursWindow,
       normalizeTokenUsage,
       summarizeRange,
@@ -361,17 +361,17 @@ test('React + TypeScript TokenActivityCard renders 36-week GitHub heatmap, strea
   assert.ok(html.includes('连续 3 天'), 'Streak KPI must render 连续 3 天')
   assert.match(html, /当前连续活跃 3 天/)
 
-  const totalSquares = (html.match(/class="heat-cell\b/g) || []).length
-  assert.equal(totalSquares, 36 * 7, 'Heatmap must render exact 36x7 weekly grid')
-  assert.ok(html.includes(`data-day-key="${todayKey}"`), 'Heatmap must include today square in local timezone')
-  assert.ok(html.includes('is-today'), 'Today cell must carry is-today highlight')
-  assert.ok(html.includes('level-4'), 'Highest day must light up level-4 intensity')
-
+  assert.ok(html.includes('data-chart="heatmap"'), 'Heatmap must mount ECharts container')
+  assert.ok(html.includes('data-chart="trend"'), 'Trend bar chart must mount ECharts container')
   assert.ok(html.includes('seg-cache') && html.includes('seg-in') && html.includes('seg-out'))
   assert.ok(html.includes('Gemini 3.1 Pro') && html.includes('主力') && html.includes('77%'))
 
-  // Verify typed activity utilities for range summarization & peak-hour window
+  // Verify typed activity utilities for 36x7 heatmap, range summarization & peak-hour window
   const norm = normalizeTokenUsage(tokenUsage, now)
+  const hm = buildHeatmapModel(norm, now)
+  assert.equal(hm.cells.length, 36 * 7, 'Heatmap model must build exact 36x7 weekly grid')
+  const todayCell = hm.cells.find(c => c.key === todayKey)
+  assert.ok(todayCell && todayCell.isToday && todayCell.level === 4, 'Today cell must be marked isToday and level 4')
   const sum7d = summarizeRange(norm, '7d', now)
   assert.equal(sum7d.totalTokens, 200_000)
   const peak = computePeakHoursWindow(norm.hourOfDay)

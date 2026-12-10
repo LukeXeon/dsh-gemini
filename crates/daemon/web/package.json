@@ -11,6 +11,8 @@
     "lint": "oxlint --deny-warnings src && tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "echarts": "^6.1.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

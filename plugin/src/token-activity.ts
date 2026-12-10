@@ -1,5 +1,6 @@
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import writeFileAtomic from 'write-file-atomic'
 import type {
   ContentBlock,
   RequestMessage,
@@ -12,8 +13,6 @@ import { estimateMessageTokens } from './tokenizer.js'
 export const TOKEN_LEDGER_SCHEMA_VERSION = 1
 const MAX_DAILY_BUCKETS = 400
 const MAX_HOURLY_BUCKETS = 96
-
-let tmpSeq = 0
 
 export interface DailyTokenBucket {
   turns: number
@@ -262,23 +261,15 @@ export function loadPersistedLedger(
 
 export function savePersistedLedger(filePath: string | undefined, ledger: PersistedTokenLedger): void {
   if (!filePath) return
-  let tmpPath: string | undefined
   try {
     mkdirSync(dirname(filePath), { recursive: true })
     pruneLedgerBuckets(ledger)
-    tmpSeq += 1
-    tmpPath = `${filePath}.tmp.${process.pid}.${tmpSeq}`
-    writeFileSync(tmpPath, JSON.stringify(ledger, null, 2), { encoding: 'utf8', mode: 0o600 })
-    try {
-      chmodSync(tmpPath, 0o600)
-    } catch {
-      // Ignore chmod errors on non-POSIX filesystems.
-    }
-    renameSync(tmpPath, filePath)
+    writeFileAtomic.sync(filePath, JSON.stringify(ledger, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
   } catch {
-    if (tmpPath) {
-      try { rmSync(tmpPath, { force: true }) } catch {}
-    }
+    // Best-effort ledger persistence; ignore transient disk errors.
   }
 }
 

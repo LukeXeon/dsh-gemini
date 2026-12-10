@@ -6,37 +6,21 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use core_foundation::base::TCFType;
-use core_foundation::string::CFString;
-use core_foundation_sys::string::CFStringRef;
-use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_foundation::NSString;
+use objc2::runtime::ProtocolObject;
+use objc2_core_foundation::CFString;
+use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString};
+use objc2_io_kit::{
+    kIOPMAssertionLevelOn, IOPMAssertionCreateWithName, IOPMAssertionID, IOPMAssertionRelease,
+};
 use parking_lot::Mutex;
 
-const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
-/// `NSActivityUserInitiatedAllowingIdleSystemSleep` — prevents App Nap and timer coalescing
-/// while still permitting idle system sleep when no IOKit assertion is held.
-const NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 = 0x00FF_FFFF;
+struct SendActivity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+unsafe impl Send for SendActivity {}
 
-#[link(name = "IOKit", kind = "framework")]
-extern "C" {
-    fn IOPMAssertionCreateWithName(
-        assertion_type: CFStringRef,
-        assertion_level: u32,
-        assertion_name: CFStringRef,
-        assertion_id: *mut u32,
-    ) -> i32;
-    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
-}
-
-struct SendObject(*mut AnyObject);
-unsafe impl Send for SendObject {}
-
-static APP_NAP_TOKEN: Mutex<Option<SendObject>> = Mutex::new(None);
+static APP_NAP_TOKEN: Mutex<Option<SendActivity>> = Mutex::new(None);
 static APP_NAP_DISABLED: AtomicBool = AtomicBool::new(false);
-static SLEEP_ASSERTION_ID: Mutex<Option<u32>> = Mutex::new(None);
+static SLEEP_ASSERTION_ID: Mutex<Option<IOPMAssertionID>> = Mutex::new(None);
 
 /// Disable macOS App Nap for this daemon process (idempotent).
 pub fn disable_app_nap() -> bool {
@@ -48,28 +32,17 @@ pub fn disable_app_nap() -> bool {
         APP_NAP_DISABLED.store(true, Ordering::Release);
         return true;
     }
-    let Some(cls) = AnyClass::get(c"NSProcessInfo") else {
-        return false;
-    };
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let info: Option<Retained<AnyObject>> = msg_send![cls, processInfo];
-        let Some(info) = info else {
-            return false;
-        };
+    objc2::rc::autoreleasepool(|_| {
+        let info = NSProcessInfo::processInfo();
         let reason = NSString::from_str("DSH Gemini daemon background MCP & AX bridge");
-        let token: Option<Retained<AnyObject>> = msg_send![
-            &*info,
-            beginActivityWithOptions: NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
-            reason: &*reason
-        ];
-        if let Some(tok) = token {
-            let raw = Retained::into_raw(tok);
-            *guard = Some(SendObject(raw));
-            APP_NAP_DISABLED.store(true, Ordering::Release);
-            log::debug!("disabled macOS App Nap via NSProcessInfo activity token");
-            return true;
-        }
-        false
+        let token = info.beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+            &reason,
+        );
+        *guard = Some(SendActivity(token));
+        APP_NAP_DISABLED.store(true, Ordering::Release);
+        log::debug!("disabled macOS App Nap via NSProcessInfo activity token");
+        true
     })
 }
 
@@ -82,16 +55,11 @@ pub fn set_active_sessions(count: usize) {
         if slot.is_some() {
             return;
         }
-        let ty = CFString::from_static_string("PreventUserIdleSystemSleep");
-        let name = CFString::from_static_string("DSH Gemini active session");
-        let mut id: u32 = 0;
+        let ty = CFString::from_static_str("PreventUserIdleSystemSleep");
+        let name = CFString::from_static_str("DSH Gemini active session");
+        let mut id: IOPMAssertionID = 0;
         let rc = unsafe {
-            IOPMAssertionCreateWithName(
-                ty.as_concrete_TypeRef(),
-                K_IOPM_ASSERTION_LEVEL_ON,
-                name.as_concrete_TypeRef(),
-                &mut id,
-            )
+            IOPMAssertionCreateWithName(Some(&ty), kIOPMAssertionLevelOn, Some(&name), &mut id)
         };
         if rc == 0 {
             *slot = Some(id);
@@ -100,7 +68,7 @@ pub fn set_active_sessions(count: usize) {
             log::warn!("IOPMAssertionCreateWithName failed (rc={rc})");
         }
     } else if let Some(id) = slot.take() {
-        let rc = unsafe { IOPMAssertionRelease(id) };
+        let rc = IOPMAssertionRelease(id);
         log::debug!("released IOKit PreventUserIdleSystemSleep assertion (id={id}, rc={rc})");
     }
 }
@@ -108,17 +76,10 @@ pub fn set_active_sessions(count: usize) {
 /// Release all held power assertions and App Nap activity tokens cleanly on daemon exit.
 pub fn release_all() {
     set_active_sessions(0);
-    if let Some(SendObject(raw)) = APP_NAP_TOKEN.lock().take() {
+    if let Some(SendActivity(tok)) = APP_NAP_TOKEN.lock().take() {
         APP_NAP_DISABLED.store(false, Ordering::Release);
-        if let Some(cls) = AnyClass::get(c"NSProcessInfo") {
-            unsafe {
-                let info: Option<Retained<AnyObject>> = msg_send![cls, processInfo];
-                let tok = Retained::from_raw(raw);
-                if let (Some(info), Some(tok)) = (info, tok) {
-                    let _: () = msg_send![&*info, endActivity: &*tok];
-                }
-            }
-        }
+        let info = NSProcessInfo::processInfo();
+        unsafe { info.endActivity(&tok) };
     }
 }
 
@@ -126,8 +87,11 @@ pub fn release_all() {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn iokit_sleep_assertion_acquires_and_releases_cleanly() {
+        let _guard = TEST_LOCK.lock();
         set_active_sessions(0);
         assert!(SLEEP_ASSERTION_ID.lock().is_none());
 
@@ -146,6 +110,7 @@ mod tests {
 
     #[test]
     fn app_nap_token_toggles_cleanly() {
+        let _guard = TEST_LOCK.lock();
         assert!(disable_app_nap());
         assert!(APP_NAP_DISABLED.load(Ordering::Acquire));
         release_all();

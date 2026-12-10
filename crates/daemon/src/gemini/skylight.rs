@@ -3,20 +3,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use accessibility_sys::AXUIElementRef;
-use core_foundation::array::CFArray;
-use core_foundation::base::{CFType, TCFType};
-use core_foundation::data::CFData;
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::number::CFNumber;
-use core_foundation::string::CFString;
-use core_foundation_sys::array::CFArrayRef;
-use core_foundation_sys::base::{CFRelease, CFTypeRef};
-use core_foundation_sys::data::CFDataRef;
+use objc2_application_services::AXUIElement;
+use objc2_core_foundation::{
+    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
+    CGMouseButton, CGWindowListCopyWindowInfo, CGWindowListOption,
+};
 use parking_lot::Mutex;
 
 #[repr(C)]
@@ -24,22 +23,6 @@ use parking_lot::Mutex;
 struct ProcessSerialNumber {
     high_long_of_psn: u32,
     low_long_of_psn: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct CGPoint {
-    x: f64,
-    y: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct CGRect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
 }
 
 /// Read-only WindowServer geometry & visibility snapshot for a layer-0 window.
@@ -52,9 +35,6 @@ pub struct WindowInfo {
     pub h: f64,
     pub ordered_in: bool,
 }
-
-type CGEventSourceRef = *mut c_void;
-type CGEventRef = *mut c_void;
 
 type SlsMainConnectionIdFn = unsafe extern "C" fn() -> i32;
 type GetProcessForPidFn = unsafe extern "C" fn(libc::pid_t, *mut ProcessSerialNumber) -> i32;
@@ -69,8 +49,8 @@ type SlsNotifyCallbackFn = unsafe extern "C" fn(u32, *mut c_void, usize, *mut c_
 type SlsRegisterConnectionNotifyProcFn =
     unsafe extern "C" fn(i32, SlsNotifyCallbackFn, u32, *mut c_void) -> i32;
 type SlsSetWindowBackgroundBlurRadiusFn = unsafe extern "C" fn(i32, u32, i32) -> i32;
-type AxUiElementGetWindowFn = unsafe extern "C" fn(AXUIElementRef, *mut u32) -> i32;
-type AxUiElementCreateWithRemoteTokenFn = unsafe extern "C" fn(CFDataRef) -> AXUIElementRef;
+type AxUiElementGetWindowFn = unsafe extern "C" fn(*const AXUIElement, *mut u32) -> i32;
+type AxUiElementCreateWithRemoteTokenFn = unsafe extern "C" fn(*const CFData) -> *mut AXUIElement;
 
 /// `kCPSUserGenerated` — instructs SkyLight to activate the target process/window as a
 /// user-initiated switch, bypassing macOS 14+ Cooperative Activation throttling from background
@@ -81,40 +61,8 @@ const K_CPS_USER_GENERATED: u32 = 0x200;
 pub const K_CGS_EVENT_SPACE_CHANGED: u32 = 1401;
 pub const K_CGS_EVENT_FRONTMOST_APP_CHANGED: u32 = 1508;
 
-/// `kCGWindowListOptionAll` — enumerate windows across all Spaces (including off-Space / virtual display).
-const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
-
-const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
-const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
-const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
-const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
-const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
-const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
-const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
-const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
-const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_VK_ANSI_V: u16 = 0x09;
 const K_VK_ESCAPE: u16 = 0x35;
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
-    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
-    fn CGEventCreateMouseEvent(
-        source: CGEventSourceRef,
-        mouse_type: u32,
-        mouse_cursor_position: CGPoint,
-        mouse_button: u32,
-    ) -> CGEventRef;
-    fn CGEventCreateKeyboardEvent(
-        source: CGEventSourceRef,
-        virtual_key: u16,
-        key_down: bool,
-    ) -> CGEventRef;
-    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
-    fn CGEventSetFlags(event: CGEventRef, flags: u64);
-    fn CGEventPostToPid(pid: libc::pid_t, event: CGEventRef);
-}
 
 struct PrivateSymbols {
     main_connection_id: Option<SlsMainConnectionIdFn>,
@@ -206,16 +154,22 @@ pub fn frontmost_pid() -> Option<i32> {
     Some(pid)
 }
 
-/// Resolve the `CGWindowID` backing an `AXUIElementRef` (typically an `AXWindow`).
+/// Resolve the `CGWindowID` backing an `AXUIElement` (typically an `AXWindow`).
 /// Returns `None` if `_AXUIElementGetWindow` is unavailable or the element has no window ID.
-pub fn ax_element_window_id(el: AXUIElementRef) -> Option<u32> {
-    if el.is_null() {
-        return None;
-    }
+pub fn ax_element_window_id(el: &AXUIElement) -> Option<u32> {
     let f = symbols().ax_ui_element_get_window?;
     let mut wid: u32 = 0;
-    let err = unsafe { f(el, &mut wid) };
+    let err = unsafe { f(std::ptr::from_ref(el), &mut wid) };
     (err == 0 && wid != 0).then_some(wid)
+}
+
+fn dict_lookup<'a>(d: &'a CFDictionary, k: &CFString) -> Option<&'a CFType> {
+    let raw = unsafe { d.value(std::ptr::from_ref(k).cast()) };
+    if raw.is_null() {
+        None
+    } else {
+        Some(unsafe { &*raw.cast::<CFType>() })
+    }
 }
 
 /// Read-only WindowServer inspection of all layer-0 windows owned by `pid` across all Spaces
@@ -225,49 +179,51 @@ pub fn process_layer0_windows(pid: i32) -> Vec<WindowInfo> {
     if pid <= 0 {
         return Vec::new();
     }
-    let raw = unsafe { CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ALL, 0) };
-    if raw.is_null() {
+    let Some(arr) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionAll, 0) else {
         return Vec::new();
-    }
-    let arr: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(raw) };
+    };
     let syms = symbols();
     let cid = syms.main_connection_id.map(|f| unsafe { f() }).unwrap_or(0);
 
-    let k_owner_pid = CFString::from_static_string("kCGWindowOwnerPID");
-    let k_layer = CFString::from_static_string("kCGWindowLayer");
-    let k_number = CFString::from_static_string("kCGWindowNumber");
-    let k_bounds = CFString::from_static_string("kCGWindowBounds");
-    let k_is_onscreen = CFString::from_static_string("kCGWindowIsOnscreen");
-    let k_x = CFString::from_static_string("X");
-    let k_y = CFString::from_static_string("Y");
-    let k_w = CFString::from_static_string("Width");
-    let k_h = CFString::from_static_string("Height");
+    let k_owner_pid = CFString::from_static_str("kCGWindowOwnerPID");
+    let k_layer = CFString::from_static_str("kCGWindowLayer");
+    let k_number = CFString::from_static_str("kCGWindowNumber");
+    let k_bounds = CFString::from_static_str("kCGWindowBounds");
+    let k_is_onscreen = CFString::from_static_str("kCGWindowIsOnscreen");
+    let k_x = CFString::from_static_str("X");
+    let k_y = CFString::from_static_str("Y");
+    let k_w = CFString::from_static_str("Width");
+    let k_h = CFString::from_static_str("Height");
 
-    let dict_i64 = |d: &CFDictionary<CFString, CFType>, k: &CFString| -> Option<i64> {
-        d.find(k)
-            .and_then(|v| v.downcast::<CFNumber>())
-            .and_then(|n| n.to_i64())
+    let dict_i64 = |d: &CFDictionary, k: &CFString| -> Option<i64> {
+        dict_lookup(d, k)
+            .and_then(|v| v.downcast_ref::<CFNumber>())
+            .and_then(|n| n.as_i64())
     };
-    let dict_f64 = |d: &CFDictionary<CFString, CFType>, k: &CFString| -> Option<f64> {
-        d.find(k)
-            .and_then(|v| v.downcast::<CFNumber>())
-            .and_then(|n| n.to_f64())
+    let dict_f64 = |d: &CFDictionary, k: &CFString| -> Option<f64> {
+        dict_lookup(d, k)
+            .and_then(|v| v.downcast_ref::<CFNumber>())
+            .and_then(|n| n.as_f64())
     };
 
     let mut out = Vec::new();
-    for item in arr.iter() {
-        let Some(dict) = item.downcast::<CFDictionary>() else {
+    let count = arr.count();
+    for idx in 0..count {
+        let raw_item = unsafe { arr.value_at_index(idx) };
+        if raw_item.is_null() {
+            continue;
+        }
+        let item = unsafe { &*raw_item.cast::<CFType>() };
+        let Some(dict) = item.downcast_ref::<CFDictionary>() else {
             continue;
         };
-        let dict: CFDictionary<CFString, CFType> =
-            unsafe { CFDictionary::wrap_under_get_rule(dict.as_concrete_TypeRef()) };
-        if dict_i64(&dict, &k_owner_pid) != Some(pid as i64) {
+        if dict_i64(dict, &k_owner_pid) != Some(pid as i64) {
             continue;
         }
-        if dict_i64(&dict, &k_layer) != Some(0) {
+        if dict_i64(dict, &k_layer) != Some(0) {
             continue;
         }
-        let Some(wid_i64) = dict_i64(&dict, &k_number) else {
+        let Some(wid_i64) = dict_i64(dict, &k_number) else {
             continue;
         };
         if wid_i64 <= 0 || wid_i64 > u32::MAX as i64 {
@@ -276,30 +232,26 @@ pub fn process_layer0_windows(pid: i32) -> Vec<WindowInfo> {
         let wid = wid_i64 as u32;
 
         // Prefer live SkyLight bounds & ordered-in state; fall back to CGWindowList dictionary.
-        let mut rect = CGRect::default();
+        let mut rect = CGRect::ZERO;
         let got_sls_bounds = cid != 0
             && syms
                 .get_window_bounds
                 .map(|f| unsafe { f(cid, wid, &mut rect) == 0 })
                 .unwrap_or(false);
         if !got_sls_bounds {
-            if let Some(b_raw) = dict
-                .find(&k_bounds)
-                .and_then(|v| v.downcast::<CFDictionary>())
+            if let Some(bd) =
+                dict_lookup(dict, &k_bounds).and_then(|v| v.downcast_ref::<CFDictionary>())
             {
-                let bd: CFDictionary<CFString, CFType> =
-                    unsafe { CFDictionary::wrap_under_get_rule(b_raw.as_concrete_TypeRef()) };
-                rect.x = dict_f64(&bd, &k_x).unwrap_or(0.0);
-                rect.y = dict_f64(&bd, &k_y).unwrap_or(0.0);
-                rect.w = dict_f64(&bd, &k_w).unwrap_or(0.0);
-                rect.h = dict_f64(&bd, &k_h).unwrap_or(0.0);
+                rect.origin.x = dict_f64(bd, &k_x).unwrap_or(0.0);
+                rect.origin.y = dict_f64(bd, &k_y).unwrap_or(0.0);
+                rect.size.width = dict_f64(bd, &k_w).unwrap_or(0.0);
+                rect.size.height = dict_f64(bd, &k_h).unwrap_or(0.0);
             }
         }
 
-        let mut ordered_in = dict
-            .find(&k_is_onscreen)
-            .and_then(|v| v.downcast::<core_foundation::boolean::CFBoolean>())
-            .map(bool::from)
+        let mut ordered_in = dict_lookup(dict, &k_is_onscreen)
+            .and_then(|v| v.downcast_ref::<CFBoolean>())
+            .map(|b| b.value())
             .unwrap_or(false);
         if cid != 0 {
             if let Some(is_ordered) = syms.window_is_ordered_in {
@@ -312,10 +264,10 @@ pub fn process_layer0_windows(pid: i32) -> Vec<WindowInfo> {
 
         out.push(WindowInfo {
             wid,
-            x: rect.x,
-            y: rect.y,
-            w: rect.w,
-            h: rect.h,
+            x: rect.origin.x,
+            y: rect.origin.y,
+            w: rect.size.width,
+            h: rect.size.height,
             ordered_in,
         });
     }
@@ -339,11 +291,9 @@ fn remote_cache() -> &'static Mutex<HashMap<i32, Vec<u64>>> {
     REMOTE_ELEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Cross-Space fallback for `AXWindows`: discovers owned `AXUIElementRef`s for layer-0 windows
+/// Cross-Space fallback for `AXWindows`: discovers owned `AXUIElement`s for layer-0 windows
 /// of `pid` even when those windows reside on another Space or full-screen desktop.
-///
-/// Caller owns every returned `AXUIElementRef` (must wrap with `El::from_owned` or `CFRelease`).
-pub fn discover_remote_ax_windows(pid: i32) -> Vec<AXUIElementRef> {
+pub fn discover_remote_ax_windows(pid: i32) -> Vec<CFRetained<AXUIElement>> {
     if pid <= 0 {
         return Vec::new();
     }
@@ -366,26 +316,25 @@ pub fn discover_remote_ax_windows(pid: i32) -> Vec<AXUIElementRef> {
     }
 
     let mut found_wids: HashSet<u32> = HashSet::with_capacity(target_wids.len());
-    let mut found_els: Vec<AXUIElementRef> = Vec::with_capacity(target_wids.len());
+    let mut found_els: Vec<CFRetained<AXUIElement>> = Vec::with_capacity(target_wids.len());
     let mut found_elem_ids: Vec<u64> = Vec::with_capacity(target_wids.len());
 
     let try_elem = |elem_id: u64,
                     found_wids: &mut HashSet<u32>,
-                    found_els: &mut Vec<AXUIElementRef>,
+                    found_els: &mut Vec<CFRetained<AXUIElement>>,
                     found_elem_ids: &mut Vec<u64>| {
         let token = build_remote_ax_token(pid, elem_id);
-        let data = CFData::from_buffer(&token);
-        let el = unsafe { create_remote(data.as_concrete_TypeRef()) };
-        if el.is_null() {
+        let data = CFData::from_bytes(&token);
+        let raw_el = unsafe { create_remote(std::ptr::from_ref(&*data)) };
+        let Some(nn) = NonNull::new(raw_el) else {
             return;
-        }
+        };
+        let el = unsafe { CFRetained::from_raw(nn) };
         let mut wid: u32 = 0;
-        let err = unsafe { get_wid(el, &mut wid) };
+        let err = unsafe { get_wid(std::ptr::from_ref(&*el), &mut wid) };
         if err == 0 && wid != 0 && target_wids.contains(&wid) && found_wids.insert(wid) {
             found_els.push(el);
             found_elem_ids.push(elem_id);
-        } else {
-            unsafe { CFRelease(el as CFTypeRef) };
         }
     };
 
@@ -581,49 +530,30 @@ pub fn post_mouse_click_to_pid(
     }
     let (down_ty, up_ty, btn) = if right_button {
         (
-            K_CG_EVENT_RIGHT_MOUSE_DOWN,
-            K_CG_EVENT_RIGHT_MOUSE_UP,
-            K_CG_MOUSE_BUTTON_RIGHT,
+            CGEventType::RightMouseDown,
+            CGEventType::RightMouseUp,
+            CGMouseButton::Right,
         )
     } else {
         (
-            K_CG_EVENT_LEFT_MOUSE_DOWN,
-            K_CG_EVENT_LEFT_MOUSE_UP,
-            K_CG_MOUSE_BUTTON_LEFT,
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
+            CGMouseButton::Left,
         )
     };
-    let pt = CGPoint {
-        x: global_x,
-        y: global_y,
+    let pt = CGPoint::new(global_x, global_y);
+    let source = CGEventSource::new(CGEventSourceStateID::Private);
+    let Some(down) = CGEvent::new_mouse_event(source.as_deref(), down_ty, pt, btn) else {
+        return Err("创建 CGEvent 鼠标事件失败".into());
     };
-
-    unsafe {
-        let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
-        let down = CGEventCreateMouseEvent(source, down_ty, pt, btn);
-        let up = CGEventCreateMouseEvent(source, up_ty, pt, btn);
-        if down.is_null() || up.is_null() {
-            if !down.is_null() {
-                CFRelease(down as CFTypeRef);
-            }
-            if !up.is_null() {
-                CFRelease(up as CFTypeRef);
-            }
-            if !source.is_null() {
-                CFRelease(source as CFTypeRef);
-            }
-            return Err("创建 CGEvent 鼠标事件失败".into());
-        }
-        CGEventSetIntegerValueField(down, K_CG_MOUSE_EVENT_CLICK_STATE, 1);
-        CGEventSetIntegerValueField(up, K_CG_MOUSE_EVENT_CLICK_STATE, 1);
-        CGEventPostToPid(pid, down);
-        std::thread::sleep(Duration::from_millis(18));
-        CGEventPostToPid(pid, up);
-        CFRelease(down as CFTypeRef);
-        CFRelease(up as CFTypeRef);
-        if !source.is_null() {
-            CFRelease(source as CFTypeRef);
-        }
-    }
+    let Some(up) = CGEvent::new_mouse_event(source.as_deref(), up_ty, pt, btn) else {
+        return Err("创建 CGEvent 鼠标事件失败".into());
+    };
+    CGEvent::set_integer_value_field(Some(&down), CGEventField::MouseEventClickState, 1);
+    CGEvent::set_integer_value_field(Some(&up), CGEventField::MouseEventClickState, 1);
+    CGEvent::post_to_pid(pid, Some(&down));
+    std::thread::sleep(Duration::from_millis(18));
+    CGEvent::post_to_pid(pid, Some(&up));
     Ok(())
 }
 
@@ -633,33 +563,18 @@ pub fn post_cmd_v_to_pid(pid: i32) -> Result<(), String> {
     if pid <= 0 {
         return Err("无效的目标进程 PID".into());
     }
-    unsafe {
-        let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
-        let down = CGEventCreateKeyboardEvent(source, K_VK_ANSI_V, true);
-        let up = CGEventCreateKeyboardEvent(source, K_VK_ANSI_V, false);
-        if down.is_null() || up.is_null() {
-            if !down.is_null() {
-                CFRelease(down as CFTypeRef);
-            }
-            if !up.is_null() {
-                CFRelease(up as CFTypeRef);
-            }
-            if !source.is_null() {
-                CFRelease(source as CFTypeRef);
-            }
-            return Err("创建 CGEvent 键盘事件失败".into());
-        }
-        CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
-        CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
-        CGEventPostToPid(pid, down);
-        std::thread::sleep(Duration::from_millis(12));
-        CGEventPostToPid(pid, up);
-        CFRelease(down as CFTypeRef);
-        CFRelease(up as CFTypeRef);
-        if !source.is_null() {
-            CFRelease(source as CFTypeRef);
-        }
-    }
+    let source = CGEventSource::new(CGEventSourceStateID::Private);
+    let Some(down) = CGEvent::new_keyboard_event(source.as_deref(), K_VK_ANSI_V, true) else {
+        return Err("创建 CGEvent 键盘事件失败".into());
+    };
+    let Some(up) = CGEvent::new_keyboard_event(source.as_deref(), K_VK_ANSI_V, false) else {
+        return Err("创建 CGEvent 键盘事件失败".into());
+    };
+    CGEvent::set_flags(Some(&down), CGEventFlags::MaskCommand);
+    CGEvent::set_flags(Some(&up), CGEventFlags::MaskCommand);
+    CGEvent::post_to_pid(pid, Some(&down));
+    std::thread::sleep(Duration::from_millis(12));
+    CGEvent::post_to_pid(pid, Some(&up));
     Ok(())
 }
 
@@ -669,31 +584,16 @@ pub fn post_escape_to_pid(pid: i32) -> Result<(), String> {
     if pid <= 0 {
         return Err("无效的目标进程 PID".into());
     }
-    unsafe {
-        let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
-        let down = CGEventCreateKeyboardEvent(source, K_VK_ESCAPE, true);
-        let up = CGEventCreateKeyboardEvent(source, K_VK_ESCAPE, false);
-        if down.is_null() || up.is_null() {
-            if !down.is_null() {
-                CFRelease(down as CFTypeRef);
-            }
-            if !up.is_null() {
-                CFRelease(up as CFTypeRef);
-            }
-            if !source.is_null() {
-                CFRelease(source as CFTypeRef);
-            }
-            return Err("创建 CGEvent Escape 事件失败".into());
-        }
-        CGEventPostToPid(pid, down);
-        std::thread::sleep(Duration::from_millis(8));
-        CGEventPostToPid(pid, up);
-        CFRelease(down as CFTypeRef);
-        CFRelease(up as CFTypeRef);
-        if !source.is_null() {
-            CFRelease(source as CFTypeRef);
-        }
-    }
+    let source = CGEventSource::new(CGEventSourceStateID::Private);
+    let Some(down) = CGEvent::new_keyboard_event(source.as_deref(), K_VK_ESCAPE, true) else {
+        return Err("创建 CGEvent Escape 事件失败".into());
+    };
+    let Some(up) = CGEvent::new_keyboard_event(source.as_deref(), K_VK_ESCAPE, false) else {
+        return Err("创建 CGEvent Escape 事件失败".into());
+    };
+    CGEvent::post_to_pid(pid, Some(&down));
+    std::thread::sleep(Duration::from_millis(8));
+    CGEvent::post_to_pid(pid, Some(&up));
     Ok(())
 }
 

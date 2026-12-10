@@ -1,113 +1,65 @@
 //! Thin safe wrapper over the macOS Accessibility API (AXUIElement).
 
 use std::ffi::c_void;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use objc2_application_services::{
+    kAXTrustedCheckOptionPrompt, AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted,
+    AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
+};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize, Type,
+};
 
 const DEFAULT_AX_TIMEOUT_SECS: f32 = 1.5;
 const DEFAULT_TREE_DEADLINE: Duration = Duration::from_millis(3500);
 
 static LAST_API_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Returns true if a recent AX IPC call returned `kAXErrorAPIDisabled` (-25211),
+/// Returns true if a recent AX IPC call returned `AXError::APIDisabled` (-25211),
 /// indicating Accessibility permission was revoked or the Accessibility server is unavailable.
 pub fn was_api_disabled() -> bool {
     LAST_API_DISABLED.load(Ordering::Acquire)
 }
 
-/// Only `kAXErrorCannotComplete` (-25204) is a transient IPC / layout-in-progress error worth
-/// retrying. Missing attributes (`kAXErrorAttributeUnsupported` / `kAXErrorNoValue`) must NOT
-/// be retried.
+/// Only `AXError::CannotComplete` (-25204) is a transient IPC / layout-in-progress error worth
+/// retrying. Missing attributes (`AttributeUnsupported` / `NoValue`) must NOT be retried.
 pub fn is_transient_ax_error(err: AXError) -> bool {
-    err == kAXErrorCannotComplete
+    err == AXError::CannotComplete
 }
 
 pub fn is_api_disabled_error(err: AXError) -> bool {
-    err == kAXErrorAPIDisabled
+    err == AXError::APIDisabled
 }
 
 #[inline]
 fn record_ax_error(err: AXError) {
-    if err == kAXErrorSuccess {
+    if err == AXError::Success {
         LAST_API_DISABLED.store(false, Ordering::Release);
     } else if is_api_disabled_error(err) {
         LAST_API_DISABLED.store(true, Ordering::Release);
     }
 }
 
-use accessibility_sys::*;
-use core_foundation::array::{CFArray, CFArrayRef};
-use core_foundation::base::{CFGetTypeID, CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
-use core_foundation::boolean::CFBoolean;
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::number::CFNumber;
-use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopRef};
-use core_foundation::string::CFString;
+#[derive(Clone, PartialEq, Eq)]
+pub struct El(CFRetained<AXUIElement>);
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct CGPoint {
-    x: f64,
-    y: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct CGSize {
-    w: f64,
-    h: f64,
-}
-
-pub struct El(AXUIElementRef);
-
-// AXUIElementRef is a CFType; retain/release are thread-safe. The daemon only uses elements on
+// AXUIElement is a CFType; retain/release are thread-safe. The daemon only uses elements on
 // the driver thread, but the type must be movable into it.
 unsafe impl Send for El {}
 
-impl Drop for El {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CFRelease(self.0 as CFTypeRef) }
-        }
-    }
-}
-
-impl Clone for El {
-    fn clone(&self) -> Self {
-        if !self.0.is_null() {
-            unsafe { CFRetain(self.0 as CFTypeRef) };
-        }
-        El(self.0)
-    }
-}
-
-impl PartialEq for El {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-            || (!self.0.is_null()
-                && !other.0.is_null()
-                && unsafe {
-                    core_foundation_sys::base::CFEqual(
-                        self.0 as core_foundation_sys::base::CFTypeRef,
-                        other.0 as core_foundation_sys::base::CFTypeRef,
-                    ) != 0
-                })
-    }
-}
-
-impl Eq for El {}
-
 impl std::fmt::Debug for El {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "El({:p})", self.0)
+        write!(f, "El({:p})", std::ptr::from_ref(&*self.0))
     }
 }
 
 impl El {
     pub fn window_id(&self) -> Option<u32> {
-        super::skylight::ax_element_window_id(self.0)
+        super::skylight::ax_element_window_id(&self.0)
     }
 }
 
@@ -181,39 +133,30 @@ impl Tree {
     }
 }
 
-fn cfstr(s: &str) -> CFString {
-    CFString::new(s)
+fn cfstr(s: &str) -> CFRetained<CFString> {
+    CFString::from_str(s)
 }
 
 fn cf_to_string(v: &CFType) -> Option<String> {
-    if let Some(s) = v.downcast::<CFString>() {
+    if let Some(s) = v.downcast_ref::<CFString>() {
         return Some(s.to_string());
     }
-    if let Some(n) = v.downcast::<CFNumber>() {
-        if let Some(i) = n.to_i64() {
+    if let Some(n) = v.downcast_ref::<CFNumber>() {
+        if let Some(i) = n.as_i64() {
             return Some(i.to_string());
         }
-        return n.to_f64().map(|f| f.to_string());
+        return n.as_f64().map(|f| f.to_string());
     }
-    if let Some(b) = v.downcast::<CFBoolean>() {
-        return Some(if bool::from(b) {
-            "1".into()
-        } else {
-            "0".into()
-        });
+    if let Some(b) = v.downcast_ref::<CFBoolean>() {
+        return Some(if b.value() { "1".into() } else { "0".into() });
     }
     None
 }
 
-fn is_ax_element(r: CFTypeRef) -> bool {
-    unsafe { CFGetTypeID(r) == AXUIElementGetTypeID() }
-}
-
-fn is_ax_error_value(r: CFTypeRef) -> bool {
-    unsafe {
-        CFGetTypeID(r) == AXValueGetTypeID()
-            && AXValueGetType(r as AXValueRef) == kAXValueTypeAXError
-    }
+fn is_ax_error_value(v: &CFType) -> bool {
+    v.downcast_ref::<AXValue>()
+        .map(|val| unsafe { val.r#type() == AXValueType::AXError })
+        .unwrap_or(false)
 }
 
 pub fn is_trusted() -> bool {
@@ -227,26 +170,19 @@ pub fn system_focused_pid() -> Option<i32> {
         return None;
     }
     unsafe {
-        let sys = AXUIElementCreateSystemWide();
-        if sys.is_null() {
-            return None;
-        }
-        AXUIElementSetMessagingTimeout(sys, 0.25);
+        let sys = AXUIElement::new_system_wide();
+        sys.set_messaging_timeout(0.25);
         let attr = cfstr("AXFocusedApplication");
-        let mut app_ref: CFTypeRef = ptr::null();
-        let err = AXUIElementCopyAttributeValue(sys, attr.as_concrete_TypeRef(), &mut app_ref);
-        CFRelease(sys as CFTypeRef);
-        if err != kAXErrorSuccess || app_ref.is_null() {
+        let mut raw: *const CFType = ptr::null();
+        let err = sys.copy_attribute_value(&attr, NonNull::from(&mut raw));
+        if err != AXError::Success {
             return None;
         }
+        let app_val = CFRetained::from_raw(NonNull::new(raw as *mut CFType)?);
+        let app_el = app_val.downcast_ref::<AXUIElement>()?;
         let mut pid: libc::pid_t = 0;
-        let pid_err = if is_ax_element(app_ref) {
-            AXUIElementGetPid(app_ref as AXUIElementRef, &mut pid)
-        } else {
-            kAXErrorFailure
-        };
-        CFRelease(app_ref);
-        (pid_err == kAXErrorSuccess && pid > 0).then_some(pid)
+        let pid_err = app_el.pid(NonNull::from(&mut pid));
+        (pid_err == AXError::Success && pid > 0).then_some(pid)
     }
 }
 
@@ -258,48 +194,34 @@ pub fn system_focused_target() -> Option<(i32, Option<u32>)> {
         return None;
     }
     unsafe {
-        let sys = AXUIElementCreateSystemWide();
-        if sys.is_null() {
-            return None;
-        }
-        AXUIElementSetMessagingTimeout(sys, 0.25);
+        let sys = AXUIElement::new_system_wide();
+        sys.set_messaging_timeout(0.25);
         let attr = cfstr("AXFocusedApplication");
-        let mut app_ref: CFTypeRef = ptr::null();
-        let err = AXUIElementCopyAttributeValue(sys, attr.as_concrete_TypeRef(), &mut app_ref);
-        CFRelease(sys as CFTypeRef);
-        if err != kAXErrorSuccess || app_ref.is_null() {
+        let mut raw: *const CFType = ptr::null();
+        if sys.copy_attribute_value(&attr, NonNull::from(&mut raw)) != AXError::Success {
             return None;
         }
-        if !is_ax_element(app_ref) {
-            CFRelease(app_ref);
-            return None;
-        }
-        let app_el = app_ref as AXUIElementRef;
+        let app_val = CFRetained::from_raw(NonNull::new(raw as *mut CFType)?);
+        let app_el = app_val.downcast_ref::<AXUIElement>()?;
         let mut pid: libc::pid_t = 0;
-        let pid_err = AXUIElementGetPid(app_el, &mut pid);
-        if pid_err != kAXErrorSuccess || pid <= 0 {
-            CFRelease(app_ref);
+        if app_el.pid(NonNull::from(&mut pid)) != AXError::Success || pid <= 0 {
             return None;
         }
-        AXUIElementSetMessagingTimeout(app_el, 0.2);
+        app_el.set_messaging_timeout(0.2);
         let win_attr = cfstr("AXFocusedWindow");
-        let mut win_ref: CFTypeRef = ptr::null();
-        let wid =
-            if AXUIElementCopyAttributeValue(app_el, win_attr.as_concrete_TypeRef(), &mut win_ref)
-                == kAXErrorSuccess
-                && !win_ref.is_null()
-            {
-                let w = if is_ax_element(win_ref) {
-                    super::skylight::ax_element_window_id(win_ref as AXUIElementRef)
-                } else {
-                    None
-                };
-                CFRelease(win_ref);
-                w
-            } else {
-                None
-            };
-        CFRelease(app_ref);
+        let mut win_raw: *const CFType = ptr::null();
+        let wid = if app_el.copy_attribute_value(&win_attr, NonNull::from(&mut win_raw))
+            == AXError::Success
+        {
+            NonNull::new(win_raw as *mut CFType).and_then(|nn| {
+                let win_val = CFRetained::from_raw(nn);
+                win_val
+                    .downcast_ref::<AXUIElement>()
+                    .and_then(super::skylight::ax_element_window_id)
+            })
+        } else {
+            None
+        };
         Some((pid, wid))
     }
 }
@@ -310,84 +232,60 @@ pub fn focused_window_id(pid: i32) -> Option<u32> {
         return None;
     }
     unsafe {
-        let app_el = AXUIElementCreateApplication(pid);
-        if app_el.is_null() {
+        let app_el = AXUIElement::new_application(pid);
+        app_el.set_messaging_timeout(0.15);
+        let win_attr = cfstr("AXFocusedWindow");
+        let mut win_raw: *const CFType = ptr::null();
+        if app_el.copy_attribute_value(&win_attr, NonNull::from(&mut win_raw)) != AXError::Success {
             return None;
         }
-        AXUIElementSetMessagingTimeout(app_el, 0.15);
-        let win_attr = cfstr("AXFocusedWindow");
-        let mut win_ref: CFTypeRef = ptr::null();
-        let wid =
-            if AXUIElementCopyAttributeValue(app_el, win_attr.as_concrete_TypeRef(), &mut win_ref)
-                == kAXErrorSuccess
-                && !win_ref.is_null()
-            {
-                let w = if is_ax_element(win_ref) {
-                    super::skylight::ax_element_window_id(win_ref as AXUIElementRef)
-                } else {
-                    None
-                };
-                CFRelease(win_ref);
-                w
-            } else {
-                None
-            };
-        CFRelease(app_el as CFTypeRef);
-        wid
+        let win_val = CFRetained::from_raw(NonNull::new(win_raw as *mut CFType)?);
+        win_val
+            .downcast_ref::<AXUIElement>()
+            .and_then(super::skylight::ax_element_window_id)
     }
 }
 
 /// Ask macOS to show the Accessibility permission prompt for this process.
 pub fn prompt_trust() -> bool {
     unsafe {
-        let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
-        let dict = CFDictionary::from_CFType_pairs(&[(
-            key.as_CFType(),
-            CFBoolean::true_value().as_CFType(),
-        )]);
-        AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef() as _)
+        let key = kAXTrustedCheckOptionPrompt;
+        let val = CFBoolean::new(true);
+        let dict = CFDictionary::from_slices(&[key], &[val]);
+        AXIsProcessTrustedWithOptions(Some(dict.as_opaque()))
     }
 }
 
 impl El {
     pub fn app(pid: i32) -> El {
-        let e = unsafe { AXUIElementCreateApplication(pid) };
-        if !e.is_null() {
-            unsafe { AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS) };
-        }
+        let e = unsafe { AXUIElement::new_application(pid) };
+        unsafe { e.set_messaging_timeout(DEFAULT_AX_TIMEOUT_SECS) };
         El(e)
     }
 
     /// Per-element IPC timeout (seconds). Short timeouts are needed for actions such as
     /// AXShowMenu that block until the menu closes.
     pub fn set_timeout(&self, secs: f32) {
-        if !self.0.is_null() {
-            unsafe { AXUIElementSetMessagingTimeout(self.0, secs) };
-        }
+        unsafe { self.0.set_messaging_timeout(secs) };
     }
 
-    /// Wrap a +0 reference by retaining it and clamping its IPC timeout so child nodes never
+    /// Wrap an owned `CFRetained<AXUIElement>` and clamp its IPC timeout so child nodes never
     /// fall back to macOS's 6-second default timeout and freeze the driver thread.
-    unsafe fn retain_from(r: CFTypeRef) -> El {
-        if !r.is_null() {
-            CFRetain(r);
-        }
-        let e = r as AXUIElementRef;
-        if !e.is_null() {
-            AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS);
-        }
+    fn from_retained(e: CFRetained<AXUIElement>) -> El {
+        unsafe { e.set_messaging_timeout(DEFAULT_AX_TIMEOUT_SECS) };
         El(e)
     }
 
-    fn copy_attr_with_retry(&self, name: &str, max_retries: usize) -> Option<CFType> {
+    fn copy_attr_with_retry(&self, name: &str, max_retries: usize) -> Option<CFRetained<CFType>> {
         let n = cfstr(name);
         for attempt in 0..=max_retries {
-            let mut v: CFTypeRef = ptr::null();
-            let err =
-                unsafe { AXUIElementCopyAttributeValue(self.0, n.as_concrete_TypeRef(), &mut v) };
+            let mut v: *const CFType = ptr::null();
+            let err = unsafe { self.0.copy_attribute_value(&n, NonNull::from(&mut v)) };
             record_ax_error(err);
-            if err == kAXErrorSuccess && !v.is_null() {
-                return Some(unsafe { CFType::wrap_under_create_rule(v) });
+            if err == AXError::Success {
+                if let Some(nn) = NonNull::new(v as *mut CFType) {
+                    return Some(unsafe { CFRetained::from_raw(nn) });
+                }
             }
             if is_transient_ax_error(err) && attempt < max_retries {
                 std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
@@ -398,7 +296,7 @@ impl El {
         None
     }
 
-    fn copy_attr(&self, name: &str) -> Option<CFType> {
+    fn copy_attr(&self, name: &str) -> Option<CFRetained<CFType>> {
         self.copy_attr_with_retry(name, 0)
     }
 
@@ -408,64 +306,39 @@ impl El {
 
     pub fn bool_attr(&self, name: &str) -> Option<bool> {
         self.copy_attr(name)
-            .and_then(|v| v.downcast::<CFBoolean>().map(bool::from))
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.value()))
     }
 
     pub fn num_attr(&self, name: &str) -> Option<f64> {
         self.copy_attr(name)
-            .and_then(|v| v.downcast::<CFNumber>().and_then(|n| n.to_f64()))
+            .and_then(|v| v.downcast_ref::<CFNumber>().and_then(|n| n.as_f64()))
     }
 
     pub fn point_attr(&self, name: &str) -> Option<(f64, f64)> {
         let v = self.copy_attr(name)?;
-        let r = v.as_CFTypeRef();
-        if unsafe { CFGetTypeID(r) != AXValueGetTypeID() } {
-            return None;
-        }
-        let mut pt = CGPoint { x: 0.0, y: 0.0 };
+        let val = v.downcast_ref::<AXValue>()?;
+        let mut pt = CGPoint::ZERO;
         let ok = unsafe {
-            AXValueGetValue(
-                r as AXValueRef,
-                kAXValueTypeCGPoint,
-                &mut pt as *mut CGPoint as *mut c_void,
+            val.value(
+                AXValueType::CGPoint,
+                NonNull::from(&mut pt).cast::<c_void>(),
             )
         };
-        if ok {
-            Some((pt.x, pt.y))
-        } else {
-            None
-        }
+        ok.then_some((pt.x, pt.y))
     }
 
     pub fn size_attr(&self, name: &str) -> Option<(f64, f64)> {
         let v = self.copy_attr(name)?;
-        let r = v.as_CFTypeRef();
-        if unsafe { CFGetTypeID(r) != AXValueGetTypeID() } {
-            return None;
-        }
-        let mut sz = CGSize { w: 0.0, h: 0.0 };
-        let ok = unsafe {
-            AXValueGetValue(
-                r as AXValueRef,
-                kAXValueTypeCGSize,
-                &mut sz as *mut CGSize as *mut c_void,
-            )
-        };
-        if ok {
-            Some((sz.w, sz.h))
-        } else {
-            None
-        }
+        let val = v.downcast_ref::<AXValue>()?;
+        let mut sz = CGSize::ZERO;
+        let ok = unsafe { val.value(AXValueType::CGSize, NonNull::from(&mut sz).cast::<c_void>()) };
+        ok.then_some((sz.width, sz.height))
     }
 
     pub fn el_attr(&self, name: &str) -> Option<El> {
         let v = self.copy_attr(name)?;
-        let r = v.as_CFTypeRef();
-        if is_ax_element(r) {
-            Some(unsafe { El::retain_from(r) })
-        } else {
-            None
-        }
+        let ax_el = v.downcast::<AXUIElement>().ok()?;
+        Some(El::from_retained(ax_el))
     }
 
     pub fn els_attr(&self, name: &str) -> Vec<El> {
@@ -479,14 +352,6 @@ impl El {
         self.els_attr("AXChildren")
     }
 
-    /// Wrap an already-owned (+1) `AXUIElementRef`, clamping its IPC timeout.
-    unsafe fn from_owned(e: AXUIElementRef) -> El {
-        if !e.is_null() {
-            AXUIElementSetMessagingTimeout(e, DEFAULT_AX_TIMEOUT_SECS);
-        }
-        El(e)
-    }
-
     pub fn windows(&self) -> Vec<El> {
         if let Some(v) = self.copy_attr_with_retry("AXWindows", 2) {
             let wins = els_from_array(&v);
@@ -497,13 +362,10 @@ impl El {
         // Cross-Space / full-screen fallback: macOS's `AXWindows` only returns windows on the
         // currently active Space. Recover off-Space windows via `_AXUIElementCreateWithRemoteToken`.
         let mut pid: libc::pid_t = 0;
-        if unsafe { AXUIElementGetPid(self.0, &mut pid) } == kAXErrorSuccess && pid > 0 {
+        if unsafe { self.0.pid(NonNull::from(&mut pid)) } == AXError::Success && pid > 0 {
             let remote = super::skylight::discover_remote_ax_windows(pid);
             if !remote.is_empty() {
-                return remote
-                    .into_iter()
-                    .map(|raw| unsafe { El::from_owned(raw) })
-                    .collect();
+                return remote.into_iter().map(El::from_retained).collect();
             }
         }
         vec![]
@@ -515,21 +377,25 @@ impl El {
 
     /// Fetch the common attributes plus children in one call.
     pub fn fetch(&self) -> (Node, Vec<El>) {
-        let names: Vec<CFString> = BATCH.iter().map(|s| cfstr(s)).collect();
-        let arr = CFArray::from_CFTypes(&names);
-        let mut out: CFArrayRef = ptr::null();
+        let names: Vec<CFRetained<CFString>> = BATCH.iter().map(|s| cfstr(s)).collect();
+        let name_refs: Vec<&CFString> = names.iter().map(|s| &**s).collect();
+        let arr = CFArray::from_objects(&name_refs);
+        let mut out: *const CFArray = ptr::null();
         let mut err = unsafe {
-            AXUIElementCopyMultipleAttributeValues(self.0, arr.as_concrete_TypeRef(), 0, &mut out)
+            self.0.copy_multiple_attribute_values(
+                arr.as_opaque(),
+                AXCopyMultipleAttributeOptions(0),
+                NonNull::from(&mut out),
+            )
         };
         if is_transient_ax_error(err) {
             std::thread::sleep(Duration::from_millis(40));
             out = ptr::null();
             err = unsafe {
-                AXUIElementCopyMultipleAttributeValues(
-                    self.0,
-                    arr.as_concrete_TypeRef(),
-                    0,
-                    &mut out,
+                self.0.copy_multiple_attribute_values(
+                    arr.as_opaque(),
+                    AXCopyMultipleAttributeOptions(0),
+                    NonNull::from(&mut out),
                 )
             };
         }
@@ -539,25 +405,39 @@ impl El {
             ..Default::default()
         };
         let mut kids = Vec::new();
-        if err != kAXErrorSuccess || out.is_null() {
+        if err != AXError::Success {
             return (node, kids);
         }
-        let values: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out) };
-        for (i, v) in values.iter().enumerate() {
-            let r = v.as_CFTypeRef();
-            if r.is_null() || is_ax_error_value(r) {
+        let Some(out_nn) = NonNull::new(out as *mut CFArray) else {
+            return (node, kids);
+        };
+        let values = unsafe { CFRetained::from_raw(out_nn) };
+        let count = values.count();
+        for i in 0..count {
+            let raw = unsafe { values.value_at_index(i) };
+            if raw.is_null() {
                 continue;
             }
-            match BATCH[i] {
-                "AXChildren" => kids = els_from_array(&v),
+            let v = unsafe { &*raw.cast::<CFType>() };
+            if is_ax_error_value(v) {
+                continue;
+            }
+            match BATCH[i as usize] {
+                "AXChildren" => kids = els_from_array(v),
                 "AXSelected" => {
-                    node.selected = v.downcast::<CFBoolean>().map(bool::from).unwrap_or(false)
+                    node.selected = v
+                        .downcast_ref::<CFBoolean>()
+                        .map(|b| b.value())
+                        .unwrap_or(false)
                 }
                 "AXEnabled" => {
-                    node.enabled = v.downcast::<CFBoolean>().map(bool::from).unwrap_or(true)
+                    node.enabled = v
+                        .downcast_ref::<CFBoolean>()
+                        .map(|b| b.value())
+                        .unwrap_or(true)
                 }
                 name => {
-                    let s = cf_to_string(&v).unwrap_or_default();
+                    let s = cf_to_string(v).unwrap_or_default();
                     match name {
                         "AXRole" => node.role = s,
                         "AXSubrole" => node.subrole = s,
@@ -613,26 +493,36 @@ impl El {
     }
 
     pub fn actions(&self) -> Vec<String> {
-        let mut out: CFArrayRef = ptr::null();
-        let err = unsafe { AXUIElementCopyActionNames(self.0, &mut out) };
-        if err != kAXErrorSuccess || out.is_null() {
+        let mut out: *const CFArray = ptr::null();
+        let err = unsafe { self.0.copy_action_names(NonNull::from(&mut out)) };
+        if err != AXError::Success {
             return vec![];
         }
-        let arr: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out) };
-        arr.iter().filter_map(|v| cf_to_string(&v)).collect()
+        let Some(nn) = NonNull::new(out as *mut CFArray) else {
+            return vec![];
+        };
+        let arr = unsafe { CFRetained::from_raw(nn) };
+        let mut res = Vec::with_capacity(arr.count() as usize);
+        for i in 0..arr.count() {
+            let raw = unsafe { arr.value_at_index(i) };
+            if !raw.is_null() {
+                let v = unsafe { &*raw.cast::<CFType>() };
+                if let Some(s) = cf_to_string(v) {
+                    res.push(s);
+                }
+            }
+        }
+        res
     }
 
     pub fn perform(&self, action: &str) -> Result<(), i32> {
-        if self.0.is_null() {
-            return Err(kAXErrorFailure);
-        }
         let a = cfstr(action);
         let max_retries = if action == "AXShowMenu" { 0 } else { 2 };
-        let mut last_err = kAXErrorFailure;
+        let mut last_err = AXError::Failure;
         for attempt in 0..=max_retries {
-            let err = unsafe { AXUIElementPerformAction(self.0, a.as_concrete_TypeRef()) };
+            let err = unsafe { self.0.perform_action(&a) };
             record_ax_error(err);
-            if err == kAXErrorSuccess {
+            if err == AXError::Success {
                 return Ok(());
             }
             last_err = err;
@@ -642,24 +532,20 @@ impl El {
             }
             break;
         }
-        Err(last_err)
+        Err(last_err.0)
     }
 
     pub fn press(&self) -> Result<(), i32> {
         self.perform("AXPress")
     }
 
-    fn set_raw(&self, attr: &str, value: CFTypeRef) -> Result<(), i32> {
-        if self.0.is_null() {
-            return Err(kAXErrorFailure);
-        }
+    fn set_raw(&self, attr: &str, value: &CFType) -> Result<(), i32> {
         let a = cfstr(attr);
-        let mut last_err = kAXErrorFailure;
+        let mut last_err = AXError::Failure;
         for attempt in 0..=2usize {
-            let err =
-                unsafe { AXUIElementSetAttributeValue(self.0, a.as_concrete_TypeRef(), value) };
+            let err = unsafe { self.0.set_attribute_value(&a, value) };
             record_ax_error(err);
-            if err == kAXErrorSuccess {
+            if err == AXError::Success {
                 return Ok(());
             }
             last_err = err;
@@ -669,64 +555,59 @@ impl El {
             }
             break;
         }
-        Err(last_err)
+        Err(last_err.0)
     }
 
     pub fn set_num(&self, attr: &str, value: f64) -> Result<(), i32> {
-        let num = CFNumber::from(value);
-        self.set_raw(attr, num.as_CFTypeRef())
+        let num = CFNumber::new_f64(value);
+        self.set_raw(attr, num.as_ref())
     }
 
     pub fn set_str(&self, attr: &str, value: &str) -> Result<(), i32> {
         let v = cfstr(value);
-        self.set_raw(attr, v.as_CFTypeRef())
+        self.set_raw(attr, v.as_ref())
     }
 
     pub fn set_bool(&self, attr: &str, value: bool) -> Result<(), i32> {
-        let v = if value {
-            CFBoolean::true_value()
-        } else {
-            CFBoolean::false_value()
-        };
-        self.set_raw(attr, v.as_CFTypeRef())
+        let v = CFBoolean::new(value);
+        self.set_raw(attr, v.as_ref())
     }
 
     pub fn set_point(&self, attr: &str, x: f64, y: f64) -> Result<(), i32> {
-        let pt = CGPoint { x, y };
-        let val =
-            unsafe { AXValueCreate(kAXValueTypeCGPoint, &pt as *const CGPoint as *const c_void) };
-        if val.is_null() {
-            return Err(kAXErrorFailure);
-        }
-        let res = self.set_raw(attr, val as CFTypeRef);
-        unsafe { CFRelease(val as CFTypeRef) };
-        res
+        let pt = CGPoint::new(x, y);
+        let Some(val) =
+            (unsafe { AXValue::new(AXValueType::CGPoint, NonNull::from(&pt).cast::<c_void>()) })
+        else {
+            return Err(AXError::Failure.0);
+        };
+        self.set_raw(attr, val.as_ref())
     }
 
     pub fn set_size(&self, attr: &str, w: f64, h: f64) -> Result<(), i32> {
-        let sz = CGSize { w, h };
-        let val =
-            unsafe { AXValueCreate(kAXValueTypeCGSize, &sz as *const CGSize as *const c_void) };
-        if val.is_null() {
-            return Err(kAXErrorFailure);
-        }
-        let res = self.set_raw(attr, val as CFTypeRef);
-        unsafe { CFRelease(val as CFTypeRef) };
-        res
+        let sz = CGSize::new(w, h);
+        let Some(val) =
+            (unsafe { AXValue::new(AXValueType::CGSize, NonNull::from(&sz).cast::<c_void>()) })
+        else {
+            return Err(AXError::Failure.0);
+        };
+        self.set_raw(attr, val.as_ref())
     }
 }
 
 fn els_from_array(v: &CFType) -> Vec<El> {
-    let Some(untyped) = v.downcast::<CFArray>() else {
+    let Some(arr) = v.downcast_ref::<CFArray>() else {
         return vec![];
     };
-    let arr: CFArray<CFType> =
-        unsafe { CFArray::wrap_under_get_rule(untyped.as_concrete_TypeRef()) };
-    let mut out = Vec::with_capacity(arr.len() as usize);
-    for item in arr.iter() {
-        let r = item.as_CFTypeRef();
-        if !r.is_null() && is_ax_element(r) {
-            out.push(unsafe { El::retain_from(r) });
+    let count = arr.count();
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let raw = unsafe { arr.value_at_index(i) };
+        if raw.is_null() {
+            continue;
+        }
+        let item = unsafe { &*raw.cast::<CFType>() };
+        if let Some(ax_el) = item.downcast_ref::<AXUIElement>() {
+            out.push(El::from_retained(ax_el.retain()));
         }
     }
     out

@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { accessSync, constants } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { createParser } from 'eventsource-parser'
 
 /**
  * Automatic zero-config OpenCode v2 keyless free lane client.
@@ -349,7 +350,6 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
     let contentType: string | null = null
     let retryAfterMs: number | undefined
     let rawBuf = ''
-    let sseRemainder = ''
     let assembledContent = ''
     let stderrText = ''
     let sawSseData = false
@@ -393,19 +393,12 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
       }
     })
 
-    const processSseChunk = (text: string) => {
-      rawBuf += text
-      if (status < 200 || status >= 300) return
-
-      sseRemainder += text
-      let nlIdx: number
-      while ((nlIdx = sseRemainder.indexOf('\n')) >= 0) {
-        const line = sseRemainder.slice(0, nlIdx).trim()
-        sseRemainder = sseRemainder.slice(nlIdx + 1)
-        if (!line || line.startsWith(':')) continue
-        if (!line.startsWith('data:')) continue
+    const sseParser = createParser({
+      onEvent(event) {
+        if (settled) return
         sawSseData = true
-        const dataStr = line.slice(5).trim()
+        const dataStr = event.data.trim()
+        if (!dataStr) return
         if (dataStr === '[DONE]') {
           const postThink = extractPostThinkContent(assembledContent) ?? ''
           finishOk({ status, contentType, retryAfterMs, text: postThink.trim() })
@@ -447,7 +440,13 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
         } catch {
           // Ignore malformed partial frame.
         }
-      }
+      },
+    })
+
+    const processSseChunk = (text: string) => {
+      rawBuf += text
+      if (status < 200 || status >= 300) return
+      sseParser.feed(text)
     }
 
     child.stdout.on('data', (chunk: Buffer) => {

@@ -14,32 +14,15 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use objc2_core_foundation::{CFBoolean, CFString, CFType};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGGetActiveDisplayList, CGMainDisplayID, CGSessionCopyCurrentDictionary,
+};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use parking_lot::Mutex;
 
 use super::ax::El;
 use super::virtual_display::VirtualDisplayHandle;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct CGRect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGGetActiveDisplayList(
-        max_displays: u32,
-        active_displays: *mut u32,
-        display_count: *mut u32,
-    ) -> i32;
-    fn CGMainDisplayID() -> u32;
-    fn CGDisplayBounds(display: u32) -> CGRect;
-    fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenSessionState {
@@ -52,29 +35,22 @@ pub enum ScreenSessionState {
 /// When the screen is locked or detached from the console, macOS degrades Accessibility IPC
 /// so AX queries silently return empty or stale UI trees.
 pub fn screen_session_state() -> ScreenSessionState {
-    use core_foundation::base::{CFType, TCFType};
-    use core_foundation::boolean::CFBoolean;
-    use core_foundation::dictionary::CFDictionary;
-    use core_foundation::string::CFString;
-
-    let dict_ref = unsafe { CGSessionCopyCurrentDictionary() };
-    if dict_ref.is_null() {
+    let Some(dict) = CGSessionCopyCurrentDictionary() else {
         return ScreenSessionState::DetachedFromConsole;
-    }
-    let dict: CFDictionary<CFString, CFType> =
-        unsafe { CFDictionary::wrap_under_create_rule(dict_ref) };
-    let locked = dict
-        .find(CFString::new("CGSSessionScreenIsLocked"))
-        .and_then(|v| v.downcast::<CFBoolean>().map(bool::from))
-        .unwrap_or(false);
-    if locked {
+    };
+    let lookup_bool = |key: &str| -> Option<bool> {
+        let k = CFString::from_str(key);
+        let raw = unsafe { dict.value(std::ptr::from_ref(&*k).cast()) };
+        if raw.is_null() {
+            return None;
+        }
+        let cf_type = unsafe { &*raw.cast::<CFType>() };
+        cf_type.downcast_ref::<CFBoolean>().map(|b| b.value())
+    };
+    if lookup_bool("CGSSessionScreenIsLocked").unwrap_or(false) {
         return ScreenSessionState::Locked;
     }
-    let on_console = dict
-        .find(CFString::new("kCGSessionOnConsoleKey"))
-        .and_then(|v| v.downcast::<CFBoolean>().map(bool::from))
-        .unwrap_or(true);
-    if !on_console {
+    if !lookup_bool("kCGSessionOnConsoleKey").unwrap_or(true) {
         return ScreenSessionState::DetachedFromConsole;
     }
     ScreenSessionState::Active
@@ -89,23 +65,27 @@ pub fn offscreen_corner() -> (f64, f64) {
         .and_then(|(vd, _)| vd.display_id());
     let mut ids = [0u32; 16];
     let mut count: u32 = 0;
-    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0
+    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) }
+        == objc2_core_graphics::CGError::Success
         && count > 0;
     let displays: &[u32] = if ok {
         &ids[..count as usize]
     } else {
-        &[unsafe { CGMainDisplayID() }]
+        &[CGMainDisplayID()]
     };
     let mut best: Option<(f64, f64)> = None;
     for &d in displays {
         if Some(d) == virtual_id {
             continue;
         }
-        let b = unsafe { CGDisplayBounds(d) };
-        if b.w <= 0.0 || b.h <= 0.0 {
+        let b = CGDisplayBounds(d);
+        if b.size.width <= 0.0 || b.size.height <= 0.0 {
             continue;
         }
-        let corner = ((b.x + b.w - 1.0).round(), (b.y + b.h - 1.0).round());
+        let corner = (
+            (b.origin.x + b.size.width - 1.0).round(),
+            (b.origin.y + b.size.height - 1.0).round(),
+        );
         best = match best {
             None => Some(corner),
             Some(cur) if corner.0 > cur.0 || (corner.0 == cur.0 && corner.1 > cur.1) => {
@@ -417,9 +397,9 @@ pub fn restore_to_primary_display(
     if let Some((x, y)) = target {
         let _ = w.set_point("AXPosition", x, y);
     } else if cur.map(is_parked).unwrap_or(false) {
-        let main = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-        let fx = (main.x + 120.0).round();
-        let fy = (main.y + 80.0).round();
+        let main = CGDisplayBounds(CGMainDisplayID());
+        let fx = (main.origin.x + 120.0).round();
+        let fy = (main.origin.y + 80.0).round();
         let _ = w.set_point("AXPosition", fx, fy);
     }
 }

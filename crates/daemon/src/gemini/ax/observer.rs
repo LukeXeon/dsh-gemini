@@ -1,11 +1,17 @@
 use super::*;
 
+use objc2_application_services::AXObserver;
+use objc2_core_foundation::{kCFRunLoopDefaultMode, CFRunLoop};
+
+struct SendRunLoop(CFRetained<CFRunLoop>);
+unsafe impl Send for SendRunLoop {}
+
 /// Event-driven AXObserver running on a dedicated CFRunLoop thread.
 /// Fires `on_event` within milliseconds whenever the target app unhides, activates, or opens a window.
 pub struct AppObserver {
     pid: i32,
     stop_flag: Arc<AtomicBool>,
-    runloop: Option<usize>, // CFRunLoopRef stored as usize for Send
+    runloop: Option<SendRunLoop>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -24,19 +30,15 @@ struct ObserverCtx {
     on_event: Box<dyn Fn(&str) + Send + Sync>,
 }
 
-unsafe extern "C" fn ax_observer_cb(
-    _observer: AXObserverRef,
-    _element: AXUIElementRef,
-    notification: core_foundation_sys::string::CFStringRef,
+unsafe extern "C-unwind" fn ax_observer_cb(
+    _observer: NonNull<AXObserver>,
+    _element: NonNull<AXUIElement>,
+    notification: NonNull<CFString>,
     refcon: *mut c_void,
 ) {
     if !refcon.is_null() {
         objc2::rc::autoreleasepool(|_| {
-            let notif_name = if notification.is_null() {
-                String::new()
-            } else {
-                CFString::wrap_under_get_rule(notification).to_string()
-            };
+            let notif_name = notification.as_ref().to_string();
             let ctx = &*(refcon as *const ObserverCtx);
             (ctx.on_event)(&notif_name);
         });
@@ -47,62 +49,51 @@ impl AppObserver {
     pub fn start(pid: i32, on_event: impl Fn(&str) + Send + Sync + 'static) -> Option<AppObserver> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<Option<usize>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Option<SendRunLoop>>();
 
         let handle = std::thread::Builder::new()
             .name(format!("gemini-ax-observer-{pid}"))
             .spawn(move || unsafe {
-                let mut obs: AXObserverRef = ptr::null_mut();
-                if AXObserverCreate(pid, ax_observer_cb, &mut obs) != kAXErrorSuccess
-                    || obs.is_null()
+                let mut obs_ptr: *mut AXObserver = ptr::null_mut();
+                if AXObserver::create(pid, Some(ax_observer_cb), NonNull::from(&mut obs_ptr))
+                    != AXError::Success
                 {
                     let _ = tx.send(None);
                     return;
                 }
-                let app_el = AXUIElementCreateApplication(pid);
+                let Some(obs_nn) = NonNull::new(obs_ptr) else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                let obs = CFRetained::from_raw(obs_nn);
+                let app_el = AXUIElement::new_application(pid);
                 let ctx = Box::into_raw(Box::new(ObserverCtx {
                     on_event: Box::new(on_event),
                 }));
                 for notif in OBSERVER_NOTIFICATIONS {
                     let n = cfstr(notif);
-                    let _ = AXObserverAddNotification(
-                        obs,
-                        app_el,
-                        n.as_concrete_TypeRef(),
-                        ctx as *mut c_void,
-                    );
+                    let _ = obs.add_notification(&app_el, &n, ctx as *mut c_void);
                 }
-                let rl = CFRunLoop::get_current();
-                let src = AXObserverGetRunLoopSource(obs);
-                core_foundation_sys::runloop::CFRunLoopAddSource(
-                    rl.as_concrete_TypeRef(),
-                    src,
-                    kCFRunLoopDefaultMode,
-                );
-                let rl_ref = rl.as_concrete_TypeRef();
-                // Retain once for AppObserver (released in Drop) and keep one for this thread.
-                CFRetain(rl_ref as CFTypeRef);
-                let _ = tx.send(Some(rl_ref as usize));
+                let Some(rl) = CFRunLoop::current() else {
+                    let _ = tx.send(None);
+                    drop(Box::from_raw(ctx));
+                    return;
+                };
+                let src = obs.run_loop_source();
+                rl.add_source(Some(&src), kCFRunLoopDefaultMode);
+                let _ = tx.send(Some(SendRunLoop(rl.clone())));
 
                 while !stop_clone.load(Ordering::Acquire) {
-                    core_foundation_sys::runloop::CFRunLoopRunInMode(
-                        kCFRunLoopDefaultMode,
-                        0.15,
-                        0,
-                    );
+                    CFRunLoop::run_in_mode(kCFRunLoopDefaultMode, 0.15, false);
                 }
 
                 for notif in OBSERVER_NOTIFICATIONS {
                     let n = cfstr(notif);
-                    let _ = AXObserverRemoveNotification(obs, app_el, n.as_concrete_TypeRef());
+                    let _ = obs.remove_notification(&app_el, &n);
                 }
-                core_foundation_sys::runloop::CFRunLoopRemoveSource(
-                    rl.as_concrete_TypeRef(),
-                    src,
-                    kCFRunLoopDefaultMode,
-                );
-                CFRelease(app_el as CFTypeRef);
-                CFRelease(obs as CFTypeRef);
+                rl.remove_source(Some(&src), kCFRunLoopDefaultMode);
+                drop(obs);
+                drop(app_el);
                 drop(Box::from_raw(ctx));
             })
             .ok()?;
@@ -127,12 +118,9 @@ impl AppObserver {
 impl Drop for AppObserver {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        if let Some(rl) = self.runloop.take() {
-            unsafe {
-                core_foundation_sys::runloop::CFRunLoopStop(rl as CFRunLoopRef);
-                core_foundation_sys::runloop::CFRunLoopWakeUp(rl as CFRunLoopRef);
-                CFRelease(rl as CFTypeRef);
-            }
+        if let Some(SendRunLoop(rl)) = self.runloop.take() {
+            rl.stop();
+            rl.wake_up();
         }
         if let Some(handle) = self.handle.take() {
             if handle.thread().id() != std::thread::current().id() {
@@ -148,17 +136,17 @@ mod tests {
 
     #[test]
     fn classifies_transient_and_api_disabled_ax_errors() {
-        assert!(is_transient_ax_error(kAXErrorCannotComplete));
-        assert!(!is_transient_ax_error(kAXErrorAttributeUnsupported));
-        assert!(!is_transient_ax_error(kAXErrorNoValue));
-        assert!(!is_transient_ax_error(kAXErrorSuccess));
+        assert!(is_transient_ax_error(AXError::CannotComplete));
+        assert!(!is_transient_ax_error(AXError::AttributeUnsupported));
+        assert!(!is_transient_ax_error(AXError::NoValue));
+        assert!(!is_transient_ax_error(AXError::Success));
 
-        assert!(is_api_disabled_error(kAXErrorAPIDisabled));
-        assert!(!is_api_disabled_error(kAXErrorCannotComplete));
+        assert!(is_api_disabled_error(AXError::APIDisabled));
+        assert!(!is_api_disabled_error(AXError::CannotComplete));
 
-        record_ax_error(kAXErrorAPIDisabled);
+        record_ax_error(AXError::APIDisabled);
         assert!(was_api_disabled());
-        record_ax_error(kAXErrorSuccess);
+        record_ax_error(AXError::Success);
         assert!(!was_api_disabled());
     }
 }

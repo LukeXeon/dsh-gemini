@@ -6,12 +6,12 @@
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
+use tempfile::NamedTempFile;
 
 use crate::types::{data_dir, home_dir, McpConfigHealth};
 
@@ -22,7 +22,6 @@ struct InspectCacheEntry {
     health: McpConfigHealth,
 }
 
-static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 static MCP_CONFIG_LOCK: Mutex<()> = Mutex::new(());
 static INSPECT_CACHE: Mutex<Option<InspectCacheEntry>> = Mutex::new(None);
 
@@ -121,28 +120,17 @@ pub fn desired_entry(server_url: &str, token: &str, description: &str) -> Value 
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    if let Some(m) = mode {
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(m));
     }
-    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        if let Some(m) = mode {
-            opts.mode(m);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        if let Some(m) = mode {
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m));
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 

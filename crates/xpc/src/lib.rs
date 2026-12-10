@@ -30,28 +30,19 @@ const KEY_STREAM_ENDPOINT: &str = "stream_endpoint";
 const KEY_SEQ: &str = "seq";
 const KEY_EOF: &str = "eof";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum XpcError {
+    #[error("XPC connection interrupted: {0}")]
     Interrupted(String),
+    #[error("XPC connection invalid: {0}")]
     Invalid(String),
+    #[error("{0}")]
     Remote(String),
+    #[error("XPC request timed out: {0}")]
     Timeout(String),
+    #[error("XPC protocol error: {0}")]
     Protocol(String),
 }
-
-impl std::fmt::Display for XpcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            XpcError::Interrupted(s) => write!(f, "XPC connection interrupted: {s}"),
-            XpcError::Invalid(s) => write!(f, "XPC connection invalid: {s}"),
-            XpcError::Remote(s) => write!(f, "{s}"),
-            XpcError::Timeout(s) => write!(f, "XPC request timed out: {s}"),
-            XpcError::Protocol(s) => write!(f, "XPC protocol error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for XpcError {}
 
 impl From<RamaXpcError> for XpcError {
     fn from(err: RamaXpcError) -> Self {

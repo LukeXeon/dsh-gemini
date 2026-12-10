@@ -6,11 +6,11 @@ mod gemini;
 mod types;
 
 use std::cell::RefCell;
-use std::fs::{self, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::fs::{self, OpenOptions, TryLockError};
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::{Parser, Subcommand, ValueEnum};
 use dsh_gemini_xpc::{XpcClient, XpcServer, DEFAULT_MACH_SERVICE_NAME};
 use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
 use serde_json::json;
@@ -43,7 +43,43 @@ fn xpc_service_name() -> String {
         .unwrap_or_else(|| DEFAULT_MACH_SERVICE_NAME.to_string())
 }
 
+#[derive(Parser)]
+#[command(name = "dsh-gemini-daemon ctl", no_binary_name = true)]
+struct CtlCli {
+    #[command(subcommand)]
+    command: Option<CtlCommand>,
+}
+
+#[derive(Subcommand)]
+enum CtlCommand {
+    Health,
+    Panel,
+    Restart,
+    Window {
+        #[arg(value_enum, default_value_t = WindowAction::Status)]
+        action: WindowAction,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum WindowAction {
+    Show,
+    Hide,
+    Status,
+    Toggle,
+}
+
 fn run_ctl_cli(args: &[String]) -> i32 {
+    let parsed = match CtlCli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return i32::from(!matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ));
+        }
+    };
     let service = xpc_service_name();
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -65,36 +101,35 @@ fn run_ctl_cli(args: &[String]) -> i32 {
             }
         };
         let timeout = Some(Duration::from_secs(6));
-        let cmd = args.first().map(String::as_str).unwrap_or("health");
-        let sub = args.get(1).map(String::as_str);
+        let cmd = parsed.command.unwrap_or(CtlCommand::Health);
 
         let res: Result<Vec<u8>, String> = match cmd {
-            "health" => client
+            CtlCommand::Health => client
                 .request("health", b"{}", timeout)
                 .await
                 .map_err(|e| e.to_string()),
-            "panel" => client
+            CtlCommand::Panel => client
                 .request("panel_show", b"{}", timeout)
                 .await
                 .map_err(|e| e.to_string()),
-            "restart" => client
+            CtlCommand::Restart => client
                 .request("restart_gemini", b"{}", timeout)
                 .await
                 .map_err(|e| e.to_string()),
-            "window" => match sub.unwrap_or("status") {
-                "show" => client
+            CtlCommand::Window { action } => match action {
+                WindowAction::Show => client
                     .request("window_set", br#"{"show":true}"#, timeout)
                     .await
                     .map_err(|e| e.to_string()),
-                "hide" => client
+                WindowAction::Hide => client
                     .request("window_set", br#"{"show":false}"#, timeout)
                     .await
                     .map_err(|e| e.to_string()),
-                "status" => client
+                WindowAction::Status => client
                     .request("health", b"{}", timeout)
                     .await
                     .map_err(|e| e.to_string()),
-                "toggle" => match client.request("health", b"{}", timeout).await {
+                WindowAction::Toggle => match client.request("health", b"{}", timeout).await {
                     Ok(bytes) => {
                         let shown = serde_json::from_slice::<serde_json::Value>(&bytes)
                             .ok()
@@ -112,9 +147,7 @@ fn run_ctl_cli(args: &[String]) -> i32 {
                     }
                     Err(e) => Err(e.to_string()),
                 },
-                other => Err(format!("unknown window action: {other}")),
             },
-            other => Err(format!("unknown ctl command: {other}")),
         };
 
         match res {
@@ -130,7 +163,7 @@ fn run_ctl_cli(args: &[String]) -> i32 {
     })
 }
 
-/// Acquire a non-blocking exclusive flock on `~/.dsh-gemini/daemon.lock` so concurrent
+/// Acquire a non-blocking exclusive file lock on `~/.dsh-gemini/daemon.lock` so concurrent
 /// auto-starts from DSH never spawn duplicate daemon processes.
 fn acquire_instance_lock() -> anyhow::Result<Option<std::fs::File>> {
     let dir = types::data_dir();
@@ -142,15 +175,11 @@ fn acquire_instance_lock() -> anyhow::Result<Option<std::fs::File>> {
         .write(true)
         .truncate(false)
         .open(&lock_path)?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return Ok(None);
-        }
-        return Err(err.into());
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err.into()),
     }
-    Ok(Some(file))
 }
 
 /// Configure the menu-bar control panel so it floats over full-screen Spaces without kicking

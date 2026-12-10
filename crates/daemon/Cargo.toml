@@ -3,7 +3,7 @@ name = "dsh-gemini-daemon"
 version = "0.1.0"
 description = "Local macOS Accessibility daemon driving Gemini.app task mode for DeepSeek Harness (dsh)"
 edition = "2021"
-rust-version = "1.85"
+rust-version.workspace = true
 
 [[bin]]
 name = "dsh-gemini-daemon"
@@ -24,14 +24,17 @@ env_logger = "0.11"
 dirs = "6"
 parking_lot = "0.12"
 libc = "0.2"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+strsim = "0.11"
 
-accessibility-sys = "0.2"
-core-foundation = "0.10"
-core-foundation-sys = "0.8"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSURL", "NSError", "NSDate", "NSData", "NSGeometry", "NSBundle", "NSObject"] }
+objc2-core-foundation = { version = "0.3", features = ["CFArray", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFRunLoop", "CFString"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSURL", "NSError", "NSDate", "NSData", "NSGeometry", "NSBundle", "NSObject", "NSProcessInfo"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "bitflags", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "NSWindow", "NSPanel", "NSView", "NSResponder", "NSEvent", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSWorkspace", "NSImage", "NSImageView", "NSTextField", "NSControl", "NSButton", "NSColor", "NSFont", "NSBox", "NSScreen", "NSGraphics", "NSApplication"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGError"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "libc", "bitflags", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGSession", "CGWindow"] }
+objc2-application-services = { version = "0.3", default-features = false, features = ["std", "libc", "HIServices", "AXError", "AXUIElement", "AXValue"] }
+objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "pwr_mgt"] }
 waterkit-automation = "0.3"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 

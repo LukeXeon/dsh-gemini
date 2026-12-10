@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { ECElementEvent, EChartsCoreOption } from 'echarts/core'
 import type { TokenUsageTelemetry } from '../types'
 import {
   HEATMAP_WEEKS,
@@ -18,8 +18,10 @@ import {
   toLocalDateKey,
   type ActivityRange,
   type ChartMode,
+  type HeatmapCellItem,
 } from '../utils/activity'
 import { fmtExact, fmtNum } from '../utils/format'
+import { EChartView, FALLBACK_PALETTE, readChartPalette, type ChartPalette } from './EChartView'
 
 interface TokenActivityCardProps {
   tokenUsage: TokenUsageTelemetry | undefined
@@ -28,19 +30,54 @@ interface TokenActivityCardProps {
   nowMs: number
 }
 
-interface ActiveTooltip {
-  anchorRect: DOMRect
-  title: string
-  main: string
-  sub?: string
-}
-
 const RANGE_OPTIONS: Array<{ id: ActivityRange; label: string }> = [
   { id: '24h', label: '24小时' },
   { id: '7d', label: '7天' },
   { id: '30d', label: '30天' },
   { id: 'all', label: '全部' },
 ]
+
+const WEEKDAY_Y_LABELS = ['周一', '', '周三', '', '周五', '', '周日']
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function buildTooltipHtml(
+  palette: ChartPalette,
+  title: string,
+  main: string,
+  sub?: string,
+): string {
+  const subHtml = sub
+    ? `<div style="margin-top:2px;font-size:11px;color:${palette.tooltipSub}">${escapeHtml(sub)}</div>`
+    : ''
+  return [
+    `<div style="font-variant-numeric:tabular-nums;line-height:1.45">`,
+    `<div style="font-weight:500;color:${palette.tooltipText};margin-bottom:1px">${escapeHtml(title)}</div>`,
+    `<div style="font-weight:500;color:${palette.tooltipText};opacity:0.88">${escapeHtml(main)}</div>`,
+    subHtml,
+    `</div>`,
+  ].join('')
+}
+
+function baseTooltipStyle(palette: ChartPalette) {
+  return {
+    confine: true,
+    backgroundColor: palette.tooltipBg,
+    borderWidth: 0,
+    padding: [8, 10],
+    textStyle: {
+      color: palette.tooltipText,
+      fontSize: 12,
+    },
+    extraCssText: 'border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);',
+  }
+}
 
 export function TokenActivityCard({
   tokenUsage,
@@ -52,41 +89,22 @@ export function TokenActivityCard({
   const [chartMode, setChartMode] = useState<ChartMode>('trend')
   const [pinnedDateKey, setPinnedDateKey] = useState<string | null>(null)
   const [confirmingReset, setConfirmingReset] = useState(false)
-  const [tooltip, setTooltip] = useState<ActiveTooltip | null>(null)
-  const [tipPos, setTipPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 })
-  const tipRef = useRef<HTMLDivElement | null>(null)
+  const [palette, setPalette] = useState<ChartPalette>(FALLBACK_PALETTE)
+
+  useEffect(() => {
+    const syncPalette = () => setPalette(readChartPalette())
+    syncPalette()
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    mq.addEventListener('change', syncPalette)
+    return () => mq.removeEventListener('change', syncPalette)
+  }, [])
 
   useEffect(() => {
     if (!confirmingReset) return undefined
     const timer = window.setTimeout(() => setConfirmingReset(false), 3200)
     return () => window.clearTimeout(timer)
   }, [confirmingReset])
-
-  useEffect(() => {
-    if (!tooltip) return undefined
-    const dismiss = () => setTooltip(null)
-    window.addEventListener('scroll', dismiss, true)
-    window.addEventListener('resize', dismiss)
-    return () => {
-      window.removeEventListener('scroll', dismiss, true)
-      window.removeEventListener('resize', dismiss)
-    }
-  }, [tooltip])
-
-  useLayoutEffect(() => {
-    if (!tooltip || !tipRef.current) return
-    const tipEl = tipRef.current
-    const tipW = tipEl.offsetWidth || 210
-    const tipH = tipEl.offsetHeight || 56
-    const margin = 10
-    let left = tooltip.anchorRect.left + tooltip.anchorRect.width / 2 - tipW / 2
-    left = Math.max(margin, Math.min(window.innerWidth - tipW - margin, left))
-    let top = tooltip.anchorRect.top - tipH - 8
-    if (top < margin) {
-      top = tooltip.anchorRect.bottom + 8
-    }
-    setTipPos({ left: Math.round(left), top: Math.round(top) })
-  }, [tooltip])
 
   const liveNow = new Date(nowMs)
   const todayKey = toLocalDateKey(liveNow)
@@ -151,15 +169,6 @@ export function TokenActivityCard({
     ? `${((viewSummary.totalTokens / norm.totalTokens) * 100).toFixed(1).replace(/\.0$/, '')}%`
     : null
 
-  const showTip = (el: HTMLElement, title: string, main: string, sub?: string) => {
-    setTooltip({
-      anchorRect: el.getBoundingClientRect(),
-      title,
-      main,
-      sub,
-    })
-  }
-
   const handleResetClick = () => {
     if (!confirmingReset) {
       setConfirmingReset(true)
@@ -170,11 +179,280 @@ export function TokenActivityCard({
     void onResetTokens()
   }
 
-  const togglePinnedDay = (dayKey: string) => {
+  const togglePinnedDay = useCallback((dayKey: string) => {
     setPinnedDateKey(prev => (prev === dayKey ? null : dayKey))
-  }
+  }, [])
 
   const maxTrendTotal = Math.max(0, ...trendBars.map(b => b.totalTokens))
+
+  const heatmapOption = useMemo<EChartsCoreOption>(() => {
+    const monthByWeek = new Map<number, string>()
+    for (const m of heatmap.months) {
+      monthByWeek.set(m.col - 1, m.text)
+    }
+    const weekLabels = Array.from({ length: HEATMAP_WEEKS }, (_, w) => monthByWeek.get(w) ?? '')
+
+    const cellLookup = new Map<string, HeatmapCellItem>()
+    const data: Array<{
+      value: [number, number, number]
+      dayKey: string
+      itemStyle: Record<string, unknown>
+    }> = []
+
+    heatmap.cells.forEach((cell, idx) => {
+      if (cell.isFuture) return
+      const week = Math.floor(idx / 7)
+      const dow = idx % 7
+      const coordKey = `${week}:${dow}`
+      cellLookup.set(coordKey, cell)
+      const isSelected = pinnedDateKey === cell.key
+      data.push({
+        value: [week, dow, cell.level],
+        dayKey: cell.key,
+        itemStyle: {
+          color: palette.heat[cell.level],
+          borderRadius: 3,
+          borderColor: isSelected
+            ? palette.accent
+            : cell.isToday
+              ? palette.accent
+              : palette.heatBorder,
+          borderWidth: isSelected ? 2 : cell.isToday ? 1.5 : 0.6,
+        },
+      })
+    })
+
+    return {
+      animation: false,
+      grid: { top: 20, right: 6, bottom: 4, left: 32 },
+      xAxis: {
+        type: 'category',
+        position: 'top',
+        data: weekLabels,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitArea: { show: false },
+        axisLabel: {
+          interval: 0,
+          color: palette.labelTertiary,
+          fontSize: 10.5,
+          margin: 5,
+        },
+      },
+      yAxis: {
+        type: 'category',
+        inverse: true,
+        data: WEEKDAY_Y_LABELS,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitArea: { show: false },
+        axisLabel: {
+          interval: 0,
+          color: palette.labelTertiary,
+          fontSize: 10,
+          margin: 6,
+        },
+      },
+      tooltip: {
+        ...baseTooltipStyle(palette),
+        trigger: 'item',
+        formatter: (params: unknown) => {
+          const val = (params as { value?: [number, number, number] }).value
+          if (!val) return ''
+          const cell = cellLookup.get(`${val[0]}:${val[1]}`)
+          if (!cell) return ''
+          return buildTooltipHtml(palette, cell.tipTitle, cell.tipMain, cell.tipSub)
+        },
+      },
+      series: [
+        {
+          type: 'heatmap',
+          data,
+          itemStyle: {
+            borderRadius: 3,
+          },
+          emphasis: {
+            itemStyle: {
+              borderColor: palette.labelSecondary,
+              borderWidth: 1.5,
+            },
+          },
+        },
+      ],
+    }
+  }, [heatmap, pinnedDateKey, palette])
+
+  const handleHeatmapClick = useCallback((params: ECElementEvent) => {
+    const dayKey = (params.data as { dayKey?: string } | undefined)?.dayKey
+    if (dayKey) togglePinnedDay(dayKey)
+  }, [togglePinnedDay])
+
+  const trendOption = useMemo<EChartsCoreOption>(() => {
+    const xLabels = trendBars.map(b => b.xLabel)
+    return {
+      animationDuration: 220,
+      grid: { top: 10, right: 6, bottom: 22, left: 42 },
+      tooltip: {
+        ...baseTooltipStyle(palette),
+        trigger: 'axis',
+        axisPointer: {
+          type: 'shadow',
+          shadowStyle: { color: 'rgba(128, 128, 128, 0.08)' },
+        },
+        formatter: (params: unknown) => {
+          const list = Array.isArray(params) ? params : [params]
+          const idx = (list[0] as { dataIndex?: number } | undefined)?.dataIndex
+          if (typeof idx !== 'number') return ''
+          const b = trendBars[idx]
+          if (!b) return ''
+          const tot = b.totalTokens
+          const main = tot > 0 ? `${fmtNum(tot)} tokens · ${b.turns} 轮对话` : '无对话记录'
+          const sub = tot > 0
+            ? `输入 ${fmtNum(b.inputTokens)} · 复用 ${fmtNum(b.cacheReadTokens)} · 输出 ${fmtNum(b.outputTokens)}`
+            : undefined
+          return buildTooltipHtml(palette, b.tipTitle, main, sub)
+        },
+      },
+      xAxis: {
+        type: 'category',
+        data: xLabels,
+        axisLine: { lineStyle: { color: palette.borderL3, width: 0.5 } },
+        axisTick: { show: false },
+        axisLabel: {
+          interval: 0,
+          color: palette.labelTertiary,
+          fontSize: 10,
+          margin: 6,
+        },
+      },
+      yAxis: {
+        type: 'value',
+        splitNumber: 2,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: {
+          lineStyle: { color: palette.borderL2, type: 'dashed' },
+        },
+        axisLabel: {
+          color: palette.labelTertiary,
+          fontSize: 10,
+          formatter: (v: number) => fmtNum(v),
+        },
+      },
+      series: [
+        {
+          name: '新增输入',
+          type: 'bar',
+          stack: 'tokens',
+          barMaxWidth: 22,
+          itemStyle: { color: palette.segIn },
+          data: trendBars.map(b => ({
+            value: b.inputTokens,
+            dayKey: b.dayKey,
+          })),
+        },
+        {
+          name: '复用',
+          type: 'bar',
+          stack: 'tokens',
+          barMaxWidth: 22,
+          itemStyle: { color: palette.segCache },
+          data: trendBars.map(b => ({
+            value: b.cacheReadTokens,
+            dayKey: b.dayKey,
+          })),
+        },
+        {
+          name: '输出',
+          type: 'bar',
+          stack: 'tokens',
+          barMaxWidth: 22,
+          itemStyle: { color: palette.segOut, borderRadius: [3, 3, 0, 0] },
+          data: trendBars.map(b => ({
+            value: b.outputTokens,
+            dayKey: b.dayKey,
+          })),
+        },
+      ],
+    }
+  }, [trendBars, palette])
+
+  const handleTrendClick = useCallback((params: ECElementEvent) => {
+    const idx = params.dataIndex
+    if (typeof idx !== 'number') return
+    const bar = trendBars[idx]
+    if (bar?.dayKey) togglePinnedDay(bar.dayKey)
+  }, [trendBars, togglePinnedDay])
+
+  const hoursOption = useMemo<EChartsCoreOption>(() => {
+    const xLabels = norm.hourOfDay.map((_, h) => (h % 4 === 0 || h === 23 ? pad2(h) : ''))
+    return {
+      animationDuration: 220,
+      grid: { top: 10, right: 6, bottom: 22, left: 42 },
+      tooltip: {
+        ...baseTooltipStyle(palette),
+        trigger: 'axis',
+        axisPointer: {
+          type: 'shadow',
+          shadowStyle: { color: 'rgba(128, 128, 128, 0.08)' },
+        },
+        formatter: (params: unknown) => {
+          const list = Array.isArray(params) ? params : [params]
+          const h = (list[0] as { dataIndex?: number } | undefined)?.dataIndex
+          if (typeof h !== 'number') return ''
+          const val = norm.hourOfDay[h] ?? 0
+          const share = peakHours.total > 0 ? ((val / peakHours.total) * 100).toFixed(1) : '0.0'
+          const title = `每日 ${pad2(h)}:00 – ${pad2(h)}:59`
+          const main = val > 0 ? `${fmtNum(val)} tokens（占比 ${share}%）` : '该时段暂无用量'
+          return buildTooltipHtml(palette, title, main, '累计跨天时段汇总')
+        },
+      },
+      xAxis: {
+        type: 'category',
+        data: xLabels,
+        axisLine: { lineStyle: { color: palette.borderL3, width: 0.5 } },
+        axisTick: { show: false },
+        axisLabel: {
+          interval: 0,
+          color: palette.labelTertiary,
+          fontSize: 10,
+          margin: 6,
+        },
+      },
+      yAxis: {
+        type: 'value',
+        splitNumber: 2,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: {
+          lineStyle: { color: palette.borderL2, type: 'dashed' },
+        },
+        axisLabel: {
+          color: palette.labelTertiary,
+          fontSize: 10,
+          formatter: (v: number) => fmtNum(v),
+        },
+      },
+      series: [
+        {
+          name: '活跃时段',
+          type: 'bar',
+          barMaxWidth: 22,
+          data: norm.hourOfDay.map((val) => {
+            const isPeak = val >= peakHours.max * 0.78 && val > 0
+            return {
+              value: val,
+              itemStyle: {
+                color: isPeak ? palette.segHourPeak : palette.segHour,
+                opacity: isPeak ? 1 : 0.78,
+                borderRadius: [3, 3, 0, 0],
+              },
+            }
+          }),
+        },
+      ],
+    }
+  }, [norm.hourOfDay, peakHours, palette])
 
   let footNoteText = '在 DSH 中使用 Gemini 对话后，每日小格子将自动点亮'
   if (pinnedDateKey) {
@@ -300,56 +578,14 @@ export function TokenActivityCard({
           ) : null}
         </div>
 
-        <div className="heatmap-scroll" onMouseLeave={() => setTooltip(null)}>
-          <div className="heatmap-board">
-            <div className="heatmap-months">
-              {heatmap.months.map(m => (
-                <span
-                  key={`${m.col}-${m.text}`}
-                  className="heatmap-month-label"
-                  style={{ gridColumn: m.col }}
-                >
-                  {m.text}
-                </span>
-              ))}
-            </div>
-            <div className="heatmap-body">
-              <div className="heatmap-weekdays" aria-hidden="true">
-                <span className="heatmap-weekday">周一</span>
-                <span className="heatmap-weekday" />
-                <span className="heatmap-weekday">周三</span>
-                <span className="heatmap-weekday" />
-                <span className="heatmap-weekday">周五</span>
-                <span className="heatmap-weekday" />
-                <span className="heatmap-weekday">周日</span>
-              </div>
-              <div className="heatmap-cells">
-                {heatmap.cells.map((cell) => {
-                  if (cell.isFuture) {
-                    return <span key={cell.key} className="heat-cell is-future" aria-hidden="true" />
-                  }
-                  const isSelected = pinnedDateKey === cell.key
-                  const cls = [
-                    'heat-cell',
-                    `level-${cell.level}`,
-                    cell.isToday ? 'is-today' : '',
-                    isSelected ? 'is-selected' : '',
-                  ].filter(Boolean).join(' ')
-                  return (
-                    <button
-                      key={cell.key}
-                      type="button"
-                      className={cls}
-                      data-day-key={cell.key}
-                      aria-label={`${cell.tipTitle} ${cell.tipMain}`}
-                      onClick={() => togglePinnedDay(cell.key)}
-                      onMouseEnter={e => showTip(e.currentTarget, cell.tipTitle, cell.tipMain, cell.tipSub)}
-                    />
-                  )
-                })}
-              </div>
-            </div>
-          </div>
+        <div className="heatmap-scroll">
+          <EChartView
+            className="heatmap-echart"
+            chartId="heatmap"
+            ariaLabel={`过去 ${HEATMAP_WEEKS} 周每日活动热力图`}
+            option={heatmapOption}
+            onClick={handleHeatmapClick}
+          />
         </div>
 
         <div className="heatmap-foot">
@@ -367,7 +603,7 @@ export function TokenActivityCard({
       </div>
 
       <div className="analytics-split">
-        <div className="analytics-box" onMouseLeave={() => setTooltip(null)}>
+        <div className="analytics-box">
           <div className="analytics-head">
             <div className="seg-tabs" role="tablist" aria-label="图表视图">
               <button
@@ -419,102 +655,23 @@ export function TokenActivityCard({
             peakHours.max <= 0 ? (
               <div className="analytics-empty">暂无时段分布记录</div>
             ) : (
-              <div className="chart-stage">
-                <div className="chart-yaxis">
-                  <span>{fmtNum(peakHours.max)}</span>
-                  <span>{fmtNum(Math.round(peakHours.max / 2))}</span>
-                  <span>0</span>
-                </div>
-                <div className="chart-plot-wrap">
-                  <div className="chart-plot">
-                    {norm.hourOfDay.map((val, h) => {
-                      const pctHeight = val > 0 ? Math.max(5, Math.round((val / peakHours.max) * 100)) : 0
-                      const share = peakHours.total > 0 ? ((val / peakHours.total) * 100).toFixed(1) : '0.0'
-                      const isPeak = val >= peakHours.max * 0.78 && val > 0
-                      const tipTitle = `每日 ${pad2(h)}:00 – ${pad2(h)}:59`
-                      const tipMain = val > 0 ? `${fmtNum(val)} tokens（占比 ${share}%）` : '该时段暂无用量'
-                      return (
-                        <button
-                          key={h}
-                          type="button"
-                          className="chart-col"
-                          onMouseEnter={e => showTip(e.currentTarget, tipTitle, tipMain, '累计跨天时段汇总')}
-                        >
-                          <span className="chart-stack" style={{ height: `${pctHeight}%` }}>
-                            <span
-                              className={`chart-seg ${isPeak ? 'seg-hour-peak' : 'seg-hour'}`}
-                              style={{ height: '100%' }}
-                            />
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                  <div className="chart-xaxis">
-                    {norm.hourOfDay.map((_, h) => (
-                      <span key={h} className="chart-xlabel">
-                        {h % 4 === 0 || h === 23 ? pad2(h) : ''}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
+              <EChartView
+                className="analytics-echart"
+                chartId="hours"
+                ariaLabel="24 小时活跃时段分布"
+                option={hoursOption}
+              />
             )
           ) : maxTrendTotal <= 0 ? (
             <div className="analytics-empty">当前时间范围内暂无用量记录</div>
           ) : (
-            <div className="chart-stage">
-              <div className="chart-yaxis">
-                <span>{fmtNum(maxTrendTotal)}</span>
-                <span>{fmtNum(Math.round(maxTrendTotal / 2))}</span>
-                <span>0</span>
-              </div>
-              <div className="chart-plot-wrap">
-                <div className="chart-plot">
-                  {trendBars.map((b) => {
-                    const tot = b.totalTokens
-                    const pctHeight = tot > 0 ? Math.max(5, Math.round((tot / maxTrendTotal) * 100)) : 0
-                    const denom = Math.max(1, b.inputTokens + b.cacheReadTokens + b.outputTokens)
-                    const outPct = ((b.outputTokens / denom) * 100).toFixed(1)
-                    const cachePct = ((b.cacheReadTokens / denom) * 100).toFixed(1)
-                    const inPct = Math.max(0, 100 - Number(outPct) - Number(cachePct)).toFixed(1)
-                    const tipMain = tot > 0 ? `${fmtNum(tot)} tokens · ${b.turns} 轮对话` : '无对话记录'
-                    const tipSub = tot > 0
-                      ? `输入 ${fmtNum(b.inputTokens)} · 复用 ${fmtNum(b.cacheReadTokens)} · 输出 ${fmtNum(b.outputTokens)}`
-                      : undefined
-                    const isSelected = Boolean(b.dayKey && b.dayKey === pinnedDateKey)
-                    return (
-                      <button
-                        key={b.key}
-                        type="button"
-                        className={`chart-col${isSelected ? ' is-selected' : ''}`}
-                        onClick={() => {
-                          if (b.dayKey) togglePinnedDay(b.dayKey)
-                        }}
-                        onMouseEnter={e => showTip(e.currentTarget, b.tipTitle, tipMain, tipSub)}
-                      >
-                        <span className="chart-stack" style={{ height: `${pctHeight}%` }}>
-                          {tot > 0 ? (
-                            <>
-                              <span className="chart-seg seg-out" style={{ height: `${outPct}%` }} />
-                              <span className="chart-seg seg-cache" style={{ height: `${cachePct}%` }} />
-                              <span className="chart-seg seg-in" style={{ height: `${inPct}%` }} />
-                            </>
-                          ) : null}
-                        </span>
-                      </button>
-                    )
-                  })}
-                </div>
-                <div className="chart-xaxis">
-                  {trendBars.map(b => (
-                    <span key={b.key} className="chart-xlabel">
-                      {b.xLabel}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            </div>
+            <EChartView
+              className="analytics-echart"
+              chartId="trend"
+              ariaLabel="Token 用量趋势"
+              option={trendOption}
+              onClick={handleTrendClick}
+            />
           )}
         </div>
 
@@ -558,21 +715,6 @@ export function TokenActivityCard({
           )}
         </div>
       </div>
-
-      {tooltip && typeof document !== 'undefined'
-        ? createPortal(
-          <div
-            ref={tipRef}
-            className="activity-tooltip show"
-            style={{ left: `${tipPos.left}px`, top: `${tipPos.top}px` }}
-          >
-            <div className="tip-title">{tooltip.title}</div>
-            <div className="tip-main">{tooltip.main}</div>
-            {tooltip.sub ? <div className="tip-sub">{tooltip.sub}</div> : null}
-          </div>,
-          document.body,
-        )
-        : null}
     </div>
   )
 }
