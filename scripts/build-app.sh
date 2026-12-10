@@ -16,9 +16,11 @@ XPC_SERVICE="io.dsh.gemini-daemon.xpc"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$LAUNCH_AGENTS_DIR/${BUNDLE_ID}.plist"
 PLIST_TMP="${PLIST_PATH}.tmp.$$"
+CERT_TMP_DIR=""
+LOCAL_CERT_NAME="DSH Gemini Local Dev"
 
 cleanup_stage() {
-  rm -rf "$STAGE_APP" "$OLD_APP" "$PLIST_TMP" 2>/dev/null || true
+  rm -rf "$STAGE_APP" "$OLD_APP" "$PLIST_TMP" ${CERT_TMP_DIR:+"$CERT_TMP_DIR"} 2>/dev/null || true
 }
 trap cleanup_stage EXIT
 
@@ -88,19 +90,83 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Pick a stable code-signing identity if available in Keychain so TCC Accessibility
-# survives rebuilds without re-toggling. Order: explicit env > "DSH Gemini Local Dev" >
-# first "Apple Development" cert > ad-hoc fallback.
+# Pick a stable code-signing identity so macOS TCC Accessibility grants survive rebuilds.
+# Order: explicit env > "DSH Gemini Local Dev" (auto-created in login keychain on first build) >
+# first valid "Apple Development" cert > ad-hoc fallback.
+find_signing_identity() {
+  local all_ids valid_ids dev_cert
+  all_ids="$(security find-identity -p codesigning 2>/dev/null || true)"
+  if echo "$all_ids" | grep -q "\"${LOCAL_CERT_NAME}\""; then
+    echo "$LOCAL_CERT_NAME"
+    return 0
+  fi
+  valid_ids="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  dev_cert="$(echo "$valid_ids" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1 || true)"
+  if [[ -n "$dev_cert" ]]; then
+    echo "$dev_cert"
+    return 0
+  fi
+  return 1
+}
+
+ensure_local_signing_cert() {
+  local login_kc="$HOME/Library/Keychains/login.keychain-db"
+  [[ -f "$login_kc" ]] || return 1
+  command -v openssl >/dev/null 2>&1 || return 1
+  command -v security >/dev/null 2>&1 || return 1
+
+  CERT_TMP_DIR="$(mktemp -d /tmp/dsh-gemini-cert.XXXXXX)"
+  chmod 700 "$CERT_TMP_DIR"
+  cat > "$CERT_TMP_DIR/openssl.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = v3_codesign
+prompt = no
+
+[dn]
+CN = ${LOCAL_CERT_NAME}
+
+[v3_codesign]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+EOF
+
+  if ! openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+    -keyout "$CERT_TMP_DIR/key.pem" \
+    -out "$CERT_TMP_DIR/cert.pem" \
+    -config "$CERT_TMP_DIR/openssl.cnf" 2>/dev/null; then
+    return 1
+  fi
+
+  local pass
+  pass="$(openssl rand -hex 16)"
+  local p12_args=(-export -in "$CERT_TMP_DIR/cert.pem" -inkey "$CERT_TMP_DIR/key.pem" -out "$CERT_TMP_DIR/cert.p12" -passout "pass:${pass}")
+  if openssl pkcs12 -help 2>&1 | grep -q -- '-legacy'; then
+    p12_args+=(-legacy)
+  fi
+  if ! openssl pkcs12 "${p12_args[@]}" 2>/dev/null; then
+    return 1
+  fi
+
+  if ! security import "$CERT_TMP_DIR/cert.p12" -k "$login_kc" -P "$pass" \
+    -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1; then
+    return 1
+  fi
+  rm -rf "$CERT_TMP_DIR"
+  CERT_TMP_DIR=""
+
+  security find-identity -p codesigning 2>/dev/null | grep -q "\"${LOCAL_CERT_NAME}\""
+}
+
 SIGN_IDENTITY="${DSH_GEMINI_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
-  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-  if echo "$IDENTITIES" | grep -q '"DSH Gemini Local Dev"'; then
-    SIGN_IDENTITY="DSH Gemini Local Dev"
-  else
-    DEV_CERT="$(echo "$IDENTITIES" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1 || true)"
-    if [[ -n "$DEV_CERT" ]]; then
-      SIGN_IDENTITY="$DEV_CERT"
-    fi
+  SIGN_IDENTITY="$(find_signing_identity || true)"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  echo "[dsh-gemini] Creating local code-signing cert '${LOCAL_CERT_NAME}' in login keychain..."
+  if ensure_local_signing_cert; then
+    SIGN_IDENTITY="$LOCAL_CERT_NAME"
   fi
 fi
 
@@ -109,7 +175,6 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
   codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$STAGE_APP"
 else
   echo "[dsh-gemini] Signing staged bundle with ad-hoc signature (bundle id: $BUNDLE_ID)"
-  echo "[dsh-gemini] Tip: create a self-signed Code Signing cert named 'DSH Gemini Local Dev' in Keychain Access to keep TCC grants permanently across rebuilds."
   codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$STAGE_APP"
 fi
 codesign --verify --deep --strict "$STAGE_APP"

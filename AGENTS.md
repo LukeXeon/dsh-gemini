@@ -15,6 +15,9 @@
 2. **只改了 `plugin/` 或 `crates/napi`**：执行 `./scripts/restart-all.sh --plugin-only`（跳过 daemon 编译，接力重启 daemon + `dsh web`）。
 3. **全量更新（`crates/` + `plugin/`）**：执行 `./scripts/restart-all.sh`（接力重启 LaunchAgent `DSH Gemini.app` + `dsh web`，刷新浏览器即可自动恢复当前会话）。
 
+## 本地代码签名与辅助功能（TCC）权限持久化
+- `./scripts/build-app.sh` 会自动在登录钥匙串中复用或首次自动创建自签名代码签名证书 `DSH Gemini Local Dev`，使 `DSH Gemini.app` 的 Designated Requirement 绑定到固定证书指纹，避免每次 rebuild 重授辅助功能权限。
+
 ## 显示 / 隐藏 Gemini 窗口
 - 通过 macOS 顶部菜单栏的 **DSH Gemini** 控制面板一键显示 / 隐藏窗口、重启 Gemini、查看自动健康巡检或修复本地 MCP 连接。
 - 或在终端执行 `./scripts/gemini-window.sh [show|hide|toggle|status|restart]`（隐藏时停放至虚拟显示器）。
