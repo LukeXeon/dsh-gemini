@@ -30,20 +30,34 @@ async function drain(adapter, options) {
   return chunks
 }
 
-test('L0: parked turn holding session mutex does not deadlock pre-step compaction', async () => {
+test('L0: pre-step compaction interrupts parked Gemini turn with non-error compaction reason and compacts in-thread', async () => {
   const registry = new TurnBridgeRegistry()
   let releaseStream
+  let turnCount = 0
+  const stoppedTurnIds = []
+  const seenPayloads = []
   const daemon = createMockDaemon({
-    sendTurnStream: async function* (_payload, signal) {
-      yield { type: 'started', chatId: 'chat_l0' }
-      yield { type: 'observation', chatId: 'chat_l0', steps: [], markdown: '' }
-      await new Promise((resolve) => {
-        releaseStream = resolve
-        signal?.addEventListener('abort', () => resolve(), { once: true })
-      })
-      if (!signal?.aborted) {
-        yield { type: 'done', chatId: 'chat_l0', markdown: 'finished', reason: 'completed' }
+    stopTurn: async (turnId) => {
+      stoppedTurnIds.push(turnId)
+      return { submitted: true, chatId: 'chat_l0' }
+    },
+    sendTurnStream: async function* (payload, signal) {
+      turnCount += 1
+      seenPayloads.push(payload)
+      if (turnCount === 1) {
+        yield { type: 'started', chatId: 'chat_l0' }
+        yield { type: 'observation', chatId: 'chat_l0', steps: [], markdown: '' }
+        await new Promise((resolve) => {
+          releaseStream = resolve
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        if (!signal?.aborted) {
+          yield { type: 'done', chatId: 'chat_l0', markdown: 'finished', reason: 'completed' }
+        }
+        return
       }
+      yield { type: 'started', chatId: 'chat_l0' }
+      yield { type: 'done', chatId: 'chat_l0', markdown: 'In-thread Gemini compaction summary', reason: 'completed' }
     },
   })
 
@@ -61,7 +75,8 @@ test('L0: parked turn holding session mutex does not deadlock pre-step compactio
   assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
   assert.equal(registry.getTurn('sess_l0')?.isParked, true)
 
-  // Now run compaction while the turn is parked and holding session:sess_l0 mutex.
+  // Now run compaction while the turn is parked and holding session:sess_l0 mutex:
+  // it must interrupt the parked turn cleanly (non-error compaction cancel) and compact in-thread on chat_l0.
   const startedAt = Date.now()
   const compactChunks = await drain(adapter, {
     provider: 'gemini-desktop',
@@ -74,15 +89,20 @@ test('L0: parked turn holding session mutex does not deadlock pre-step compactio
     ],
   })
   const elapsedMs = Date.now() - startedAt
-  assert.ok(elapsedMs < 500, `compaction must not block on parked turn mutex (took ${elapsedMs}ms)`)
+  assert.ok(elapsedMs < 1000, `compaction must not deadlock on parked turn mutex (took ${elapsedMs}ms)`)
   assert.equal(compactChunks.at(-1).reason.kind, 'stop')
   const compactText = compactChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
-  assert.ok(compactText.length > 0, 'compaction fallback must emit structured summary text')
-
-  // Clean up parked turn.
-  registry.abortTurn('sess_l0')
+  assert.match(compactText, /In-thread Gemini compaction summary/)
+  assert.match(compactText, /### 完整历史归档（按需回查）/)
+  assert.match(compactText, /dsh-gemini-compaction\/sess_l0\/compact-/)
+  assert.equal(stoppedTurnIds.length, 1, 'parked Gemini turn must be stopped before compaction')
+  assert.equal(seenPayloads.length, 2, 'compaction must run directly on Gemini after interrupting parked turn')
+  assert.equal(seenPayloads[1].chatId, 'chat_l0')
+  assert.equal(registry.getTurn('sess_l0'), undefined, 'parked turn must be cleared from registry')
+  const mcpRes = await mcpPromise
+  assert.equal(mcpRes.isError, true, 'wire MCP call is still settled with isError=true')
+  assert.equal(mcpRes.nonErrorCancelReason, 'compaction', 'compaction interrupt must be tagged as non-error cancel')
   releaseStream?.()
-  await mcpPromise
 })
 
 test('L1: daemon stream ending without done emits TRANSPORT error; teardown during nextEvent emits aborted', async () => {

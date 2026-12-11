@@ -155,7 +155,7 @@ export interface McpCallRecord {
   durationMs?: number
   ok?: boolean
   error?: string
-  interruptReason?: 'user-steer' | 'context-injection'
+  interruptReason?: 'user-steer' | 'context-injection' | 'compaction'
   timestamp?: number
 }
 

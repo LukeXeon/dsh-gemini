@@ -51,6 +51,19 @@ pub fn default_xpc_service_name() -> String {
     DEFAULT_MACH_SERVICE_NAME.to_string()
 }
 
+/// Runs the Rust-native local compaction engine (`jieba-rs` + 3-way fused graph + Louvain +
+/// submodular selection with local swap refinement) over a JSON-encoded compaction request.
+#[napi]
+pub fn compact_messages_local(input_json: String) -> Result<String> {
+    dsh_gemini_compactor::compact_messages_json(&input_json).map_err(Error::from_reason)
+}
+
+/// Tokenizes text using the Rust-native `jieba-rs` + code identifier hybrid tokenizer.
+#[napi]
+pub fn tokenize_hybrid_native(text: String) -> Vec<String> {
+    dsh_gemini_compactor::tokenize_hybrid(&text)
+}
+
 /// Runs a real in-process macOS XPC RPC + reverse-endpoint stream round-trip through `rama-net-apple-xpc`.
 #[napi]
 pub async fn self_test_anonymous_xpc() -> Result<bool> {

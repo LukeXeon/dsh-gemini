@@ -27,7 +27,7 @@ import {
 interface TraceRow {
   id: string
   ok: boolean
-  interruptReason?: 'user-steer' | 'context-injection'
+  interruptReason?: 'user-steer' | 'context-injection' | 'compaction'
   toolName: string
   timestamp: number
   durationMs: number
@@ -38,6 +38,7 @@ interface TraceRow {
 function interruptLabel(reason: TraceRow['interruptReason']): string | null {
   if (reason === 'user-steer') return '插话切换'
   if (reason === 'context-injection') return '上下文切换'
+  if (reason === 'compaction') return '压缩切换'
   return null
 }
 

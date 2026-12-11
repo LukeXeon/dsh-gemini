@@ -1,7 +1,10 @@
 import MiniSearch from 'minisearch'
 import graphology from 'graphology'
 import pagerank from 'graphology-metrics/centrality/pagerank.js'
+import louvain from 'graphology-communities-louvain'
 import type { ContentBlock, RequestMessage } from './dsh-types.js'
+import { formatCompactionArchiveHint, type CompactionArchiveInfo } from './compaction-archive.js'
+import { tryLoadNativeBinding } from './xpc-binding.js'
 
 const SUMMARY_OPEN_TAG = '<compacted-summary>'
 const SUMMARY_CLOSE_TAG = '</compacted-summary>'
@@ -25,17 +28,15 @@ function extractCompactedBody(text: string): string | undefined {
   return text.slice(start + SUMMARY_OPEN_TAG.length, end).trim()
 }
 
-const UndirectedGraphCtor = (graphology as unknown as {
-  UndirectedGraph?: new () => {
-    addNode(node: string): void
-    hasEdge(a: string, b: string): boolean
-    addEdge(a: string, b: string, attrs: { weight: number }): void
-  }
-}).UndirectedGraph ?? (graphology as unknown as new () => {
+interface GraphInstance {
   addNode(node: string): void
   hasEdge(a: string, b: string): boolean
   addEdge(a: string, b: string, attrs: { weight: number }): void
-})
+}
+
+const UndirectedGraphCtor = (graphology as unknown as {
+  UndirectedGraph?: new () => GraphInstance
+}).UndirectedGraph ?? (graphology as unknown as new () => GraphInstance)
 
 type PageRankFn = (
   graph: unknown,
@@ -46,16 +47,38 @@ const runPageRank: PageRankFn = typeof pagerank === 'function'
   ? (pagerank as unknown as PageRankFn)
   : ((pagerank as unknown as { default: PageRankFn }).default)
 
+type LouvainFn = (
+  graph: unknown,
+  options?: {
+    getEdgeWeight?: string
+    resolution?: number
+    rng?: () => number
+  },
+) => Record<string, number>
+
+const runLouvain: LouvainFn = typeof louvain === 'function'
+  ? (louvain as unknown as LouvainFn)
+  : ((louvain as unknown as { default: LouvainFn }).default)
+
+function createDeterministicRng(seed = 0x5eed1234): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0
+    return state / 0x1_0000_0000
+  }
+}
+
 const SENTENCE_SEGMENTER = new Intl.Segmenter('zh-CN', { granularity: 'sentence' })
 const WORD_SEGMENTER = new Intl.Segmenter('zh-CN', { granularity: 'word' })
 
 const COMPACTION_INSTRUCTION_MARKER = '上下文压缩检查点'
 const DEFAULT_MAX_SUMMARY_CHARS = 6_000
-const MAX_CANDIDATE_UNITS = 180
+const MAX_CANDIDATE_UNITS = 800
+const KNN_TOP_K = 24
 const SIMILARITY_EDGE_THRESHOLD = 0.08
-const DEDUP_SIMILARITY_THRESHOLD = 0.72
+const DEDUP_JACCARD_THRESHOLD = 0.62
 const SUBMODULAR_ALPHA = 0.25
-const SUBMODULAR_LAMBDA = 0.45
+const SUBMODULAR_LAMBDA = 0.5
 const LENGTH_COST_EXPONENT = 0.7
 
 const STOPWORDS = new Set([
@@ -87,14 +110,47 @@ interface SemanticUnit {
   readonly role: 'user' | 'assistant'
   readonly text: string
   readonly tokens: string[]
+  readonly tokenSet: ReadonlySet<string>
   readonly turnOrder: number
   readonly totalTurns: number
   readonly domainPrior: number
 }
 
+interface SparseNeighbor {
+  readonly idx: number
+  readonly weight: number
+}
+
+interface TodoEntry {
+  readonly content: string
+  readonly status: 'pending' | 'in_progress' | 'completed'
+}
+
+interface FileTouchInfo {
+  status: 'read' | 'modified' | 'added' | 'deleted'
+  actions: Set<string>
+}
+
+interface ToolCallMeta {
+  readonly name: string
+  readonly resolutionKey: string
+  readonly label: string
+}
+
+interface ErrorTrailEntry {
+  readonly resolutionKey: string
+  readonly snippet: string
+  resolved: boolean
+}
+
 export interface LocalCompactionOptions {
   readonly maxChars?: number
   readonly legacyFakeSummary?: string
+  readonly archiveInfo?: CompactionArchiveInfo
+}
+
+export function isNativeCompactorAvailable(): boolean {
+  return typeof tryLoadNativeBinding()?.compactMessagesLocal === 'function'
 }
 
 function stripReminders(text: string): string {
@@ -109,6 +165,14 @@ function stripReminders(text: string): string {
  * plus camelCase / snake_case / path-segment splitting for code identifiers.
  */
 export function tokenizeHybrid(text: string): string[] {
+  const nativeTokenize = tryLoadNativeBinding()?.tokenizeHybridNative
+  if (typeof nativeTokenize === 'function') {
+    try {
+      return nativeTokenize(text)
+    } catch {
+      // Fall back to JS Intl.Segmenter implementation below.
+    }
+  }
   const out: string[] = []
   for (const seg of WORD_SEGMENTER.segment(text)) {
     if (!seg.isWordLike) continue
@@ -189,6 +253,71 @@ function collectGenericPathsFromArgs(args: Record<string, unknown>, depth = 0): 
   return paths
 }
 
+function extractApplyPatchFiles(patchInput: string): Array<{ path: string; kind: 'added' | 'modified' | 'deleted' }> {
+  const out: Array<{ path: string; kind: 'added' | 'modified' | 'deleted' }> = []
+  for (const line of patchInput.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('*** Add File:')) {
+      const fp = trimmed.slice('*** Add File:'.length).trim()
+      if (fp) out.push({ path: fp, kind: 'added' })
+    } else if (trimmed.startsWith('*** Update File:')) {
+      const fp = trimmed.slice('*** Update File:'.length).trim()
+      if (fp) out.push({ path: fp, kind: 'modified' })
+    } else if (trimmed.startsWith('*** Delete File:')) {
+      const fp = trimmed.slice('*** Delete File:'.length).trim()
+      if (fp) out.push({ path: fp, kind: 'deleted' })
+    } else if (trimmed.startsWith('*** Move to:')) {
+      const fp = trimmed.slice('*** Move to:'.length).trim()
+      if (fp) out.push({ path: fp, kind: 'modified' })
+    }
+  }
+  return out
+}
+
+function extractTodoSnapshot(args: Record<string, unknown>): TodoEntry[] | undefined {
+  const rawTodos = args.todos
+  if (!Array.isArray(rawTodos) || rawTodos.length === 0) return undefined
+  const out: TodoEntry[] = []
+  for (const item of rawTodos) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const content = typeof rec.content === 'string' ? rec.content.trim() : ''
+    if (!content) continue
+    const rawStatus = typeof rec.status === 'string' ? rec.status.trim() : 'pending'
+    const status: TodoEntry['status'] = rawStatus === 'completed' || rawStatus === 'in_progress'
+      ? rawStatus
+      : 'pending'
+    out.push({ content, status })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function deriveToolResolutionKey(toolName: string, args: Record<string, unknown>): { key: string; label: string } {
+  const lowerTool = toolName.toLowerCase()
+  if (lowerTool === 'bash' && typeof args.command === 'string') {
+    const cmd = args.command.trim()
+    if (/\b(?:test|pytest|vitest|jest)\b|cargo\s+test|pnpm\s+test/i.test(cmd)) {
+      return { key: 'bash:test', label: 'bash(test)' }
+    }
+    if (/\b(?:build|tsc|vite|cargo\s+build|cargo\s+check)\b/i.test(cmd)) {
+      return { key: 'bash:build', label: 'bash(build)' }
+    }
+    if (/\b(?:lint|clippy|oxlint|eslint|fmt)\b/i.test(cmd)) {
+      return { key: 'bash:lint', label: 'bash(lint)' }
+    }
+    if (/\bgit\s+(?:push|commit|pull|rebase|merge)\b/i.test(cmd)) {
+      return { key: 'bash:git', label: 'bash(git)' }
+    }
+    const firstToken = cmd.split(/\s+/)[0] ?? 'bash'
+    return { key: `bash:${firstToken.toLowerCase()}`, label: `bash(${firstToken})` }
+  }
+  const paths = collectGenericPathsFromArgs(args)
+  if (paths.length > 0) {
+    return { key: `${lowerTool}:${paths[0]!}`, label: `${toolName}(${paths[0]!})` }
+  }
+  return { key: lowerTool, label: toolName }
+}
+
 function isSideConstraintSentence(sentence: string): boolean {
   if (sentence.length < 8 || sentence.length > 320) return false
   return CONSTRAINT_PATTERNS.some(re => re.test(sentence))
@@ -219,13 +348,13 @@ function computeDomainPrior(
 }
 
 /**
- * Downsamples candidate units uniformly while preserving the opening and latest tails
- * so the pairwise BM25+ similarity matrix stays O(MAX_CANDIDATE_UNITS^2) (< 15ms).
+ * Downsamples candidate units uniformly only on extreme transcripts (> 800 units)
+ * while preserving the opening and latest tails intact.
  */
 function capCandidates(units: SemanticUnit[]): SemanticUnit[] {
   if (units.length <= MAX_CANDIDATE_UNITS) return units
-  const headCount = 30
-  const tailCount = 90
+  const headCount = 120
+  const tailCount = 320
   const midBudget = MAX_CANDIDATE_UNITS - headCount - tailCount
   const head = units.slice(0, headCount)
   const midPool = units.slice(headCount, units.length - tailCount)
@@ -240,20 +369,25 @@ function capCandidates(units: SemanticUnit[]): SemanticUnit[] {
 }
 
 /**
- * Builds a symmetric normalized BM25+ similarity matrix using `minisearch`
- * and computes weighted TextRank centrality scores via `graphology` PageRank.
+ * Builds a sparse symmetric top-K BM25+ similarity graph using `minisearch`,
+ * computes weighted TextRank centrality via `graphology` PageRank, and discovers
+ * natural topic clusters via `graphology-communities-louvain`.
  */
-function computeBm25TextRank(units: readonly SemanticUnit[]): {
-  simMatrix: Float64Array[]
+function computeSparseGraphSignals(units: readonly SemanticUnit[]): {
+  neighbors: SparseNeighbor[][]
   scores: Float64Array
+  communityOf: Int32Array
+  communityCount: number
 } {
   const n = units.length
-  const simMatrix: Float64Array[] = Array.from({ length: n }, () => new Float64Array(n))
+  const neighbors: SparseNeighbor[][] = Array.from({ length: n }, () => [])
   const scores = new Float64Array(n)
-  if (n === 0) return { simMatrix, scores }
+  const communityOf = new Int32Array(n)
+  if (n === 0) return { neighbors, scores, communityOf, communityCount: 0 }
   if (n === 1) {
     scores[0] = units[0]!.domainPrior
-    return { simMatrix, scores }
+    communityOf[0] = 0
+    return { neighbors, scores, communityOf, communityCount: 1 }
   }
 
   const index = new MiniSearch<{ id: number; text: string }>({
@@ -264,21 +398,29 @@ function computeBm25TextRank(units: readonly SemanticUnit[]): {
   })
   index.addAll(units.map((u, idx) => ({ id: idx, text: u.text })))
 
-  // Compute raw directed BM25+ scores from each unit query to all other units.
-  const rawMax = new Float64Array(n)
+  // Compute directed top-K BM25+ similarity entries per unit.
+  const directed: Array<Map<number, number>> = Array.from({ length: n }, () => new Map())
   for (let i = 0; i < n; i++) {
     const query = units[i]!.tokens.slice(0, 32).join(' ')
     if (!query) continue
     const hits = index.search(query, { combineWith: 'OR' })
+    let maxScore = 0
+    const picked: Array<{ j: number; score: number }> = []
     for (const hit of hits) {
       const j = Number(hit.id)
       if (j === i || !Number.isFinite(hit.score) || hit.score <= 0) continue
-      simMatrix[i]![j] = hit.score
-      if (hit.score > rawMax[i]!) rawMax[i] = hit.score
+      if (hit.score > maxScore) maxScore = hit.score
+      picked.push({ j, score: hit.score })
+      if (picked.length >= KNN_TOP_K) break
+    }
+    if (maxScore <= 0) continue
+    const rowMap = directed[i]!
+    for (const item of picked) {
+      rowMap.set(item.j, item.score / maxScore)
     }
   }
 
-  // Symmetrize & normalize to [0, 1], then populate a Graphology UndirectedGraph.
+  // Symmetrize into sparse adjacency lists and populate a Graphology UndirectedGraph.
   const graph = new UndirectedGraphCtor()
   for (let i = 0; i < n; i++) {
     graph.addNode(String(i))
@@ -286,13 +428,15 @@ function computeBm25TextRank(units: readonly SemanticUnit[]): {
 
   let edgeCount = 0
   for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      const sIJ = rawMax[i]! > 0 ? simMatrix[i]![j]! / rawMax[i]! : 0
-      const sJI = rawMax[j]! > 0 ? simMatrix[j]![i]! / rawMax[j]! : 0
+    const rowI = directed[i]!
+    for (const [j, sIJ] of rowI.entries()) {
+      if (j <= i && directed[j]!.has(i)) continue
+      const sJI = directed[j]!.get(i) ?? 0
       const sym = 0.5 * (sIJ + sJI)
-      simMatrix[i]![j] = sym
-      simMatrix[j]![i] = sym
-      if (sym >= SIMILARITY_EDGE_THRESHOLD && !graph.hasEdge(String(i), String(j))) {
+      if (sym < SIMILARITY_EDGE_THRESHOLD) continue
+      neighbors[i]!.push({ idx: j, weight: sym })
+      neighbors[j]!.push({ idx: i, weight: sym })
+      if (!graph.hasEdge(String(i), String(j))) {
         graph.addEdge(String(i), String(j), { weight: sym })
         edgeCount += 1
       }
@@ -300,6 +444,7 @@ function computeBm25TextRank(units: readonly SemanticUnit[]): {
   }
 
   let prMap: Record<string, number> = {}
+  let rawCommunities: Record<string, number> = {}
   if (edgeCount > 0) {
     prMap = runPageRank(graph, {
       alpha: 0.85,
@@ -307,9 +452,13 @@ function computeBm25TextRank(units: readonly SemanticUnit[]): {
       tolerance: 1e-4,
       getEdgeWeight: 'weight',
     })
+    rawCommunities = runLouvain(graph, {
+      getEdgeWeight: 'weight',
+      resolution: 1.0,
+      rng: createDeterministicRng(),
+    })
   }
 
-  // Normalize PageRank to [0, 1] and combine with coding-agent domain priors.
   let maxPr = 0
   for (let i = 0; i < n; i++) {
     const v = prMap[String(i)] ?? (1 / n)
@@ -320,46 +469,68 @@ function computeBm25TextRank(units: readonly SemanticUnit[]): {
     scores[i] = (0.45 + 0.55 * normPr) * units[i]!.domainPrior
   }
 
-  return { simMatrix, scores }
+  // Compact Louvain community IDs; group isolated nodes (degree 0) into up to 3 temporal buckets
+  // so every isolated singleton does not dilute community-level diversity rewards.
+  const compactMap = new Map<number, number>()
+  let nextCommId = 0
+  const fallbackTemporalBase = 1_000_000
+  const temporalBuckets = Math.min(3, n)
+  for (let i = 0; i < n; i++) {
+    const key = neighbors[i]!.length > 0 && rawCommunities[String(i)] !== undefined
+      ? rawCommunities[String(i)]!
+      : fallbackTemporalBase + Math.min(temporalBuckets - 1, Math.floor((i * temporalBuckets) / n))
+    let cid = compactMap.get(key)
+    if (cid === undefined) {
+      cid = nextCommId++
+      compactMap.set(key, cid)
+    }
+    communityOf[i] = cid
+  }
+
+  return { neighbors, scores, communityOf, communityCount: Math.max(1, nextCommId) }
+}
+
+function computeTokenJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a]
+  let inter = 0
+  for (const tok of smaller) {
+    if (larger.has(tok)) inter += 1
+  }
+  const union = a.size + b.size - inter
+  return union > 0 ? inter / union : 0
 }
 
 /**
- * Lin & Bilmes (2011) budget-constrained monotone submodular maximization:
+ * Lin & Bilmes (2011) budget-constrained monotone submodular maximization over a sparse kNN graph:
  *   F(S) = L(S) + lambda * R(S),  subject to sum_{i in S} len(i) <= budget
- * with concave coverage truncation L(S), temporal-phase diversity R(S),
+ * with concave coverage truncation L(S), Louvain topic-community diversity R(S),
  * length-scaled greedy gain (gain / cost^0.7), and near-duplicate suppression.
  */
-function selectSubmodularBudgeted(
+function selectSubmodularSparse(
   units: readonly SemanticUnit[],
-  simMatrix: readonly Float64Array[],
+  neighbors: readonly SparseNeighbor[][],
   scores: Float64Array,
+  communityOf: Int32Array,
+  communityCount: number,
   charBudget: number,
 ): SemanticUnit[] {
   const n = units.length
   if (n === 0 || charBudget <= 0) return []
 
-  // Precompute coverage saturation thresholds alpha * sum_j w_{i,j} for each unit i.
   const saturation = new Float64Array(n)
   for (let i = 0; i < n; i++) {
-    let rowSum = 0
-    const row = simMatrix[i]!
-    for (let j = 0; j < n; j++) {
-      rowSum += i === j ? 1.0 : row[j]!
+    let rowSum = 1.0
+    for (const nb of neighbors[i]!) {
+      rowSum += nb.weight
     }
     saturation[i] = SUBMODULAR_ALPHA * rowSum
-  }
-
-  // Partition conversation into 3 temporal phases (early / middle / late) for diversity reward R(S).
-  const numBuckets = Math.min(3, n)
-  const bucketOf = new Int32Array(n)
-  for (let i = 0; i < n; i++) {
-    bucketOf[i] = Math.min(numBuckets - 1, Math.floor((i * numBuckets) / n))
   }
 
   const selected = new Uint8Array(n)
   const selectedList: number[] = []
   const currentCov = new Float64Array(n)
-  const bucketReward = new Float64Array(numBuckets)
+  const communityReward = new Float64Array(communityCount)
   let usedChars = 0
 
   while (true) {
@@ -371,31 +542,29 @@ function selectSubmodularBudgeted(
       const cost = units[k]!.text.length + 12
       if (selectedList.length > 0 && usedChars + cost > charBudget) continue
 
-      // Near-duplicate suppression against already-selected units.
+      const nbK = neighbors[k]!
       let redundant = false
-      const rowK = simMatrix[k]!
+      const setK = units[k]!.tokenSet
       for (const sIdx of selectedList) {
-        if (rowK[sIdx]! >= DEDUP_SIMILARITY_THRESHOLD) {
+        if (computeTokenJaccard(setK, units[sIdx]!.tokenSet) >= DEDUP_JACCARD_THRESHOLD) {
           redundant = true
           break
         }
       }
       if (redundant) continue
 
-      // Marginal gain of coverage L(S u {k}) - L(S).
-      let deltaL = 0
-      for (let i = 0; i < n; i++) {
-        const w = i === k ? 1.0 : rowK[i]!
-        if (w <= 0) continue
-        const before = Math.min(currentCov[i]!, saturation[i]!)
-        const after = Math.min(currentCov[i]! + w, saturation[i]!)
+      // Marginal gain of sparse coverage L(S u {k}) - L(S).
+      let deltaL = Math.min(currentCov[k]! + 1.0, saturation[k]!) - Math.min(currentCov[k]!, saturation[k]!)
+      for (const nb of nbK) {
+        const before = Math.min(currentCov[nb.idx]!, saturation[nb.idx]!)
+        const after = Math.min(currentCov[nb.idx]! + nb.weight, saturation[nb.idx]!)
         deltaL += after - before
       }
 
-      // Marginal gain of temporal-phase diversity R(S u {k}) - R(S).
-      const b = bucketOf[k]!
+      // Marginal gain of Louvain topic-community diversity R(S u {k}) - R(S).
+      const cid = communityOf[k]!
       const rk = scores[k]!
-      const deltaR = Math.sqrt(bucketReward[b]! + rk) - Math.sqrt(bucketReward[b]!)
+      const deltaR = Math.sqrt(communityReward[cid]! + rk) - Math.sqrt(communityReward[cid]!)
 
       const marginalGain = deltaL + SUBMODULAR_LAMBDA * deltaR + 0.15 * rk
       const ratio = marginalGain / Math.pow(Math.max(cost, 16), LENGTH_COST_EXPONENT)
@@ -410,53 +579,127 @@ function selectSubmodularBudgeted(
     selected[bestIdx] = 1
     selectedList.push(bestIdx)
     usedChars += units[bestIdx]!.text.length + 12
-    const rowBest = simMatrix[bestIdx]!
-    for (let i = 0; i < n; i++) {
-      currentCov[i] = currentCov[i]! + (i === bestIdx ? 1.0 : rowBest[i]!)
+    currentCov[bestIdx] = currentCov[bestIdx]! + 1.0
+    for (const nb of neighbors[bestIdx]!) {
+      currentCov[nb.idx] = currentCov[nb.idx]! + nb.weight
     }
-    const b = bucketOf[bestIdx]!
-    bucketReward[b] = bucketReward[b]! + scores[bestIdx]!
+    const cid = communityOf[bestIdx]!
+    communityReward[cid] = communityReward[cid]! + scores[bestIdx]!
   }
 
-  // Restore original chronological order for coherent causal reading.
   selectedList.sort((a, b) => a - b)
   return selectedList.map(i => units[i]!)
 }
 
 /**
- * Upgraded deterministic local compaction engine:
+ * Merges prior `<compacted-summary>` checkpoints line-by-line with deduplication
+ * instead of blindly mid-sentence slicing, skipping ephemeral progress/archive headers
+ * that are superseded by the fresh summary.
+ */
+function mergePriorSummaries(priorSummaries: readonly string[], budget: number): string {
+  if (priorSummaries.length === 0 || budget <= 0) return ''
+  const seen = new Set<string>()
+  const lines: string[] = []
+  let used = 0
+  let skipSection = false
+
+  // Walk newest-to-oldest summaries so fresher facts win budget first, preserving internal line order.
+  for (let s = priorSummaries.length - 1; s >= 0; s--) {
+    const rawLines = priorSummaries[s]!.split(/\r?\n/)
+    for (const rawLine of rawLines) {
+      const trimmed = rawLine.trim()
+      if (!trimmed) continue
+      if (/^#{1,4}\s+/.test(trimmed)) {
+        skipSection = /(?:完整历史归档|当前任务进度|近期工具操作记录)/.test(trimmed)
+        continue
+      }
+      if (skipSection) continue
+      const norm = trimmed.toLowerCase().replace(/\s+/g, ' ')
+      if (seen.has(norm)) continue
+      const formatted = trimmed.startsWith('- ') ? trimmed : `- ${trimmed}`
+      if (lines.length > 0 && used + formatted.length + 1 > budget) break
+      seen.add(norm)
+      lines.push(formatted)
+      used += formatted.length + 1
+    }
+    if (used >= budget) break
+  }
+  return lines.join('\n')
+}
+
+function formatFileStatusLabel(info: FileTouchInfo): string {
+  const statusText = info.status === 'added'
+    ? '新增'
+    : info.status === 'deleted'
+      ? '已删除'
+      : info.status === 'modified'
+        ? '已修改'
+        : '已读取'
+  return `${statusText}: ${[...info.actions].join(', ')}`
+}
+
+/**
+ * Upgraded deterministic local compaction engine (Direction A):
  *   1. ConPACT-style verbatim side-constraint extraction (top priority)
- *   2. Structured file read/write graph & non-zero exit/error trail
+ *   2. DSH domain state extraction: `todo_write` task board, `apply_patch` + generic file graph,
+ *      and resolved vs. unresolved error disambiguation
  *   3. Node 24 `Intl.Segmenter` hybrid CJK/code tokenizer
- *   4. `minisearch` BM25+ similarity matrix + `graphology` weighted PageRank
- *   5. Lin & Bilmes budget-constrained monotone submodular selection
+ *   4. `minisearch` sparse top-K BM25+ graph + `graphology` weighted PageRank
+ *      + `graphology-communities-louvain` topic community detection
+ *   5. Lin & Bilmes budget-constrained monotone submodular selection over topic communities
+ *   6. Optional verbatim pre-compaction transcript archive hint for on-demand `grep`/`read` lookup
  */
 export function buildAdvancedLocalCompactionSummary(
   messages: readonly RequestMessage[],
   options: LocalCompactionOptions = {},
 ): string {
+  const nativeCompact = tryLoadNativeBinding()?.compactMessagesLocal
+  if (typeof nativeCompact === 'function') {
+    try {
+      const payload = JSON.stringify({
+        messages,
+        maxChars: options.maxChars,
+        legacyFakeSummary: options.legacyFakeSummary,
+        archiveInfo: options.archiveInfo,
+      })
+      const result = nativeCompact(payload)
+      if (typeof result === 'string' && result.trim().length > 0) {
+        return result
+      }
+    } catch {
+      // Fall back transparently to the pure-TS Direction A compactor below.
+    }
+  }
   const maxChars = Math.max(1_200, options.maxChars ?? DEFAULT_MAX_SUMMARY_CHARS)
   const legacyFakeSummary = options.legacyFakeSummary
 
   const priorSummaries: string[] = []
   const sideConstraints: string[] = []
   const seenConstraints = new Set<string>()
-  const touchedFiles = new Map<string, { modified: boolean; actions: Set<string> }>()
-  const errorTrails: string[] = []
+  const touchedFiles = new Map<string, FileTouchInfo>()
+  const toolCallMeta = new Map<string, ToolCallMeta>()
+  const errorTrails: ErrorTrailEntry[] = []
   const recentToolActions: string[] = []
+  let latestTodos: TodoEntry[] | undefined
   const rawUnits: Array<{ role: 'user' | 'assistant'; text: string; turnOrder: number }> = []
 
-  const recordFile = (filePath: string, toolName: string) => {
+  const recordFile = (
+    filePath: string,
+    toolName: string,
+    explicitStatus?: 'added' | 'modified' | 'deleted',
+  ) => {
     const clean = filePath.trim()
     if (!clean) return
     let entry = touchedFiles.get(clean)
     if (!entry) {
-      entry = { modified: false, actions: new Set() }
+      entry = { status: 'read', actions: new Set() }
       touchedFiles.set(clean, entry)
     }
     entry.actions.add(toolName)
-    if (WRITE_TOOL_RE.test(toolName)) {
-      entry.modified = true
+    if (explicitStatus) {
+      entry.status = explicitStatus
+    } else if (WRITE_TOOL_RE.test(toolName) && entry.status === 'read') {
+      entry.status = 'modified'
     }
   }
 
@@ -466,14 +709,35 @@ export function buildAdvancedLocalCompactionSummary(
 
     if (m.role === 'tool') {
       const rawTool = stripReminders(extractPlainText(m))
-      if (rawTool && (m.isError || /\[exit code:\s*[1-9]\d*\]|\b(?:error|failed|exception|panic)\b/i.test(rawTool))) {
+      const sourceObj = (m.source && typeof m.source === 'object') ? m.source as Record<string, unknown> : undefined
+      const callId = m.toolCallId ?? (typeof sourceObj?.callId === 'string' ? sourceObj.callId : undefined)
+      const meta = callId ? toolCallMeta.get(callId) : undefined
+      const resKey = meta?.resolutionKey ?? 'tool:generic'
+      const isFailure = Boolean(
+        m.isError
+        || (rawTool && /\[exit code:\s*[1-9]\d*\]|\b(?:error|failed|exception|panic)\b/i.test(rawTool)),
+      )
+      if (isFailure && rawTool) {
         const lines = rawTool.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
         const errLine = lines.find(l => /\b(?:error|failed|exception|panic)\b/i.test(l))
         const headLine = lines[0] ?? rawTool
         const snippet = errLine && errLine !== headLine
           ? `${headLine} | ${errLine}`
           : lines.slice(0, 2).join(' | ')
-        errorTrails.push(snippet.length > 220 ? `${snippet.slice(0, 220)}…` : snippet)
+        const prefix = meta ? `[${meta.label}] ` : ''
+        const combined = `${prefix}${snippet}`
+        errorTrails.push({
+          resolutionKey: resKey,
+          snippet: combined.length > 220 ? `${combined.slice(0, 220)}…` : combined,
+          resolved: false,
+        })
+      } else if (!isFailure && meta) {
+        // Subsequent successful execution of the same tool/command/file marks earlier matching failures resolved.
+        for (const entry of errorTrails) {
+          if (!entry.resolved && entry.resolutionKey === resKey) {
+            entry.resolved = true
+          }
+        }
       }
       continue
     }
@@ -504,8 +768,18 @@ export function buildAdvancedLocalCompactionSummary(
       continue
     }
 
-    if (m.role === 'assistant' && Array.isArray(m.content)) {
+    if (m.role === 'assistant') {
       const order = turnCounter++
+      if (typeof m.content === 'string') {
+        const cleaned = stripReminders(m.content)
+        if (cleaned) {
+          for (const sentence of splitIntoUnits(cleaned)) {
+            rawUnits.push({ role: 'assistant', text: sentence, turnOrder: order })
+          }
+        }
+        continue
+      }
+      if (!Array.isArray(m.content)) continue
       for (const b of m.content as ContentBlock[]) {
         if (!b || typeof b !== 'object') continue
         if (b.type === 'text' && b.text.trim()) {
@@ -518,8 +792,26 @@ export function buildAdvancedLocalCompactionSummary(
             const parsed = JSON.parse(b.arguments) as unknown
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
               const args = parsed as Record<string, unknown>
-              for (const fp of collectGenericPathsFromArgs(args)) {
-                recordFile(fp, b.name)
+              if (b.name === 'apply_patch' && typeof args.input === 'string') {
+                for (const pf of extractApplyPatchFiles(args.input)) {
+                  recordFile(pf.path, b.name, pf.kind)
+                }
+              } else {
+                for (const fp of collectGenericPathsFromArgs(args)) {
+                  recordFile(fp, b.name)
+                }
+              }
+              if (b.name === 'todo_write') {
+                const parsedTodos = extractTodoSnapshot(args)
+                if (parsedTodos) latestTodos = parsedTodos
+              }
+              const resInfo = deriveToolResolutionKey(b.name, args)
+              if (b.id) {
+                toolCallMeta.set(b.id, {
+                  name: b.name,
+                  resolutionKey: resInfo.key,
+                  label: resInfo.label,
+                })
               }
               const preview = JSON.stringify(args).replace(/\s+/g, ' ')
               const clipped = preview.length > 130 ? `${preview.slice(0, 130)}…` : preview
@@ -535,24 +827,32 @@ export function buildAdvancedLocalCompactionSummary(
 
   const totalTurns = Math.max(1, turnCounter)
   const units: SemanticUnit[] = capCandidates(
-    rawUnits.map((u, idx) => ({
-      id: `u${idx}`,
-      idx,
-      role: u.role,
-      text: u.text,
-      tokens: tokenizeHybrid(u.text),
-      turnOrder: u.turnOrder,
-      totalTurns,
-      domainPrior: computeDomainPrior(u.text, u.role, u.turnOrder, totalTurns),
-    })),
+    rawUnits.map((u, idx) => {
+      const tokens = tokenizeHybrid(u.text)
+      return {
+        id: `u${idx}`,
+        idx,
+        role: u.role,
+        text: u.text,
+        tokens,
+        tokenSet: new Set(tokens),
+        turnOrder: u.turnOrder,
+        totalTurns,
+        domainPrior: computeDomainPrior(u.text, u.role, u.turnOrder, totalTurns),
+      }
+    }),
   )
 
+  const archiveBlock = options.archiveInfo ? formatCompactionArchiveHint(options.archiveInfo) : ''
+  const effectiveBudget = Math.max(900, maxChars - (archiveBlock ? archiveBlock.length + 2 : 0))
+
   // Budget allocation with rollover of unused section budgets to the core extractive section.
-  const constraintBudget = Math.floor(maxChars * 0.16)
-  const priorBudget = Math.floor(maxChars * 0.20)
-  const fileBudget = Math.floor(maxChars * 0.16)
-  const errorBudget = Math.floor(maxChars * 0.10)
-  const toolBudget = Math.floor(maxChars * 0.10)
+  const constraintBudget = Math.floor(effectiveBudget * 0.15)
+  const todoBudget = Math.floor(effectiveBudget * 0.12)
+  const priorBudget = Math.floor(effectiveBudget * 0.18)
+  const fileBudget = Math.floor(effectiveBudget * 0.16)
+  const errorBudget = Math.floor(effectiveBudget * 0.10)
+  const toolBudget = Math.floor(effectiveBudget * 0.08)
 
   const formatCappedList = (items: readonly string[], budget: number): string => {
     const out: string[] = []
@@ -569,33 +869,64 @@ export function buildAdvancedLocalCompactionSummary(
   const constraintBlock = sideConstraints.length > 0
     ? formatCappedList(sideConstraints.slice(-10), constraintBudget)
     : ''
-  const priorBlock = priorSummaries.length > 0
-    ? priorSummaries[priorSummaries.length - 1]!.slice(0, priorBudget)
+  const todoBlock = latestTodos && latestTodos.length > 0
+    ? formatCappedList(
+      latestTodos.map((t) => {
+        const mark = t.status === 'completed' ? '[x]' : (t.status === 'in_progress' ? '[/]' : '[ ]')
+        return `${mark} ${t.content}`
+      }),
+      todoBudget,
+    )
     : ''
+  const priorBlock = mergePriorSummaries(priorSummaries, priorBudget)
 
+  const statusRank = (s: FileTouchInfo['status']): number => {
+    if (s === 'added' || s === 'modified' || s === 'deleted') return 1
+    return 0
+  }
   const sortedFiles = [...touchedFiles.entries()]
-    .sort((a, b) => Number(b[1].modified) - Number(a[1].modified))
-    .slice(0, 30)
-    .map(([fp, info]) => `\`${fp}\` [${info.modified ? '已修改' : '已读取'}: ${[...info.actions].join(', ')}]`)
+    .sort((a, b) => statusRank(b[1].status) - statusRank(a[1].status))
+    .slice(0, 35)
+    .map(([fp, info]) => `\`${fp}\` [${formatFileStatusLabel(info)}]`)
   const fileBlock = sortedFiles.length > 0 ? formatCappedList(sortedFiles, fileBudget) : ''
 
-  const errorBlock = errorTrails.length > 0
-    ? formatCappedList(errorTrails.slice(-6), errorBudget)
-    : ''
+  const unresolvedErrors = errorTrails.filter(e => !e.resolved)
+  const resolvedErrorCount = errorTrails.length - unresolvedErrors.length
+  const errorLines = unresolvedErrors.length > 0
+    ? unresolvedErrors.slice(-6).map(e => e.snippet)
+    : (resolvedErrorCount > 0 ? [`前期 ${resolvedErrorCount} 条构建/测试/工具报错均已在后续执行中验证通过。`] : [])
+  const errorBlock = errorLines.length > 0 ? formatCappedList(errorLines, errorBudget) : ''
+
   const toolBlock = recentToolActions.length > 0
     ? formatCappedList(recentToolActions.slice(-8).map(a => `\`${a}\``), toolBudget)
     : ''
 
   const fixedUsed =
-    constraintBlock.length + priorBlock.length + fileBlock.length + errorBlock.length + toolBlock.length + 220
-  const coreBudget = Math.max(800, maxChars - fixedUsed)
+    constraintBlock.length
+    + todoBlock.length
+    + priorBlock.length
+    + fileBlock.length
+    + errorBlock.length
+    + toolBlock.length
+    + 260
+  const coreBudget = Math.max(800, effectiveBudget - fixedUsed)
 
-  const { simMatrix, scores } = computeBm25TextRank(units)
-  const selectedUnits = selectSubmodularBudgeted(units, simMatrix, scores, coreBudget)
+  const { neighbors, scores, communityOf, communityCount } = computeSparseGraphSignals(units)
+  const selectedUnits = selectSubmodularSparse(
+    units,
+    neighbors,
+    scores,
+    communityOf,
+    communityCount,
+    coreBudget,
+  )
 
   const sections: string[] = []
   if (constraintBlock) {
     sections.push(`### 硬性约束与用户偏好\n${constraintBlock}`)
+  }
+  if (todoBlock) {
+    sections.push(`### 当前任务进度\n${todoBlock}`)
   }
   if (priorBlock) {
     sections.push(`### 既有检查点基线\n${priorBlock}`)
@@ -614,6 +945,12 @@ export function buildAdvancedLocalCompactionSummary(
     sections.push(`### 近期工具操作记录\n${toolBlock}`)
   }
 
-  const assembled = sections.join('\n\n').trim() || '会话已完成上下文检查点归档，可按最新指令继续执行。'
-  return assembled.length > maxChars ? `${assembled.slice(0, maxChars)}\n…` : assembled
+  let body = sections.join('\n\n').trim() || '会话已完成上下文检查点归档，可按最新指令继续执行。'
+  if (body.length > effectiveBudget) {
+    body = `${body.slice(0, effectiveBudget)}\n…`
+  }
+  if (archiveBlock) {
+    return `${body}\n\n${archiveBlock}`
+  }
+  return body
 }

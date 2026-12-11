@@ -1,0 +1,14 @@
+[package]
+name = "dsh-gemini-compactor"
+version = "0.1.0"
+description = "High-performance Rust extractive & structural compaction engine for DSH Gemini"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jieba-rs = "0.7"
+petgraph = "0.7"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"

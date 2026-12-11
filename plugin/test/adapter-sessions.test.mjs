@@ -476,7 +476,8 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
       .filter(ch => ch.type === 'text-delta')
       .map(ch => ch.text)
       .join('')
-    assert.equal(summaryText, 'ok_3', 'Compaction must stream Gemini real checkpoint summary back to DSH')
+    assert.match(summaryText, /^ok_3\b/, 'Compaction must stream Gemini real checkpoint summary back to DSH')
+    assert.match(summaryText, /### 完整历史归档（按需回查）/, 'Compaction must include archive lookup hint')
     assert.equal(compactionCallChunks.at(-1).reason.kind, 'stop')
 
     // 3b. Next turn after DSH commits <compacted-summary> (shrinking `messages` and retaining tail):

@@ -295,10 +295,7 @@ export class GeminiDesktopAdapter {
         tokenTracker: this.tokenTracker,
         lastKnownModel: this.lastKnownModel,
         onTurnComplete: this.onTurnComplete,
-        isSessionBusy: (compactSid) => (
-          this.sessionQueue.isLocked(`session:${compactSid}`)
-          || Boolean(this.activeRegistry.getTurn?.(compactSid))
-        ),
+        activeRegistry: this.activeRegistry,
         freeAuxClient: this.freeAuxClient,
         streamIdleTimeoutMs: this.streamIdleTimeoutMs,
         logger: this.logger,

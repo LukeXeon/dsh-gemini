@@ -567,7 +567,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             ? 'Tool call cancelled because a new user message interrupted the turn'
             : cancelReason === 'context-injection'
               ? 'Tool call cancelled because updated session context interrupted the turn'
-              : 'Tool call cancelled because the DSH turn was already stopped'
+              : cancelReason === 'compaction'
+                ? 'Tool call cancelled because context compaction interrupted the turn'
+                : 'Tool call cancelled because the DSH turn was already stopped'
           return {
             content: [{ type: 'text', text }],
             isError: true,

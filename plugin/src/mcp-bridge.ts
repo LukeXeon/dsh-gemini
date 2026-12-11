@@ -19,7 +19,7 @@ export type McpToolContentBlock =
   | { type: 'text'; text: string }
   | { type: 'image'; data: string; mimeType: string }
 
-export type McpInterruptReason = 'user-steer' | 'context-injection'
+export type McpInterruptReason = 'user-steer' | 'context-injection' | 'compaction'
 
 export interface McpExecuteToolResult {
   content: McpToolContentBlock[]
@@ -468,7 +468,9 @@ export class McpBridgeServer {
       }
       const durationMs = Date.now() - started
       const interruptReason = res.nonErrorCancelReason
-      const isExpectedInterrupt = interruptReason === 'user-steer' || interruptReason === 'context-injection'
+      const isExpectedInterrupt = interruptReason === 'user-steer'
+        || interruptReason === 'context-injection'
+        || interruptReason === 'compaction'
       const ok = !res.isError || isExpectedInterrupt
       if (!ok) this._failedCalls++
       const errText = !ok

@@ -670,7 +670,7 @@ test('tools/change broadcasts MCP notifications/tools/list_changed over GET /mcp
   }
 })
 
-test('McpBridgeServer does not count user-steer or context-injection cancellations as failed calls', async () => {
+test('McpBridgeServer does not count user-steer, context-injection, or compaction cancellations as failed calls', async () => {
   let mode = 'user-steer'
   const bridge = new McpBridgeServer('interrupt-test-token', {
     listTools: () => [
@@ -689,6 +689,13 @@ test('McpBridgeServer does not count user-steer or context-injection cancellatio
           content: [{ type: 'text', text: 'Tool call cancelled because updated session context interrupted the turn' }],
           isError: true,
           nonErrorCancelReason: 'context-injection',
+        }
+      }
+      if (mode === 'compaction') {
+        return {
+          content: [{ type: 'text', text: 'Tool call cancelled because context compaction interrupted the turn' }],
+          isError: true,
+          nonErrorCancelReason: 'compaction',
         }
       }
       return {
@@ -727,22 +734,29 @@ test('McpBridgeServer does not count user-steer or context-injection cancellatio
     assert.equal(ctxJson.result.isError, true, 'wire MCP response keeps isError=true')
     assert.equal(ctxJson.result.nonErrorCancelReason, undefined, 'internal hint is stripped from wire response')
 
+    mode = 'compaction'
+    const compactJson = await callTool(3)
+    assert.equal(compactJson.result.isError, true, 'wire MCP response keeps isError=true')
+    assert.equal(compactJson.result.nonErrorCancelReason, undefined, 'internal hint is stripped from wire response')
+
     let stats = bridge.getStats()
-    assert.equal(stats.totalCalls, 2)
-    assert.equal(stats.failedCalls, 0, 'steer and context-injection cancellations must not increment failedCalls')
+    assert.equal(stats.totalCalls, 3)
+    assert.equal(stats.failedCalls, 0, 'steer, context-injection, and compaction cancellations must not increment failedCalls')
     assert.equal(stats.minuteBuckets[0].failed, 0)
-    assert.equal(stats.minuteBuckets[0].ok, 2)
+    assert.equal(stats.minuteBuckets[0].ok, 3)
     assert.equal(stats.toolMetrics[0].failed, 0)
     assert.equal(stats.recentCalls[0].ok, true)
-    assert.equal(stats.recentCalls[0].interruptReason, 'context-injection')
+    assert.equal(stats.recentCalls[0].interruptReason, 'compaction')
     assert.equal(stats.recentCalls[1].ok, true)
-    assert.equal(stats.recentCalls[1].interruptReason, 'user-steer')
+    assert.equal(stats.recentCalls[1].interruptReason, 'context-injection')
+    assert.equal(stats.recentCalls[2].ok, true)
+    assert.equal(stats.recentCalls[2].interruptReason, 'user-steer')
 
     mode = 'real-error'
-    const errJson = await callTool(3)
+    const errJson = await callTool(4)
     assert.equal(errJson.result.isError, true)
     stats = bridge.getStats()
-    assert.equal(stats.totalCalls, 3)
+    assert.equal(stats.totalCalls, 4)
     assert.equal(stats.failedCalls, 1, 'genuine tool errors still increment failedCalls')
     assert.equal(stats.recentCalls[0].ok, false)
     assert.equal(stats.recentCalls[0].interruptReason, undefined)

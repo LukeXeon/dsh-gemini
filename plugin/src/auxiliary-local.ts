@@ -9,12 +9,18 @@ import {
 } from './adapter-prompt.js'
 import { ABORTED_FINISH_CHUNK, finishError, usageOfStep } from './adapter-failure.js'
 import type { FreeAuxClient } from './aux-llm.js'
+import {
+  archiveCompactionTranscript,
+  formatCompactionArchiveHint,
+  type CompactionArchiveInfo,
+} from './compaction-archive.js'
 import { buildAdvancedLocalCompactionSummary } from './local-compactor.js'
 import type { SessionSyncStore } from './session-sync.js'
 import type { SessionTitleTracker } from './title-tracker.js'
 import type { TokenUsageTracker } from './tokenizer.js'
 import {
   allocateClientTurnId,
+  type ActiveSessionRegistry,
   type SessionTurnQueue,
   type TurnConcurrencyGate,
 } from './turn-bridge.js'
@@ -114,8 +120,9 @@ export function buildAuxiliaryPrompt(options: GenerateOptions): string {
 export function buildStructuredCompactionSummary(
   messages: readonly RequestMessage[],
   legacyFakeSummary?: string,
+  archiveInfo?: CompactionArchiveInfo,
 ): string {
-  return buildAdvancedLocalCompactionSummary(messages, { legacyFakeSummary })
+  return buildAdvancedLocalCompactionSummary(messages, { legacyFakeSummary, archiveInfo })
 }
 
 export async function* emitStaticTextResponse(
@@ -142,6 +149,7 @@ export interface CompactionStreamDeps {
   tokenTracker?: TokenUsageTracker
   lastKnownModel: string | null
   onTurnComplete?: () => void
+  activeRegistry?: ActiveSessionRegistry
   isSessionBusy?: (sid: string) => boolean
   freeAuxClient?: FreeAuxClient
   streamIdleTimeoutMs?: number
@@ -153,6 +161,7 @@ async function* runBusyOrUnboundCompactionFallback(
   deps: CompactionStreamDeps,
   reason: string,
   sessionLabel: string,
+  archiveInfo?: CompactionArchiveInfo,
 ): AsyncIterable<StreamChunk> {
   if (deps.freeAuxClient) {
     deps.logger?.debug?.(
@@ -163,7 +172,10 @@ async function* runBusyOrUnboundCompactionFallback(
       deps.logger?.debug?.(
         `dsh-gemini compaction succeeded via free auxiliary model (${outcome.source}) for session ${sessionLabel}`,
       )
-      yield* emitStaticTextResponse(outcome.text, options.signal)
+      const finalText = archiveInfo
+        ? `${outcome.text}\n\n${formatCompactionArchiveHint(archiveInfo)}`
+        : outcome.text
+      yield* emitStaticTextResponse(finalText, options.signal)
       return
     }
     if (outcome.aborted || options.signal?.aborted) {
@@ -178,7 +190,11 @@ async function* runBusyOrUnboundCompactionFallback(
       `dsh-gemini compaction falling back to local compactor for session ${sessionLabel} (reason=${reason})`,
     )
   }
-  const localSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
+  const localSummary = buildStructuredCompactionSummary(
+    options.messages,
+    FAKE_COMPACTION_SUMMARY,
+    archiveInfo,
+  )
   yield* emitStaticTextResponse(localSummary, options.signal)
 }
 
@@ -200,6 +216,23 @@ export async function* runCompactionStream(
   }
 
   const compactSid = options.sessionId ? String(options.sessionId) : undefined
+  const archiveInfo = archiveCompactionTranscript(options.messages, compactSid)
+
+  // If the session currently has an active/parked Gemini turn (e.g. awaiting MCP tool results
+  // before pre-step compaction), interrupt it cleanly with `'compaction'` (non-error cancel)
+  // so Gemini can perform native in-thread compaction on the existing chat immediately.
+  if (compactSid && deps.activeRegistry?.getTurn) {
+    const existing = deps.activeRegistry.getTurn(compactSid)
+    if (existing) {
+      deps.activeRegistry.markAborted?.(compactSid, 'compaction')
+      deps.activeRegistry.deleteTurn?.(compactSid, existing)
+      await existing.disposeAndSettle(true, true, 'compaction')
+      if (options.signal?.aborted) {
+        yield ABORTED_FINISH_CHUNK
+        return
+      }
+    }
+  }
 
   let boundChatId = compactSid ? deps.syncStore.getKnownChatId(compactSid) : undefined
   if (!boundChatId) {
@@ -210,7 +243,7 @@ export async function* runCompactionStream(
   }
 
   if (!boundChatId) {
-    yield* runBusyOrUnboundCompactionFallback(options, deps, 'unbound', compactSid ?? 'unknown')
+    yield* runBusyOrUnboundCompactionFallback(options, deps, 'unbound', compactSid ?? 'unknown', archiveInfo)
     return
   }
 
@@ -223,13 +256,14 @@ export async function* runCompactionStream(
       deps,
       sessionBusy ? 'busy' : 'locked',
       compactSid ?? boundChatId,
+      archiveInfo,
     )
     return
   }
 
   const releaseSession = await deps.sessionQueue.acquireWithDeadline(queueKey, 1_500, options.signal)
   if (releaseSession === 'busy') {
-    yield* runBusyOrUnboundCompactionFallback(options, deps, 'deadline', compactSid ?? boundChatId)
+    yield* runBusyOrUnboundCompactionFallback(options, deps, 'deadline', compactSid ?? boundChatId, archiveInfo)
     return
   }
   if (releaseSession === 'aborted') {
@@ -374,7 +408,11 @@ export async function* runCompactionStream(
   }
 
   if (!blockOpened || !emittedSummary.trim()) {
-    const fallbackSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
+    const fallbackSummary = buildStructuredCompactionSummary(
+      options.messages,
+      FAKE_COMPACTION_SUMMARY,
+      archiveInfo,
+    )
     if (!blockOpened) {
       yield { type: 'block-start', index: 0, blockType: 'text' }
     }
@@ -383,6 +421,12 @@ export async function* runCompactionStream(
     yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
     return
+  }
+
+  if (archiveInfo) {
+    const hintDelta = `\n\n${formatCompactionArchiveHint(archiveInfo)}`
+    emittedSummary += hintDelta
+    yield { type: 'text-delta', index: 0, text: hintDelta }
   }
 
   yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedSummary } }

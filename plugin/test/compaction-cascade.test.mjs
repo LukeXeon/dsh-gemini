@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import {
@@ -9,8 +12,10 @@ import {
 } from '../dist/aux-llm.js'
 import {
   buildAdvancedLocalCompactionSummary,
+  isNativeCompactorAvailable,
   tokenizeHybrid,
 } from '../dist/local-compactor.js'
+import { archiveCompactionTranscript } from '../dist/compaction-archive.js'
 import { GeminiDesktopAdapter } from '../dist/adapter.js'
 import { runCompactionStream } from '../dist/auxiliary-local.js'
 import { SessionSyncStore } from '../dist/session-sync.js'
@@ -318,6 +323,125 @@ test('local-compactor: preserves early constraints, deduplicates repetitive turn
   assert.ok(repeatMatches.length <= 3, `Expected repetitive chatter to be deduplicated, got ${repeatMatches.length}`)
 })
 
+test('local-compactor (Direction A): extracts apply_patch files, todo_write board, disambiguates resolved errors, handles string assistant, and appends readable archive hint', () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-compact-archive-test-'))
+  try {
+    const messages = [
+      {
+        role: 'user',
+        content: '请用 apply_patch 升级本地压缩器，不要破坏现有 MCP 协议契约。',
+      },
+      {
+        role: 'assistant',
+        content: '收到，我将同时解析 apply_patch 文件变更、todo_write 任务板并做报错消歧。',
+      },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool-call',
+            id: 'call_todo',
+            name: 'todo_write',
+            arguments: JSON.stringify({
+              todos: [
+                { content: '安装 graphology-communities-louvain', status: 'completed' },
+                { content: '升级 local-compactor.ts 算法', status: 'in_progress' },
+                { content: '推送代码到远端', status: 'pending' },
+              ],
+            }),
+          },
+          {
+            type: 'tool-call',
+            id: 'call_patch',
+            name: 'apply_patch',
+            arguments: JSON.stringify({
+              input: [
+                '*** Begin Patch',
+                '*** Add File: plugin/src/compaction-archive.ts',
+                '+export const ok = true',
+                '*** Update File: plugin/src/local-compactor.ts',
+                '@@',
+                '-old',
+                '+new',
+                '*** Delete File: plugin/src/obsolete.ts',
+                '*** End Patch',
+              ].join('\n'),
+            }),
+          },
+          {
+            type: 'tool-call',
+            id: 'call_build_fail',
+            name: 'bash',
+            arguments: JSON.stringify({ command: 'cd plugin && pnpm build' }),
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_build_fail',
+        isError: true,
+        content: 'src/mcp-bridge.ts(387,50): error TS2345: Type mismatch\n[exit code: 2]',
+      },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool-call',
+            id: 'call_build_ok',
+            name: 'bash',
+            arguments: JSON.stringify({ command: 'cd plugin && pnpm build' }),
+          },
+          {
+            type: 'tool-call',
+            id: 'call_lint_fail',
+            name: 'bash',
+            arguments: JSON.stringify({ command: './scripts/lint.sh' }),
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_build_ok',
+        isError: false,
+        content: 'built in 266ms\n[exit code: 0]',
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_lint_fail',
+        isError: true,
+        content: 'clippy error: unused variable x\n[exit code: 1]',
+      },
+    ]
+
+    const archiveInfo = archiveCompactionTranscript(messages, 'sess_dir_a', { baseDir: tempDir, now: 1700000000000 })
+    assert.ok(archiveInfo, 'archiveCompactionTranscript should write archive file')
+    assert.equal(existsSync(archiveInfo.path), true)
+    const archiveText = readFileSync(archiveInfo.path, 'utf8')
+    assert.match(archiveText, /TS2345: Type mismatch/)
+    assert.match(archiveText, /compaction-archive\.ts/)
+
+    const summary = buildAdvancedLocalCompactionSummary(messages, { maxChars: 4_000, archiveInfo })
+    assert.match(summary, /### 当前任务进度/)
+    assert.match(summary, /\[x\] 安装 graphology-communities-louvain/)
+    assert.match(summary, /\[\/\] 升级 local-compactor\.ts 算法/)
+    assert.match(summary, /\[ \] 推送代码到远端/)
+    assert.match(summary, /plugin\/src\/compaction-archive\.ts.*新增/)
+    assert.match(summary, /plugin\/src\/local-compactor\.ts.*已修改/)
+    assert.match(summary, /plugin\/src\/obsolete\.ts.*已删除/)
+    // Resolved build error should be superseded; unresolved lint error must remain visible.
+    assert.doesNotMatch(summary, /TS2345/)
+    assert.match(summary, /clippy error: unused variable x/)
+    // String-content assistant message must not be skipped.
+    assert.match(summary, /解析 apply_patch 文件变更/)
+    // Archive lookup hint must include the exact readable file path and grep/read guidance.
+    assert.match(summary, /### 完整历史归档（按需回查）/)
+    assert.ok(summary.includes(archiveInfo.path))
+    assert.match(summary, /grep.*read/i)
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
 test('buildCompactionOpenAiMessages & sanitizeCompactionOutput enforce bounds and strip think blocks', () => {
   const hugeMessages = Array.from({ length: 40 }, (_, i) => ({
     role: i % 2 === 0 ? 'user' : 'assistant',
@@ -478,4 +602,54 @@ test('runCompactionStream: emits block-end and finishError when stream errors or
   assert.equal(finishOk?.reason?.kind, 'stop')
   assert.equal(trackerOk.getStats().turns, 1)
   assert.equal(trackerOk.getSessionWatermark('sess-compact-ok'), undefined)
+})
+
+test('local-compactor: Rust native N-API compactor is loaded and compacts multi-topic long conversations fast', () => {
+  assert.equal(isNativeCompactorAvailable(), true, 'Expected Rust native compactor exported by dsh-gemini-xpc.node')
+
+  const messages = [
+    {
+      role: 'user',
+      content: '规则：严禁暴露内部 API key，必须保持 Rust 原生压缩与 TS 回退零配置自动切换。',
+    },
+    {
+      role: 'assistant',
+      content: '话题一（数据库迁移）：已完成 PostgreSQL schema v12 索引迁移脚本 `migrations/012_add_idx.sql`，消除了慢查询。',
+    },
+    {
+      role: 'assistant',
+      content: '话题二（鉴权模块）：修复了 `auth/jwt_verifier.rs` 中的时钟偏移校验 bug，补充了 12 个单测。',
+    },
+    {
+      role: 'assistant',
+      content: '话题三（前端渲染）：重构了 `web/src/TraceTable.tsx` 的虚拟滚动与取消标签展示。',
+    },
+  ]
+
+  for (let i = 0; i < 120; i++) {
+    messages.push({
+      role: 'assistant',
+      content: `第 ${i} 轮常规心跳巡检完成，当前服务状态健康，延迟稳定在正常范围内。`,
+    })
+  }
+
+  const start = performance.now()
+  const summary = buildAdvancedLocalCompactionSummary(messages, {
+    maxChars: 2_800,
+    archiveInfo: {
+      path: '/tmp/dsh-gemini-compaction/sess_native/compact-1.md',
+      messageCount: messages.length,
+      lineCount: 400,
+    },
+  })
+  const elapsedMs = performance.now() - start
+
+  assert.ok(elapsedMs < 1_000, `Expected Rust native compactor < 1000ms, got ${elapsedMs.toFixed(1)}ms`)
+  assert.match(summary, /严禁暴露内部 API key/)
+  assert.match(summary, /012_add_idx\.sql/)
+  assert.match(summary, /jwt_verifier\.rs/)
+  assert.match(summary, /TraceTable\.tsx/)
+  assert.match(summary, /\/tmp\/dsh-gemini-compaction\/sess_native\/compact-1\.md/)
+  const heartbeatRepeats = summary.match(/常规心跳巡检完成/g) ?? []
+  assert.ok(heartbeatRepeats.length <= 2, `Expected repetitive heartbeat deduplicated, got ${heartbeatRepeats.length}`)
 })

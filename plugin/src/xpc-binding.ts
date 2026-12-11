@@ -21,9 +21,12 @@ export interface XpcTransport {
 interface NativeBindingModule {
   defaultXpcServiceName(): string
   NativeXpcClient: new (serviceName?: string) => XpcTransport
+  compactMessagesLocal?(inputJson: string): string
+  tokenizeHybridNative?(text: string): string[]
 }
 
 let cachedBinding: NativeBindingModule | null = null
+let nativeLoadAttempted = false
 let testTransportFactory: ((serviceName?: string) => XpcTransport) | null = null
 
 export function setXpcTransportFactoryForTest(
@@ -49,7 +52,19 @@ export function loadNativeXpcBinding(): NativeBindingModule {
   const require = createRequire(import.meta.url)
   const addonPath = resolveAddonPath()
   cachedBinding = require(addonPath) as NativeBindingModule
+  nativeLoadAttempted = true
   return cachedBinding
+}
+
+export function tryLoadNativeBinding(): NativeBindingModule | null {
+  if (cachedBinding) return cachedBinding
+  if (nativeLoadAttempted) return null
+  nativeLoadAttempted = true
+  try {
+    return loadNativeXpcBinding()
+  } catch {
+    return null
+  }
 }
 
 export function createNativeXpcTransport(serviceName?: string): XpcTransport {

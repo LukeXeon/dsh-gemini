@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/xpc",
     "crates/daemon",
+    "crates/compactor",
     "crates/napi",
 ]
 

@@ -9,6 +9,7 @@ rust-version.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+dsh-gemini-compactor = { path = "../compactor" }
 dsh-gemini-xpc = { path = "../xpc" }
 napi = { version = "3", default-features = false, features = ["dyn-symbols", "napi8", "async", "tokio_rt"] }
 napi-derive = "3"

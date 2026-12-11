@@ -69,7 +69,7 @@ export class TurnConcurrencyGate {
   }
 }
 
-export type NonErrorCancelReason = 'user-steer' | 'context-injection'
+export type NonErrorCancelReason = 'user-steer' | 'context-injection' | 'compaction'
 
 export interface McpToolResult {
   content: McpToolContentBlock[]
@@ -652,7 +652,9 @@ export class ActiveTurnController {
       ? 'Tool call cancelled because a new user message interrupted the turn'
       : cancelReason === 'context-injection'
         ? 'Tool call cancelled because updated session context interrupted the turn'
-        : 'Tool call cancelled because the DSH turn ended'
+        : cancelReason === 'compaction'
+          ? 'Tool call cancelled because context compaction interrupted the turn'
+          : 'Tool call cancelled because the DSH turn ended'
     const cancelResult: McpToolResult = {
       content: [{ type: 'text', text: cancelText }],
       isError: true,
