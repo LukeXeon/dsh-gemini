@@ -219,22 +219,26 @@ test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn whil
   assert.equal(step2Chunks.some(c => c.type === 'tool-call-delta'), false)
 })
 
-test('L3: unacknowledged parked human steer stays before syncedCount watermark so next turn replays it', async () => {
+test('L3: mid-turn human steer interrupts parked Gemini turn and delivers steer + tool output via a real user turn', async () => {
   const registry = new TurnBridgeRegistry()
-  let finishTurn
   const sentPrompts = []
+  const sentChatIds = []
+  const stopCalls = []
   const daemon = createMockDaemon({
+    stopTurn: async (turnId) => {
+      stopCalls.push(turnId)
+      return { stopped: true, submitted: true }
+    },
     sendTurnStream: async function* (payload, signal) {
       sentPrompts.push(payload.text)
+      sentChatIds.push(payload.chatId)
       yield { type: 'started', chatId: 'chat_l3' }
       yield { type: 'observation', chatId: 'chat_l3', steps: [], markdown: 'Working on original task...' }
       if (sentPrompts.length === 1) {
         await new Promise((resolve) => {
-          finishTurn = resolve
           signal?.addEventListener('abort', () => resolve(), { once: true })
         })
-        // Model finishes with identical markdown (zero new text after seeing the human steer).
-        yield { type: 'done', chatId: 'chat_l3', markdown: 'Working on original task...', reason: 'completed' }
+        yield { type: 'done', chatId: 'chat_l3', markdown: 'Working on original task...', reason: 'stopped' }
       } else {
         yield { type: 'done', chatId: 'chat_l3', markdown: 'Switched to plan B as requested.', reason: 'completed' }
       }
@@ -255,14 +259,14 @@ test('L3: unacknowledged parked human steer stays before syncedCount watermark s
   const toolBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
 
   // User steers mid-turn while parked.
-  const steerMsg = { role: 'user', content: 'Stop plan A and do plan B instead' }
+  const steerMsg = { role: 'user', content: 'Stop plan A and do plan B instead', source: { kind: 'user', rpcId: 'rpc-steer' } }
   const step2Messages = [
     msg1,
     { role: 'assistant', content: [toolBlock], source: { replayState: step1Chunks.at(-1).replayState } },
     { role: 'tool', toolCallId: toolBlock.id, content: [{ type: 'text', text: 'file contents' }], isError: false },
     steerMsg,
   ]
-  const step2 = drain(adapter, {
+  const step2Chunks = await drain(adapter, {
     provider: 'gemini-desktop',
     model: 'Carbon',
     sessionId: 'sess_l3',
@@ -270,32 +274,91 @@ test('L3: unacknowledged parked human steer stays before syncedCount watermark s
   })
 
   const mcpRes = await call1Promise
-  const mcpText = mcpRes.content.map(b => b.text).join('\n')
-  assert.match(mcpText, /<dsh-user-steer priority="high">/)
-  assert.match(mcpText, /Stop plan A and do plan B instead/)
+  assert.equal(mcpRes.isError, true, 'parked MCP call must be cancelled rather than smuggling user steer into 3P tool output')
+  assert.equal(stopCalls.length, 1, 'parked Gemini turn must be stopped on direct user steer')
+  assert.equal(sentPrompts.length, 2, 'steer must open a real Gemini user turn')
+  assert.equal(sentChatIds[1], 'chat_l3', 'interrupted steer turn must reuse the same Gemini chat')
+  assert.match(sentPrompts[1], /<dsh-tool-results>/)
+  assert.match(sentPrompts[1], /file contents/)
+  assert.match(sentPrompts[1], /Stop plan A and do plan B instead/)
 
-  // Gemini ends the turn without emitting any new text after the steer.
-  finishTurn()
-  const step2Chunks = await step2
   const step2Finish = step2Chunks.at(-1)
   assert.equal(step2Finish.reason.kind, 'stop')
-  // syncedCount must NOT swallow index 3 (steerMsg)!
-  assert.equal(step2Finish.replayState.response.syncedCount, 3)
+  assert.equal(step2Finish.replayState.response.syncedCount, step2Messages.length + 1)
+})
 
-  // Next turn's delta prompt must still include `steerMsg`!
-  const turn2Messages = [
-    ...step2Messages,
-    { role: 'assistant', content: 'Working on original task...', source: { replayState: step2Finish.replayState } },
-    { role: 'user', content: 'Did you switch to plan B?' },
-  ]
-  const turn2Chunks = await drain(adapter, {
+test('L3b: mid-turn context injection (user-approval + runtime-context) interrupts parked turn instead of smuggling <system-reminder> into MCP output', async () => {
+  const registry = new TurnBridgeRegistry()
+  const sentPrompts = []
+  const sentChatIds = []
+  const stopCalls = []
+  const daemon = createMockDaemon({
+    stopTurn: async (turnId) => {
+      stopCalls.push(turnId)
+      return { stopped: true, submitted: true }
+    },
+    sendTurnStream: async function* (payload, signal) {
+      sentPrompts.push(payload.text)
+      sentChatIds.push(payload.chatId)
+      yield { type: 'started', chatId: 'chat_l3b' }
+      yield { type: 'observation', chatId: 'chat_l3b', steps: [], markdown: 'Running tests...' }
+      if (sentPrompts.length === 1) {
+        await new Promise((resolve) => {
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        yield { type: 'done', chatId: 'chat_l3b', markdown: 'Running tests...', reason: 'stopped' }
+      } else {
+        yield { type: 'done', chatId: 'chat_l3b', markdown: 'Noted approval policy update and continuing.', reason: 'completed' }
+      }
+    },
+  })
+
+  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const msg1 = { role: 'user', content: 'Run full test suite', source: { kind: 'user', rpcId: 'rpc-1' } }
+  const step1 = drain(adapter, {
     provider: 'gemini-desktop',
     model: 'Carbon',
-    sessionId: 'sess_l3',
-    messages: turn2Messages,
+    sessionId: 'sess_l3b',
+    messages: [msg1],
   })
-  assert.equal(turn2Chunks.at(-1).reason.kind, 'stop')
-  assert.match(sentPrompts[1], /Stop plan A and do plan B instead/)
+  await new Promise(r => setTimeout(r, 25))
+  const call1Promise = registry.dispatchMcpToolCall('sess_l3b', 'job_output', { job_id: 'bash-1', wait: false })
+  const step1Chunks = await step1
+  const toolBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+
+  // Mid-turn policy change + runtime-context snapshot (exact pattern that previously triggered 3p_tool_sybill_policy).
+  const step2Messages = [
+    msg1,
+    { role: 'assistant', content: [toolBlock], source: { replayState: step1Chunks.at(-1).replayState } },
+    { role: 'tool', toolCallId: toolBlock.id, content: [{ type: 'text', text: 'all 104 tests passed' }], isError: false },
+    {
+      role: 'user',
+      content: 'The user changed the approval policy from "ask the user for approval" to "never ask the user for approval".',
+      source: { kind: 'user-approval' },
+    },
+    {
+      role: 'user',
+      content: '<system-reminder>\nThe following information describes your current session. Approval prompts are disabled.\n</system-reminder>',
+      source: { kind: 'runtime-context' },
+    },
+  ]
+  const step2Chunks = await drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Carbon',
+    sessionId: 'sess_l3b',
+    messages: step2Messages,
+  })
+
+  const mcpRes = await call1Promise
+  assert.equal(mcpRes.isError, true, 'parked MCP call must be cancelled so <system-reminder> is never sent in 3P tool output')
+  assert.equal(stopCalls.length, 1)
+  assert.equal(sentPrompts.length, 2)
+  assert.equal(sentChatIds[1], 'chat_l3b')
+  assert.match(sentPrompts[1], /<dsh-tool-results>/)
+  assert.match(sentPrompts[1], /all 104 tests passed/)
+  assert.match(sentPrompts[1], /never ask the user for approval/)
+  assert.match(sentPrompts[1], /Approval prompts are disabled/)
+  assert.equal(step2Chunks.at(-1).reason.kind, 'stop')
 })
 
 test('L4 & L5: model/selection and turn/end abort parked turns immediately; reaper reclaims stale parked turns', async () => {

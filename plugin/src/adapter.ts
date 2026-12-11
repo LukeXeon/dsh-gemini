@@ -386,6 +386,7 @@ export class GeminiDesktopAdapter {
           || hasStepInterruptingInput(
             existingSync?.systemHash,
             currentSysInfo.hash,
+            options.messages,
           )
         if (!mustInterruptExisting) {
           existing.resumeStep()

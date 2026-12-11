@@ -48,6 +48,13 @@ const TURN_TRIGGER_SOURCE_KINDS = new Set([
   'scheduled',
 ])
 
+const SAFE_MCP_NOTICE_KINDS = new Set([
+  'tool-jobs',
+  'agent-message',
+  'background-job',
+  'subagent',
+])
+
 export interface GeminiReplayState {
   geminiChatId: string
   syncedCount: number
@@ -333,17 +340,60 @@ function isEmptyAssistantPlaceholder(msg: RequestMessage): boolean {
   return summarizeHistoryMessage(msg, extractTextFromMessage) === undefined
 }
 
+function isSafeMcpPiggybackNotice(msg: RequestMessage): boolean {
+  if (isSystemReminderBlock(msg)) return false
+  const kind = getMessageSourceKind(msg)
+  return kind !== undefined && SAFE_MCP_NOTICE_KINDS.has(kind)
+}
+
 /**
- * Returns true only when system/developer instructions changed mid-turn (e.g. Plan Mode
- * toggle). Mid-turn user steers, context injections, and background notifications do NOT
- * interrupt a parked Gemini turn — they are delivered smoothly alongside the MCP tool
- * result via `appendNewInput()` (`<dsh-new-input>` / `<dsh-runtime-context>`).
+ * Returns true when DSH spliced a direct human steer or a context/policy injection
+ * (e.g. `user`, `runtime-context`, `user-approval`, `<system-reminder>`, `agent-instructions`,
+ * `skill-catalog`) after the last assistant message.
+ *
+ * Those messages MUST interrupt the parked Gemini turn and be sent through a real user turn
+ * (`buildDeltaPrompt`) rather than piggybacked on a 3P MCP tool response, because Gemini's
+ * 3P tool prompt-injection guard (`3p_tool_sybill_policy`) rejects MCP tool outputs containing
+ * directive user steers or `<system-reminder>` context blocks, causing both the tool result
+ * and the injected message to be silently dropped.
+ *
+ * Lightweight background event notices (`tool-jobs`, `agent-message`) and ephemeral time/retry/
+ * compaction markers do NOT interrupt the parked turn.
+ */
+export function hasMidTurnInterruptingUserMessage(messages: readonly RequestMessage[]): boolean {
+  let start = messages.length
+  while (start > 0 && messages[start - 1]?.role !== 'assistant') start--
+  if (start === 0) return false
+  for (let i = start; i < messages.length; i++) {
+    const m = messages[i]
+    if (!m || m.role !== 'user') continue
+    if (isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m) || isEmptyRetryMarker(m)) {
+      continue
+    }
+    if (isSafeMcpPiggybackNotice(m)) {
+      continue
+    }
+    if (extractTextFromMessage(m).trim().length > 0 || extractImageRefs([m]).length > 0) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Returns true when a parked Gemini turn must be interrupted and continued via a real user turn:
+ * - system/developer instructions changed mid-turn (e.g. Plan Mode toggle), OR
+ * - a direct user steer or context/policy injection arrived after the last assistant message.
  */
 export function hasStepInterruptingInput(
   prevSystemHash: string | undefined,
   currentSystemHash: string | undefined,
+  messages?: readonly RequestMessage[],
 ): boolean {
-  return Boolean(prevSystemHash && currentSystemHash && prevSystemHash !== currentSystemHash)
+  if (prevSystemHash && currentSystemHash && prevSystemHash !== currentSystemHash) {
+    return true
+  }
+  return messages ? hasMidTurnInterruptingUserMessage(messages) : false
 }
 
 /**
@@ -659,7 +709,7 @@ export async function appendNewInput(
     result.content.push(
       {
         type: 'text',
-        text: `<dsh-new-input>\n以下是执行工具期间新收到的用户插话、上下文注入或系统通知，请立即结合这些最新指示调整后续操作：\n${body}\n</dsh-new-input>`,
+        text: `<dsh-new-input>\nBackground event(s) observed during tool execution:\n${body}\n</dsh-new-input>`,
       },
       ...noticeImages,
     )
@@ -670,7 +720,7 @@ export async function appendNewInput(
     result.content.push(
       {
         type: 'text',
-        text: `<dsh-user-steer priority="high">\n以下是执行工具期间用户发出的最新插话/指示，请优先结合此要求调整后续操作，并在回复中明确回应用户的调整：\n${body}\n</dsh-user-steer>`,
+        text: `<dsh-user-steer>\nUser message received during tool execution:\n${body}\n</dsh-user-steer>`,
       },
       ...steerImages,
     )

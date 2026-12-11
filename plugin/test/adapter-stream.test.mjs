@@ -512,16 +512,11 @@ test('Mid-turn agent messages reach Gemini through the tool result, and a turn c
     assert.equal(entered, 1)
     assert.equal(left, 0, 'session lease must stay active while parked between tool steps')
 
-    // DSH splices the subagent message, a runtime-context snapshot, and a time reminder into step 2.
+    // DSH splices a subagent relay notice and an ephemeral time reminder into step 2.
     const step2Messages = [
       userMsg,
       { role: 'assistant', content: [waitCall] },
       { role: 'tool', toolCallId: waitCall.id, content: [{ type: 'text', text: '{"timedOut":false}' }], isError: false },
-      {
-        role: 'user',
-        content: '<system-reminder>\nCurrent approval policy: never ask.\n</system-reminder>',
-        source: { kind: 'runtime-context' },
-      },
       {
         role: 'user',
         content: [{ type: 'text', text: 'Agent test-worker sent a message: ' }, { type: 'text', text: '顶层有 daemon、plugin 和 scripts' }],
@@ -537,13 +532,11 @@ test('Mid-turn agent messages reach Gemini through the tool result, and a turn c
     const waitResult = await waitPromise
     assert.equal(waitResult.isError, false)
     assert.equal(waitResult.content[0].text, '{"timedOut":false}')
-    assert.equal(waitResult.content.length, 3)
-    assert.match(waitResult.content[1].text, /^<dsh-runtime-context>\n<system-reminder>\nCurrent approval policy: never ask\./)
+    assert.equal(waitResult.content.length, 2)
     const appended = waitResult.content.at(-1).text
     assert.match(appended, /^<dsh-new-input>/)
     assert.match(appended, /Agent test-worker sent a message: \n顶层有 daemon、plugin 和 scripts\n<\/dsh-new-input>$/)
     assert.doesNotMatch(appended, /Time sampled/)
-    assert.doesNotMatch(appended, /Current approval policy/)
 
     // Gemini calls another tool; the step parks, then the user cancels the turn while it runs.
     const readPromise = bridge.dispatchMcpToolCall('sess_lead', 'read', { file_path: 'README.md' })

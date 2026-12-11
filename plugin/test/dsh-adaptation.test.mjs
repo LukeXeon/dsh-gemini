@@ -9,6 +9,8 @@ import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
 import {
   appendNewInput,
   convertToolContentToMcpBlocks,
+  hasMidTurnInterruptingUserMessage,
+  hasStepInterruptingInput,
   materializeImages,
 } from '../dist/adapter-prompt.js'
 import { estimateImageVisualTokens } from '../dist/tokenizer.js'
@@ -544,4 +546,53 @@ test('readImageRequest returning RequestImageAttachment (no .ref) works in mater
   )
   assert.equal(appended.hasUserSteer, true)
   assert.ok(toolResult.content.some(b => b.type === 'image' && b.mimeType === 'image/webp'))
+})
+
+test('hasStepInterruptingInput interrupts on mid-turn user steers & context injections, but not background notices', () => {
+  const base = [
+    { role: 'user', content: 'start', source: { kind: 'user', rpcId: 'r1' } },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] },
+  ]
+
+  // Non-interrupting: no new user messages, background job notice, subagent relay, time reminder, compaction
+  assert.equal(hasMidTurnInterruptingUserMessage(base), false)
+  assert.equal(hasMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: 'background job bash-1 finished', source: { kind: 'tool-jobs', form: 'notice' } },
+    { role: 'user', content: 'Agent worker sent a message: done', source: { kind: 'agent-message', form: 'relay' } },
+    { role: 'user', content: '<system-reminder>\nTime sampled while preparing turn 1, step 2: 2026-12-11\n</system-reminder>', source: { kind: 'time-context' } },
+    { role: 'user', content: '', source: { kind: 'retry' } },
+    { role: 'user', content: '<compacted-summary>summary</compacted-summary>' },
+  ]), false)
+
+  // Interrupting: direct user steer, runtime-context, user-approval, agent-instructions, skill-catalog, raw system-reminder
+  assert.equal(hasMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: '做完push reload', source: { kind: 'user', rpcId: 'r2' } },
+  ]), true)
+  assert.equal(hasMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: 'steer without source' },
+  ]), true)
+  assert.equal(hasMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: 'The user changed the approval policy to never ask.', source: { kind: 'user-approval' } },
+  ]), true)
+  assert.equal(hasMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: '<system-reminder>\nCurrent approval policy: never ask.\n</system-reminder>', source: { kind: 'runtime-context' } },
+  ]), true)
+  assert.equal(hasMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: '<system-reminder>\nInstructions from AGENTS.md\n</system-reminder>', source: { kind: 'agent-instructions' } },
+  ]), true)
+  assert.equal(hasMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: '<system-reminder>\nUpdated skills\n</system-reminder>', source: { kind: 'skill-catalog' } },
+  ]), true)
+  assert.equal(hasStepInterruptingInput('hash-a', 'hash-a', [
+    ...base,
+    { role: 'user', content: 'custom injected context', source: { kind: 'context-injection' } },
+  ]), true)
 })
