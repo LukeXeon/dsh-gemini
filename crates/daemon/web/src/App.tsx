@@ -9,8 +9,10 @@ import { Topbar } from './components/Topbar'
 import { invokeCommand, isTauriRuntime, startWindowDragIfEligible } from './tauri'
 import type { DashboardPayload, GeminiStatus, TelemetryPayload, TopicId } from './types'
 import { resolvePhaseMeta } from './utils/format'
+import { buildProbeSnapshot, type ProbeSnapshot } from './utils/monitor'
 
 const POLL_INTERVAL_MS = 1500
+const MAX_PROBE_HISTORY = 24
 
 function parseTopicParam(raw: string | null): TopicId | null {
   if (raw === 'quota' || raw === 'sessions' || raw === 'settings') return raw
@@ -31,6 +33,7 @@ export function App() {
   const [currentTopic, setCurrentTopic] = useState<TopicId>(readInitialTopic)
   const [status, setStatus] = useState<GeminiStatus>({})
   const [telemetry, setTelemetry] = useState<TelemetryPayload>({})
+  const [probeHistory, setProbeHistory] = useState<ProbeSnapshot[]>([])
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
   const [toastMsg, setToastMsg] = useState<string>('')
   const [toastVisible, setToastVisible] = useState<boolean>(false)
@@ -71,9 +74,19 @@ export function App() {
     try {
       const data = await invokeCommand<DashboardPayload>('get_dashboard')
       if (seq === pollSeqRef.current && data) {
-        setStatus(data.status ?? {})
-        setTelemetry(data.telemetry ?? {})
-        setNowMs(Date.now())
+        const nextStatus = data.status ?? {}
+        const nextTelemetry = data.telemetry ?? {}
+        const ts = Date.now()
+        setStatus(nextStatus)
+        setTelemetry(nextTelemetry)
+        setNowMs(ts)
+        const snap = buildProbeSnapshot(nextStatus, nextTelemetry.mcp, ts)
+        if (snap) {
+          setProbeHistory((prev) => {
+            const next = [...prev, snap]
+            return next.length > MAX_PROBE_HISTORY ? next.slice(next.length - MAX_PROBE_HISTORY) : next
+          })
+        }
       }
     } catch (err) {
       console.error('[dsh-gemini] get_dashboard failed:', err)
@@ -352,6 +365,8 @@ export function App() {
               status={status}
               telemetry={telemetry}
               phaseMeta={phaseMeta}
+              nowMs={nowMs}
+              probeHistory={probeHistory}
               busyAction={settingsBusyAction}
               onToggleWindow={handleToggleWindow}
               onRestartGemini={handleRestartGemini}

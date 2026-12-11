@@ -53,9 +53,29 @@ export interface McpToolCallRecord {
   timestamp: number
 }
 
+export interface McpMinuteBucket {
+  minuteTs: number
+  ok: number
+  failed: number
+  avgMs: number
+  p95Ms: number
+  maxMs: number
+}
+
+export interface McpToolMetric {
+  toolName: string
+  calls: number
+  failed: number
+  avgMs: number
+  p95Ms: number
+  maxMs: number
+  lastCallAt: number
+}
+
 export interface McpBridgeStats {
   listening: boolean
   serverUrl: string
+  startedAt: number | null
   clientConnected: boolean
   sseListeners: number
   listChangedCount: number
@@ -66,11 +86,42 @@ export interface McpBridgeStats {
   failedCalls: number
   inFlightCalls: number
   recentCalls: McpToolCallRecord[]
+  minuteBuckets: McpMinuteBucket[]
+  toolMetrics: McpToolMetric[]
 }
 
-const MAX_RECENT_CALLS = 20
+const MAX_RECENT_CALLS = 100
+const MINUTE_MS = 60_000
+const MAX_MINUTE_BUCKETS = 30
+const MAX_BUCKET_DURATIONS = 256
+const MAX_TOOL_DURATIONS = 256
 const MAX_JOB_POLL_TRACKING = 256
 const JOB_RUNNING_POLL_HINT_THRESHOLD = 2
+
+interface MutableMinuteBucket {
+  minuteTs: number
+  ok: number
+  failed: number
+  totalMs: number
+  maxMs: number
+  durations: number[]
+}
+
+interface MutableToolMetric {
+  calls: number
+  failed: number
+  totalMs: number
+  maxMs: number
+  lastCallAt: number
+  durations: number[]
+}
+
+function computePercentile(values: number[], p: number): number {
+  if (values.length === 0) return 0
+  const sorted = values.slice().sort((a, b) => a - b)
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))
+  return Math.round(sorted[idx] ?? 0)
+}
 
 /**
  * Streamable HTTP MCP Server embedded directly in the DSH plugin process, backed by
@@ -81,6 +132,7 @@ const JOB_RUNNING_POLL_HINT_THRESHOLD = 2
 export class McpBridgeServer {
   private server: HttpServer | null = null
   private _port = 0
+  private _startedAt: number | null = null
   private _clientConnected = false
   private _lastToolsListAt: number | null = null
   private _toolCount = 0
@@ -90,6 +142,8 @@ export class McpBridgeServer {
   private _listChangedCount = 0
   private _bashPromotesToJob: boolean | null = null
   private _recentCalls: McpToolCallRecord[] = []
+  private readonly _minuteBuckets = new Map<number, MutableMinuteBucket>()
+  private readonly _toolMetrics = new Map<string, MutableToolMetric>()
   private readonly sseClients = new Set<ServerResponse>()
   private readonly activeRequestAborts = new Set<AbortController>()
   private readonly jobRunningPolls = new Map<string, number>()
@@ -118,9 +172,39 @@ export class McpBridgeServer {
 
   getStats(): McpBridgeStats {
     const currentTools = this.hooks.listTools()
+    const nowMin = Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS
+    const cutoffMin = nowMin - (MAX_MINUTE_BUCKETS - 1) * MINUTE_MS
+    for (const key of this._minuteBuckets.keys()) {
+      if (key < cutoffMin) this._minuteBuckets.delete(key)
+    }
+    const minuteBuckets: McpMinuteBucket[] = Array.from(this._minuteBuckets.values())
+      .sort((a, b) => a.minuteTs - b.minuteTs)
+      .map((b) => {
+        const count = b.ok + b.failed
+        return {
+          minuteTs: b.minuteTs,
+          ok: b.ok,
+          failed: b.failed,
+          avgMs: count > 0 ? Math.round(b.totalMs / count) : 0,
+          p95Ms: computePercentile(b.durations, 0.95),
+          maxMs: Math.round(b.maxMs),
+        }
+      })
+    const toolMetrics: McpToolMetric[] = Array.from(this._toolMetrics.entries())
+      .map(([toolName, m]) => ({
+        toolName,
+        calls: m.calls,
+        failed: m.failed,
+        avgMs: m.calls > 0 ? Math.round(m.totalMs / m.calls) : 0,
+        p95Ms: computePercentile(m.durations, 0.95),
+        maxMs: Math.round(m.maxMs),
+        lastCallAt: m.lastCallAt,
+      }))
+      .sort((a, b) => b.calls - a.calls || b.avgMs - a.avgMs)
     return {
       listening: this.server !== null,
       serverUrl: this._port > 0 ? this.serverUrl : '',
+      startedAt: this._startedAt,
       clientConnected: this._clientConnected,
       sseListeners: this.sseClients.size,
       listChangedCount: this._listChangedCount,
@@ -131,6 +215,8 @@ export class McpBridgeServer {
       failedCalls: this._failedCalls,
       inFlightCalls: this._inFlightCalls,
       recentCalls: this._recentCalls.slice(),
+      minuteBuckets,
+      toolMetrics,
     }
   }
 
@@ -166,6 +252,44 @@ export class McpBridgeServer {
     if (this._recentCalls.length > MAX_RECENT_CALLS) {
       this._recentCalls.length = MAX_RECENT_CALLS
     }
+    const dur = Math.max(0, Number(rec.durationMs || 0))
+    const ts = rec.timestamp || Date.now()
+    const minuteTs = Math.floor(ts / MINUTE_MS) * MINUTE_MS
+    let bucket = this._minuteBuckets.get(minuteTs)
+    if (!bucket) {
+      bucket = { minuteTs, ok: 0, failed: 0, totalMs: 0, maxMs: 0, durations: [] }
+      this._minuteBuckets.set(minuteTs, bucket)
+    }
+    if (rec.ok) bucket.ok++
+    else bucket.failed++
+    bucket.totalMs += dur
+    if (dur > bucket.maxMs) bucket.maxMs = dur
+    if (bucket.durations.length < MAX_BUCKET_DURATIONS) {
+      bucket.durations.push(dur)
+    } else {
+      bucket.durations[(bucket.ok + bucket.failed) % MAX_BUCKET_DURATIONS] = dur
+    }
+    const cutoffMin = minuteTs - (MAX_MINUTE_BUCKETS - 1) * MINUTE_MS
+    for (const key of this._minuteBuckets.keys()) {
+      if (key < cutoffMin) this._minuteBuckets.delete(key)
+    }
+
+    const toolName = rec.toolName || '(unknown)'
+    let tm = this._toolMetrics.get(toolName)
+    if (!tm) {
+      tm = { calls: 0, failed: 0, totalMs: 0, maxMs: 0, lastCallAt: ts, durations: [] }
+      this._toolMetrics.set(toolName, tm)
+    }
+    tm.calls++
+    if (!rec.ok) tm.failed++
+    tm.totalMs += dur
+    if (dur > tm.maxMs) tm.maxMs = dur
+    tm.lastCallAt = ts
+    if (tm.durations.length < MAX_TOOL_DURATIONS) {
+      tm.durations.push(dur)
+    } else {
+      tm.durations[tm.calls % MAX_TOOL_DURATIONS] = dur
+    }
   }
 
   async start(): Promise<void> {
@@ -192,6 +316,7 @@ export class McpBridgeServer {
       })
     })
     this.server = srv
+    this._startedAt = Date.now()
   }
 
   async stop(): Promise<void> {

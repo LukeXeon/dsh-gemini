@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import * as echarts from 'echarts/core'
-import { BarChart, CustomChart } from 'echarts/charts'
+import { BarChart, CustomChart, LineChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { ECElementEvent, EChartsCoreOption } from 'echarts/core'
@@ -8,6 +8,7 @@ import type { ECElementEvent, EChartsCoreOption } from 'echarts/core'
 echarts.use([
   BarChart,
   CustomChart,
+  LineChart,
   GridComponent,
   TooltipComponent,
   CanvasRenderer,
@@ -99,6 +100,9 @@ export interface ChartPalette {
   segHour: string
   segHourPeak: string
   accent: string
+  stateOk: string
+  stateWarn: string
+  stateErr: string
   hoverBg: string
   labelPrimary: string
   labelSecondary: string
@@ -121,6 +125,9 @@ export const FALLBACK_PALETTE: ChartPalette = {
   segHour: '#4c8dff',
   segHourPeak: '#2ea043',
   accent: '#4c8dff',
+  stateOk: '#22c55e',
+  stateWarn: '#f59e0b',
+  stateErr: '#ec1313',
   hoverBg: 'rgba(128, 128, 128, 0.08)',
   labelPrimary: '#1f2328',
   labelSecondary: '#57606a',
@@ -164,6 +171,9 @@ export function readChartPalette(): ChartPalette {
     segHour: resolveCssColor('var(--seg-hour)', FALLBACK_PALETTE.segHour),
     segHourPeak: resolveCssColor('var(--seg-hour-peak)', FALLBACK_PALETTE.segHourPeak),
     accent: resolveCssColor('var(--dsw-alias-state-business-primary)', FALLBACK_PALETTE.accent),
+    stateOk: resolveCssColor('var(--dsw-alias-state-success-primary)', FALLBACK_PALETTE.stateOk),
+    stateWarn: resolveCssColor('var(--dsw-alias-state-warn-primary)', FALLBACK_PALETTE.stateWarn),
+    stateErr: resolveCssColor('var(--dsw-alias-state-error-primary)', FALLBACK_PALETTE.stateErr),
     hoverBg: resolveCssColor('var(--dsw-alias-interactive-bg-hover)', FALLBACK_PALETTE.hoverBg),
     labelPrimary: resolveCssColor('var(--dsw-alias-label-primary)', FALLBACK_PALETTE.labelPrimary),
     labelSecondary: resolveCssColor('var(--dsw-alias-label-secondary)', FALLBACK_PALETTE.labelSecondary),

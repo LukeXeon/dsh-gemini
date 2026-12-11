@@ -4,6 +4,7 @@ import './styles/tokens.css'
 import './styles/app.css'
 import './styles/views.css'
 import './styles/activity.css'
+import './styles/monitor.css'
 import { App } from './App'
 
 const rootEl = document.getElementById('root')

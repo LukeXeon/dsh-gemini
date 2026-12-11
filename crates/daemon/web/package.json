@@ -11,8 +11,10 @@
     "lint": "oxlint --deny-warnings src && tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@tanstack/react-table": "^9.3.1",
     "@tauri-apps/api": "^2.13.0",
     "echarts": "^6.1.0",
+    "lucide-react": "^1.89.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

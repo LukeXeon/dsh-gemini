@@ -148,14 +148,41 @@ export interface McpCallRecord {
   timestamp?: number
 }
 
+export interface McpMinuteBucket {
+  minuteTs: number
+  ok: number
+  failed: number
+  avgMs: number
+  p95Ms: number
+  maxMs: number
+}
+
+export interface McpToolMetric {
+  toolName: string
+  calls: number
+  failed: number
+  avgMs: number
+  p95Ms: number
+  maxMs: number
+  lastCallAt: number
+}
+
 export interface McpTelemetry {
+  listening?: boolean
+  serverUrl?: string
+  startedAt?: number | null
   clientConnected?: boolean
+  sseListeners?: number
+  listChangedCount?: number
+  lastToolsListAt?: number | null
   toolCount?: number
   toolNames?: string[]
   totalCalls?: number
   failedCalls?: number
   inFlightCalls?: number
   recentCalls?: McpCallRecord[]
+  minuteBuckets?: McpMinuteBucket[]
+  toolMetrics?: McpToolMetric[]
 }
 
 export interface TelemetryPayload {
