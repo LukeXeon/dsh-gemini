@@ -1,6 +1,25 @@
+import { useMemo } from 'react'
+import {
+  Cpu,
+  Eye,
+  EyeOff,
+  Monitor,
+  Plug,
+  RefreshCw,
+  RotateCw,
+  ShieldCheck,
+  Wrench,
+} from 'lucide-react'
 import type { GeminiStatus, PhaseMeta, TelemetryPayload } from '../types'
-import type { ProbeSnapshot } from '../utils/monitor'
-import { SystemMonitorBoard } from './SystemMonitorBoard'
+import { fmtAgo } from '../utils/format'
+import {
+  buildProbeGroups,
+  formatUptime,
+  type ProbeActionKind,
+  type ProbeSnapshot,
+} from '../utils/monitor'
+import { ProbeMatrix } from './ProbeMatrix'
+import { TraceTable } from './TraceTable'
 
 interface SettingsViewProps {
   status: GeminiStatus
@@ -8,11 +27,14 @@ interface SettingsViewProps {
   phaseMeta: PhaseMeta
   nowMs: number
   probeHistory: ProbeSnapshot[]
-  busyAction: string | null
+  busyActions: ReadonlySet<string>
+  pollDisconnected: boolean
   onToggleWindow: () => void
   onRestartGemini: () => void
+  onRunSelftest: () => void
   onOpenAccessibility: () => void
   onRepairMcp: () => void
+  onToast: (msg: string) => void
 }
 
 export function SettingsView({
@@ -21,114 +43,211 @@ export function SettingsView({
   phaseMeta,
   nowMs,
   probeHistory,
-  busyAction,
+  busyActions,
+  pollDisconnected,
   onToggleWindow,
   onRestartGemini,
+  onRunSelftest,
   onOpenAccessibility,
   onRepairMcp,
+  onToast,
 }: SettingsViewProps) {
-  const phaseSub = status.running ? '已连接到 Gemini' : (status.message || '尚未运行')
+  const mcp = telemetry.mcp
+  const isOffline = pollDisconnected || status.phase === 'offline'
   const regOk = status.mcpConfig ? Boolean(status.mcpConfig.registered) : true
   const items = Array.isArray(status.selftest) ? status.selftest : []
   const failedItems = items.filter(i => !i.ok)
-  const allOk = items.length > 0 && failedItems.length === 0 && regOk
+  const mcpConnected = Boolean(mcp?.clientConnected)
+  const mcpListening = mcp?.listening ?? Boolean(mcp)
+  const mcpWarn = !regOk || (mcpListening && !mcpConnected)
 
-  const summaryPillText = items.length === 0
-    ? '检查中'
-    : (allOk ? '一切正常' : `${failedItems.length + (regOk ? 0 : 1)} 项待处理`)
-  const summaryPillCls = items.length === 0 ? 'neutral' : (allOk ? 'ok' : 'warn')
+  const probeGroups = useMemo(() => buildProbeGroups(status, mcp), [status, mcp])
+  const recentCalls = useMemo(
+    () => (Array.isArray(mcp?.recentCalls) ? mcp.recentCalls : []),
+    [mcp],
+  )
+  const totalCalls = Number(mcp?.totalCalls ?? 0)
+  const failedCalls = Number(mcp?.failedCalls ?? 0)
+  const inFlightCalls = Math.max(0, Number(mcp?.inFlightCalls ?? 0))
+
+  const hostGroup = probeGroups.find(g => g.id === 'host')
+  const hostFailed = hostGroup ? hostGroup.totalCount - hostGroup.okCount : 0
+  const hostTone = isOffline
+    ? 'tone-err'
+    : (hostFailed > 0 ? 'tone-err' : (status.axTrusted ? 'tone-ok' : 'tone-warn'))
+  const hostVal = isOffline
+    ? '未连接'
+    : (hostFailed > 0
+        ? `${hostFailed} 项异常`
+        : (status.axTrusted ? '权限与环境正常' : '待授权'))
+  const hostSub = isOffline
+    ? '后台服务未响应'
+    : [
+        status.axTrusted ? '辅助功能已授权' : '辅助功能未授权',
+        status.virtualDisplay ? '虚拟屏隔离' : '标准后台模式',
+      ].join(' · ')
+
+  const clientTone = isOffline || status.phase === 'error' || status.phase === 'geminiMissing'
+    ? 'tone-err'
+    : (status.phase === 'needsLogin' || status.phase === 'needsAccessibility'
+        ? 'tone-warn'
+        : (status.running ? 'tone-ok' : ''))
+  const clientVal = isOffline ? '未知' : phaseMeta.label
+  const clientSub = !status.installed
+    ? '未安装 Gemini 桌面版'
+    : (status.running
+        ? `${status.version ? `v${status.version} · ` : ''}${status.showWindow ? '桌面可见' : '后台静默'}`
+        : (status.message || '尚未运行'))
+
+  const mcpTone = !regOk
+    ? 'tone-err'
+    : (mcpConnected ? 'tone-ok' : (mcpListening ? 'tone-warn' : ''))
+  const mcpVal = !regOk
+    ? '配置失效'
+    : (mcpConnected
+        ? '已连接'
+        : (mcpListening ? '等待握手' : '等待状态'))
+  const mcpSub = !regOk
+    ? '需修复本地 MCP 配置'
+    : (mcp
+        ? `${Number(mcp.toolCount ?? 0)} 个工具就绪${inFlightCalls > 0 ? ` · ${inFlightCalls} 执行中` : ''}`
+        : '等待插件上报通道状态')
+
+  const issueCount = failedItems.length + (regOk ? 0 : 1) + (mcpListening && !mcpConnected ? 1 : 0)
+  const summaryPillCls = isOffline
+    ? 'err'
+    : (failedItems.length > 0 || !regOk
+        ? 'err'
+        : (mcpWarn ? 'warn' : (items.length > 0 ? 'ok' : 'neutral')))
+  const summaryPillText = isOffline
+    ? '服务离线'
+    : (issueCount > 0
+        ? `${issueCount} 项待处理`
+        : (items.length > 0 ? '全部正常' : '检查中'))
+
+  const healthAgo = fmtAgo(status.healthSyncedAtMs)
+  const uptimeText = formatUptime(mcp?.startedAt, nowMs)
+  const headSubParts = [
+    healthAgo ? `巡检 ${healthAgo}更新` : '自动巡检中',
+    uptimeText !== '—' ? `工具服务已运行 ${uptimeText}` : '',
+    status.currentModel ? `当前模型 ${status.currentModel}` : '',
+  ].filter(Boolean)
+
+  const handleProbeAction = (action: ProbeActionKind) => {
+    if (action === 'openAx') onOpenAccessibility()
+    else if (action === 'repairMcp') onRepairMcp()
+    else if (action === 'restartGemini') onRestartGemini()
+  }
 
   return (
     <section className="view active">
       <div className="card">
         <div className="card-head">
           <div>
-            <div className="card-title">运行状态与窗口控制</div>
-            <div className="card-sub">
-              Gemini 默认在后台静默运行，需要登录或切换账号时可随时调出窗口
-            </div>
+            <div className="card-title">运行链路与故障恢复</div>
+            <div className="card-sub">{headSubParts.join(' · ')}</div>
           </div>
           <span className={`pill ${summaryPillCls}`}>{summaryPillText}</span>
         </div>
 
         <div className="metric-grid cols-3">
           <div className="metric-tile">
-            <div className="metric-label">连接状态</div>
-            <div className="metric-val">{phaseMeta.label}</div>
-            <div className="metric-sub" title={phaseSub}>
-              {phaseSub}
+            <div className="metric-label metric-label-icon">
+              <Monitor size={12} aria-hidden="true" />
+              <span>1. macOS 环境</span>
             </div>
+            <div className={`metric-val ${hostTone}`}>{hostVal}</div>
+            <div className="metric-sub" title={hostSub}>{hostSub}</div>
           </div>
+
           <div className="metric-tile">
-            <div className="metric-label">Gemini 窗口</div>
-            <div className="metric-val">
-              {status.showWindow ? '已显示在桌面' : '后台运行中'}
+            <div className="metric-label metric-label-icon">
+              <Cpu size={12} aria-hidden="true" />
+              <span>2. Gemini 客户端</span>
             </div>
-            <div className="metric-sub">
-              {status.showWindow ? '可进行登录或切换账号' : '不打扰日常操作'}
-            </div>
+            <div className={`metric-val ${clientTone}`}>{clientVal}</div>
+            <div className="metric-sub" title={clientSub}>{clientSub}</div>
           </div>
+
           <div className="metric-tile">
-            <div className="metric-label">Gemini 客户端</div>
-            <div className="metric-val">
-              {status.installed ? (status.version || '已安装') : '未安装'}
+            <div className="metric-label metric-label-icon">
+              <Plug size={12} aria-hidden="true" />
+              <span>3. 本地工具通道 (MCP)</span>
             </div>
-            <div className="metric-sub">
-              {status.installed
-                ? (status.taskModeAvailable ? '状态正常' : '等待就绪')
-                : '请先安装 Gemini 桌面版'}
-            </div>
+            <div className={`metric-val ${mcpTone}`}>{mcpVal}</div>
+            <div className="metric-sub" title={mcpSub}>{mcpSub}</div>
           </div>
         </div>
 
         <div className="actions-row">
-          {status.phase !== 'needsLogin' ? (
-            <button
-              className="btn"
-              type="button"
-              disabled={busyAction === 'toggleWindow' || !status.installed || !status.running}
-              title={!status.installed || !status.running ? '未检测到运行中的 Gemini 客户端' : undefined}
-              onClick={onToggleWindow}
-            >
-              {status.showWindow ? '隐藏回后台' : '显示 Gemini 窗口'}
-            </button>
-          ) : null}
           <button
             className="btn"
             type="button"
-            disabled={busyAction === 'restartGemini'}
+            disabled={busyActions.has('toggleWindow') || isOffline || !status.installed || !status.running}
+            title={isOffline || !status.installed || !status.running ? '未检测到运行中的 Gemini 客户端' : undefined}
+            onClick={onToggleWindow}
+          >
+            {status.showWindow
+              ? <EyeOff size={13} aria-hidden="true" />
+              : <Eye size={13} aria-hidden="true" />}
+            {status.showWindow ? '隐藏回后台' : '显示 Gemini 窗口'}
+          </button>
+
+          <button
+            className={`btn${status.phase === 'error' || (mcpListening && !mcpConnected) ? ' btn-primary' : ''}`}
+            type="button"
+            disabled={busyActions.has('restartGemini') || isOffline}
             onClick={onRestartGemini}
           >
-            重启 Gemini
+            <RotateCw size={13} className={busyActions.has('restartGemini') ? 'spin' : undefined} aria-hidden="true" />
+            {busyActions.has('restartGemini') ? '重启中…' : '重启 Gemini'}
           </button>
-          {status.phase !== 'needsAccessibility' ? (
-            <button
-              className="btn"
-              type="button"
-              disabled={busyAction === 'openAx'}
-              onClick={onOpenAccessibility}
-            >
-              辅助功能权限
-            </button>
-          ) : null}
-          {!regOk ? (
-            <button
-              className="btn btn-warn"
-              type="button"
-              disabled={busyAction === 'repairMcp'}
-              onClick={onRepairMcp}
-            >
-              修复本地连接
-            </button>
-          ) : null}
+
+          <button
+            className="btn"
+            type="button"
+            disabled={busyActions.has('selftest')}
+            onClick={onRunSelftest}
+          >
+            <RefreshCw size={13} className={busyActions.has('selftest') ? 'spin' : undefined} aria-hidden="true" />
+            {busyActions.has('selftest') ? '自检中…' : '立即自检'}
+          </button>
+
+          <button
+            className={`btn${status.phase === 'needsAccessibility' ? ' btn-warn' : ''}`}
+            type="button"
+            disabled={busyActions.has('openAx')}
+            onClick={onOpenAccessibility}
+          >
+            <ShieldCheck size={13} aria-hidden="true" />
+            辅助功能权限
+          </button>
+
+          <button
+            className={`btn${!regOk ? ' btn-warn' : ''}`}
+            type="button"
+            disabled={busyActions.has('repairMcp') || isOffline}
+            onClick={onRepairMcp}
+          >
+            <Wrench size={13} aria-hidden="true" />
+            {busyActions.has('repairMcp') ? '修复中…' : '修复本地连接'}
+          </button>
         </div>
       </div>
 
-      <SystemMonitorBoard
-        status={status}
-        telemetry={telemetry}
-        nowMs={nowMs}
-        probeHistory={probeHistory}
+      <ProbeMatrix
+        groups={probeGroups}
+        history={probeHistory}
+        busyActions={busyActions}
+        onProbeAction={handleProbeAction}
+      />
+
+      <TraceTable
+        recentCalls={recentCalls}
+        totalCalls={totalCalls}
+        failedCalls={failedCalls}
+        inFlightCalls={inFlightCalls}
+        onToast={onToast}
       />
     </section>
   )

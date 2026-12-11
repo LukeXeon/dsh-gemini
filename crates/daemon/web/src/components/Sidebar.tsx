@@ -1,10 +1,24 @@
-import type { GeminiStatus, PhaseMeta, TopicId } from '../types'
+import {
+  Eye,
+  EyeOff,
+  Gauge,
+  MessagesSquare,
+  RotateCw,
+  Sparkles,
+  Stethoscope,
+} from 'lucide-react'
+import type { GeminiStatus, McpTelemetry, PhaseMeta, TopicId } from '../types'
 
 interface SidebarProps {
   currentTopic: TopicId
   onSelectTopic: (topic: TopicId) => void
   status: GeminiStatus
+  mcp?: McpTelemetry
   phaseMeta: PhaseMeta
+  busyActions: ReadonlySet<string>
+  pollDisconnected: boolean
+  onToggleWindow: () => void
+  onRestartGemini: () => void
 }
 
 function computeQuotaBadge(st: GeminiStatus): { text: string; title: string; cls: string } {
@@ -32,22 +46,53 @@ function computeSessionsBadge(st: GeminiStatus): { text: string; cls: string } {
   return { text: String(chatsCount), cls: '' }
 }
 
-function computeSettingsBadge(st: GeminiStatus): { text: string; cls: string } {
+function computeHealthBadge(
+  st: GeminiStatus,
+  mcp: McpTelemetry | undefined,
+  pollDisconnected: boolean,
+): { text: string; cls: string } {
+  if (pollDisconnected || st.phase === 'offline') {
+    return { text: '离线', cls: 'err' }
+  }
   const items = Array.isArray(st.selftest) ? st.selftest : []
-  if (items.length === 0) return { text: '--', cls: '' }
   const regOk = st.mcpConfig ? Boolean(st.mcpConfig.registered) : true
-  const allOk = items.every(i => i.ok) && regOk
-  return { text: allOk ? '正常' : '需关注', cls: allOk ? '' : 'warn' }
+  const failedItems = items.filter(i => !i.ok)
+  if (failedItems.length > 0) {
+    return { text: `${failedItems.length} 异常`, cls: 'err' }
+  }
+  if (!regOk || (mcp?.listening && !mcp.clientConnected)) {
+    return { text: '需关注', cls: 'warn' }
+  }
+  if (items.length === 0) return { text: '--', cls: '' }
+  const failedCalls = Number(mcp?.failedCalls ?? 0)
+  if (failedCalls > 0) return { text: `${failedCalls} 失败`, cls: 'warn' }
+  return { text: '正常', cls: '' }
 }
 
-export function Sidebar({ currentTopic, onSelectTopic, status, phaseMeta }: SidebarProps) {
+export function Sidebar({
+  currentTopic,
+  onSelectTopic,
+  status,
+  mcp,
+  phaseMeta,
+  busyActions,
+  pollDisconnected,
+  onToggleWindow,
+  onRestartGemini,
+}: SidebarProps) {
   const quotaBadge = computeQuotaBadge(status)
   const sessionsBadge = computeSessionsBadge(status)
-  const settingsBadge = computeSettingsBadge(status)
+  const healthBadge = computeHealthBadge(status, mcp, pollDisconnected)
+
+  const isOffline = pollDisconnected || status.phase === 'offline'
+  const canToggleWindow = !isOffline && Boolean(status.installed) && Boolean(status.running)
+  const toggleBusy = busyActions.has('toggleWindow')
+  const restartBusy = busyActions.has('restartGemini')
 
   const navItems: Array<{
     id: TopicId
     label: string
+    icon: typeof Gauge
     badge: string
     badgeTitle?: string
     badgeCls?: string
@@ -55,6 +100,7 @@ export function Sidebar({ currentTopic, onSelectTopic, status, phaseMeta }: Side
     {
       id: 'quota',
       label: '额度与用量',
+      icon: Gauge,
       badge: quotaBadge.text,
       badgeTitle: quotaBadge.title,
       badgeCls: quotaBadge.cls,
@@ -62,57 +108,105 @@ export function Sidebar({ currentTopic, onSelectTopic, status, phaseMeta }: Side
     {
       id: 'sessions',
       label: '会话管理',
+      icon: MessagesSquare,
       badge: sessionsBadge.text,
       badgeCls: sessionsBadge.cls,
     },
     {
       id: 'settings',
-      label: '设置与状态',
-      badge: settingsBadge.text,
-      badgeCls: settingsBadge.cls,
+      label: '健康与诊断',
+      icon: Stethoscope,
+      badge: healthBadge.text,
+      badgeCls: healthBadge.cls,
     },
   ]
+
+  const footMode = isOffline
+    ? '后台未连接'
+    : (status.running
+        ? (status.showWindow ? '桌面可见' : '后台静默')
+        : '未运行')
 
   return (
     <aside className="sidebar" data-drag-area>
       <div className="brand">
-        <div className="brand-icon">✦</div>
-        <div>
+        <div className="brand-icon">
+          <Sparkles size={14} aria-hidden="true" />
+        </div>
+        <div className="brand-copy">
           <div className="brand-title">DSH Gemini</div>
-          <div className="brand-sub">Gemini 桌面助手</div>
+          <div className="brand-sub">编码控制台</div>
         </div>
       </div>
 
-      <div className="status-chip">
+      <div className="status-chip" title={status.message || phaseMeta.label}>
         <span
           className={`dot ${phaseMeta.tone || 'tone-muted'}${phaseMeta.pulse ? ' pulse' : ''}`}
         />
         <span>{phaseMeta.label}</span>
       </div>
 
-      <div className="nav-section-label">功能</div>
-      <nav className="nav">
-        {navItems.map(item => (
-          <button
-            key={item.id}
-            className={`nav-btn${currentTopic === item.id ? ' active' : ''}`}
-            type="button"
-            onClick={() => onSelectTopic(item.id)}
-          >
-            <span className="nav-label">{item.label}</span>
-            <span
-              className={`nav-badge${item.badgeCls ? ` ${item.badgeCls}` : ''}`}
-              title={item.badgeTitle || undefined}
+      <nav className="nav" aria-label="主导航">
+        {navItems.map((item) => {
+          const Icon = item.icon
+          return (
+            <button
+              key={item.id}
+              className={`nav-btn${currentTopic === item.id ? ' active' : ''}`}
+              type="button"
+              onClick={() => onSelectTopic(item.id)}
             >
-              {item.badge}
-            </span>
-          </button>
-        ))}
+              <span className="nav-item-main">
+                <Icon size={14} className="nav-icon" aria-hidden="true" />
+                <span className="nav-label">{item.label}</span>
+              </span>
+              <span
+                className={`nav-badge${item.badgeCls ? ` ${item.badgeCls}` : ''}`}
+                title={item.badgeTitle || undefined}
+              >
+                {item.badge}
+              </span>
+            </button>
+          )
+        })}
       </nav>
 
+      <div className="sidebar-quick" data-no-drag>
+        <div className="sidebar-quick-label">快捷操作</div>
+        <div className="sidebar-quick-actions">
+          <button
+            type="button"
+            className="quick-btn"
+            disabled={!canToggleWindow || toggleBusy}
+            title={
+              !canToggleWindow
+                ? 'Gemini 未运行或后台离线'
+                : (status.showWindow ? '将 Gemini 窗口隐藏回后台' : '将 Gemini 窗口显示到桌面')
+            }
+            onClick={onToggleWindow}
+          >
+            {status.showWindow
+              ? <EyeOff size={13} aria-hidden="true" />
+              : <Eye size={13} aria-hidden="true" />}
+            <span>{status.showWindow ? '隐藏窗口' : '显示窗口'}</span>
+          </button>
+          <button
+            type="button"
+            className="quick-btn"
+            disabled={isOffline || restartBusy}
+            title="重启 Gemini 客户端以恢复卡顿或断连"
+            onClick={onRestartGemini}
+          >
+            <RotateCw size={13} className={restartBusy ? 'spin' : undefined} aria-hidden="true" />
+            <span>{restartBusy ? '重启中…' : '重启'}</span>
+          </button>
+        </div>
+      </div>
+
       <div className="sidebar-foot">
-        <div>
-          {status.installed ? `Gemini ${status.version || ''}`.trim() : '未安装 Gemini'}
+        <div className="sidebar-foot-row">
+          <span>{status.installed ? `Gemini ${status.version || ''}`.trim() : '未安装 Gemini'}</span>
+          <span className="sidebar-foot-mode">{footMode}</span>
         </div>
       </div>
     </aside>

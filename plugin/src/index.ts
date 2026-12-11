@@ -422,6 +422,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           cachedHealth = { at: 0, status: cachedHealth.status }
           broadcastStatusToSseClients()
         },
+        ensureDaemon: async () => {
+          const res = await ensureDaemonRunning({
+            daemon,
+            daemonAppPath: config.daemonAppPath,
+            logger: ctx.logger,
+          })
+          return res.online
+        },
       })
       return () => {
         for (const client of sseClients) {

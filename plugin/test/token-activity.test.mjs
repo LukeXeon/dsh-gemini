@@ -316,7 +316,8 @@ test('React + TypeScript TokenActivityCard renders 36-week ECharts heatmap, stre
   }
 
   const appHtml = renderApp()
-  assert.ok(appHtml.includes('额度与用量') && appHtml.includes('会话管理') && appHtml.includes('设置与状态'))
+  assert.ok(appHtml.includes('额度与用量') && appHtml.includes('会话管理') && appHtml.includes('健康与诊断'))
+  assert.ok(appHtml.includes('快捷操作') && appHtml.includes('重新检查'))
   assert.ok(!appHtml.includes('默认模型'), 'Control panel must omit redundant 默认模型 tab')
 
   const now = new Date()

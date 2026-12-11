@@ -1,5 +1,5 @@
 /*
- * Server-style System & Tool Observability Dashboard
+ * Health Diagnostics & Tool Call Traces
  * Aligned with DeepSeek Harness tokens in ./tokens.css.
  */
 
@@ -28,220 +28,7 @@
   height: 6px;
   border-radius: 999px;
   background: var(--dsw-alias-state-business-primary);
-  animation: pulse 1.4s ease-in-out infinite;
-}
-
-/* Layer 1: RED KPI Grid */
-.mon-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-@media (max-width: 780px) {
-  .mon-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.mon-kpi-card {
-  background: var(--dsw-alias-bg-module-platform);
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  padding: 10px 12px 8px;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.mon-kpi-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 4px;
-}
-
-.mon-kpi-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-tertiary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.mon-kpi-badge {
-  font-size: 10px;
-  line-height: 14px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-secondary);
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.mon-kpi-badge.is-err {
-  background: var(--dsw-alias-state-error-tertiary);
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.mon-kpi-val {
-  font-size: 17px;
-  line-height: 22px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
-  color: var(--dsw-alias-label-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.mon-kpi-val.tone-ok {
-  color: var(--dsw-alias-state-success-primary);
-}
-
-.mon-kpi-val.tone-warn {
-  color: var(--dsw-alias-state-warn-primary);
-}
-
-.mon-kpi-val.tone-err {
-  color: var(--dsw-alias-state-error-primary);
-}
-
-.mon-kpi-unit {
-  font-size: 11px;
-  line-height: 16px;
-  font-weight: 400;
-  color: var(--dsw-alias-label-tertiary);
-  margin-left: 3px;
-}
-
-.mon-kpi-sub {
-  font-size: 11px;
-  line-height: 15px;
-  color: var(--dsw-alias-label-tertiary);
-  margin-top: 2px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.mon-sparkline {
-  width: 100%;
-  height: 30px;
-  margin-top: 6px;
-}
-
-/* Layer 2: Charts Split */
-.mon-charts-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
-  gap: 10px;
-  margin-top: 12px;
-}
-
-@media (max-width: 780px) {
-  .mon-charts-split {
-    grid-template-columns: 1fr;
-  }
-}
-
-.mon-chart-box {
-  background: var(--dsw-alias-bg-module-platform);
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  padding: 12px 14px;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.mon-chart-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.mon-chart-title {
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-primary);
-}
-
-.mon-chart-canvas {
-  width: 100%;
-  height: 168px;
-}
-
-.mon-chart-empty {
-  height: 168px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  color: var(--dsw-alias-label-tertiary);
-  text-align: center;
-}
-
-.legend-dot.mon-dot-ok {
-  background: var(--dsw-alias-state-success-primary);
-}
-
-.legend-dot.mon-dot-err {
-  background: var(--dsw-alias-state-error-primary);
-}
-
-.legend-dot.mon-dot-lat {
-  background: var(--dsw-alias-state-business-primary);
-}
-
-/* Sections */
-.mon-section {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
-}
-
-.mon-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
-
-.mon-section-title-group {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
-
-.mon-section-title {
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-primary);
-}
-
-.mon-section-meta {
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-tertiary);
-  font-variant-numeric: tabular-nums;
+  animation: dsh-pulse 1.4s ease-in-out infinite;
 }
 
 /* Layer 3: Live Traces Table */
@@ -528,6 +315,14 @@
   flex-direction: column;
   gap: 6px;
   user-select: text;
+}
+
+.mon-trace-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .mon-trace-detail-meta {

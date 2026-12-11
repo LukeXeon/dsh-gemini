@@ -1,14 +1,12 @@
-import { useMemo, useState } from 'react'
-import { Copy, Search, Shield, Sparkles, Square, Terminal, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Copy, Search, Sparkles, Square, Terminal, Trash2, X } from 'lucide-react'
 import type { ChatSummary, DshSessionBinding, GeminiStatus, TelemetryPayload } from '../types'
 
 interface SessionsViewProps {
   status: GeminiStatus
   telemetry: TelemetryPayload
-  pressingCard: { key: string; buttonId: string } | null
   busyChats: Record<string, 'stopping' | 'deleting'>
   cleaningChats: boolean
-  onPressCard: (chatId: string, cardKey: string, buttonId: string) => void
   onStopChat: (chatId: string, label: string) => void
   onDeleteChat: (chatId: string, label: string) => void
   onCleanupChats: () => void
@@ -42,19 +40,6 @@ function formatShortSessionId(sid: string): string {
   return `${clean.slice(0, 15)}…`
 }
 
-function matchesChatFilter(item: EnrichedChat, onlyActive: boolean, normalizedQuery: string): boolean {
-  if (onlyActive && !item.isRunning && !item.needsAttention) return false
-  if (!normalizedQuery) return true
-  const haystack = [
-    item.displayTitle,
-    item.geminiTitle,
-    item.binding?.sessionId ?? '',
-    item.binding?.model ?? '',
-    item.chat.chatId,
-  ].join(' ').toLowerCase()
-  return haystack.includes(normalizedQuery)
-}
-
 async function copyText(text: string): Promise<boolean> {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -67,13 +52,18 @@ async function copyText(text: string): Promise<boolean> {
   return false
 }
 
+function sortByPriority(list: EnrichedChat[]): EnrichedChat[] {
+  return [...list].sort((a, b) => {
+    const score = (x: EnrichedChat) => (x.needsAttention ? 2 : (x.isRunning ? 1 : 0))
+    return score(b) - score(a)
+  })
+}
+
 export function SessionsView({
   status,
   telemetry,
-  pressingCard,
   busyChats,
   cleaningChats,
-  onPressCard,
   onStopChat,
   onDeleteChat,
   onCleanupChats,
@@ -83,6 +73,13 @@ export function SessionsView({
   const [onlyActive, setOnlyActive] = useState(false)
   const [query, setQuery] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+  const [confirmingCleanup, setConfirmingCleanup] = useState(false)
+
+  useEffect(() => {
+    if (!confirmingCleanup) return undefined
+    const timer = window.setTimeout(() => setConfirmingCleanup(false), 3200)
+    return () => window.clearTimeout(timer)
+  }, [confirmingCleanup])
 
   const chats = useMemo(
     () => (Array.isArray(status.chats) ? status.chats : []),
@@ -120,39 +117,43 @@ export function SessionsView({
     })
   }, [chats, bindingsByChatId])
 
-  const titleById = useMemo(
-    () => new Map(enriched.map(item => [item.chat.chatId, item.displayTitle])),
-    [enriched],
-  )
-
-  const dshAll = useMemo(() => enriched.filter(x => x.isDsh), [enriched])
-  const nativeAll = useMemo(() => enriched.filter(x => !x.isDsh), [enriched])
-
-  const dshRunningCount = useMemo(() => dshAll.filter(x => x.isRunning).length, [dshAll])
-  const totalRunningCount = useMemo(() => enriched.filter(x => x.isRunning).length, [enriched])
-  const attnCount = useMemo(() => enriched.filter(x => x.needsAttention).length, [enriched])
+  const dshAll = useMemo(() => sortByPriority(enriched.filter(x => x.isDsh)), [enriched])
+  const nativeAll = useMemo(() => sortByPriority(enriched.filter(x => !x.isDsh)), [enriched])
   const cleanableDshCount = useMemo(() => dshAll.filter(x => x.cleanable).length, [dshAll])
+  const activeCount = useMemo(() => enriched.filter(x => x.isRunning || x.needsAttention).length, [enriched])
 
   const normalizedQuery = query.trim().toLowerCase()
-  const filteredDsh = useMemo(
-    () => dshAll.filter(item => matchesChatFilter(item, onlyActive, normalizedQuery)),
-    [dshAll, onlyActive, normalizedQuery],
-  )
-  const filteredNative = useMemo(
-    () => nativeAll.filter(item => matchesChatFilter(item, onlyActive, normalizedQuery)),
-    [nativeAll, onlyActive, normalizedQuery],
-  )
+  const matchesFilter = useCallback((item: EnrichedChat): boolean => {
+    if (onlyActive && !item.isRunning && !item.needsAttention) return false
+    if (!normalizedQuery) return true
+    const haystack = [
+      item.displayTitle,
+      item.geminiTitle,
+      item.binding?.sessionId ?? '',
+      item.binding?.model ?? '',
+      item.chat.chatId,
+    ].join(' ').toLowerCase()
+    return haystack.includes(normalizedQuery)
+  }, [onlyActive, normalizedQuery])
 
-  const sched = status.scheduler ?? {}
-  const activeSessions = Number(sched.activeSessions || 0)
-  const pendingCleanup = Number(sched.pendingCleanup || 0)
-  const activeIds = Array.isArray(sched.activeChatIds) ? sched.activeChatIds : []
-  const card = status.activeCard
+  const filteredDsh = useMemo(() => dshAll.filter(matchesFilter), [dshAll, matchesFilter])
+  const filteredNative = useMemo(() => nativeAll.filter(matchesFilter), [nativeAll, matchesFilter])
+
+  const pendingCleanup = Number(status.scheduler?.pendingCleanup || 0)
 
   const handleCopySessionId = (sid: string) => {
     void copyText(sid).then((ok) => {
       onToast(ok ? `已复制会话 ID：${formatShortSessionId(sid)}` : `会话 ID：${sid}`)
     })
+  }
+
+  const handleCleanupClick = () => {
+    if (!confirmingCleanup) {
+      setConfirmingCleanup(true)
+      return
+    }
+    setConfirmingCleanup(false)
+    onCleanupChats()
   }
 
   const renderRow = (item: EnrichedChat) => {
@@ -177,7 +178,7 @@ export function SessionsView({
           <div className="sess-item-head">
             <span className={`sess-origin-badge ${isDsh ? 'is-dsh' : 'is-native'}`}>
               {isDsh ? <Terminal size={11} aria-hidden="true" /> : <Sparkles size={11} aria-hidden="true" />}
-              {isDsh ? 'DSH' : 'Gemini 原生'}
+              {isDsh ? 'DSH' : '原生'}
             </span>
             <span className="sess-item-title" title={displayTitle}>
               {displayTitle}
@@ -190,39 +191,32 @@ export function SessionsView({
             ) : null}
           </div>
 
-          <div className="sess-item-meta">
-            {isDsh ? (
-              <>
-                {binding?.sessionId ? (
-                  <button
-                    type="button"
-                    className="sess-id-chip"
-                    data-no-drag
-                    title={`点击复制完整 DSH 会话 ID：${binding.sessionId}`}
-                    onClick={() => handleCopySessionId(binding.sessionId)}
-                  >
-                    <span>{formatShortSessionId(binding.sessionId)}</span>
-                    <Copy size={10} aria-hidden="true" />
-                  </button>
-                ) : (
-                  <span className="sess-meta-note">DSH 托管对话</span>
-                )}
-                {binding?.model ? (
-                  <span className="sess-model-chip">{binding.model}</span>
-                ) : null}
-                {showGeminiSubTitle ? (
-                  <span className="sess-meta-note" title={geminiTitle}>
-                    {`Gemini 标题：${geminiTitle}`}
-                  </span>
-                ) : null}
-              </>
-            ) : (
-              <span className="sess-meta-note sess-protected-note">
-                <Shield size={11} aria-hidden="true" />
-                非 DSH 创建 · 批量清理时自动跳过保护
-              </span>
-            )}
-          </div>
+          {isDsh ? (
+            <div className="sess-item-meta">
+              {binding?.sessionId ? (
+                <button
+                  type="button"
+                  className="sess-id-chip"
+                  data-no-drag
+                  title={`点击复制完整 DSH 会话 ID：${binding.sessionId}`}
+                  onClick={() => handleCopySessionId(binding.sessionId)}
+                >
+                  <span>{formatShortSessionId(binding.sessionId)}</span>
+                  <Copy size={10} aria-hidden="true" />
+                </button>
+              ) : (
+                <span className="sess-meta-note">DSH 托管对话</span>
+              )}
+              {binding?.model ? (
+                <span className="sess-model-chip">{binding.model}</span>
+              ) : null}
+              {showGeminiSubTitle ? (
+                <span className="sess-meta-note" title={geminiTitle}>
+                  {`Gemini 标题：${geminiTitle}`}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         <div className="list-actions">
@@ -265,7 +259,7 @@ export function SessionsView({
               className={`btn btn-sm${isDsh ? ' btn-danger' : ''}`}
               type="button"
               disabled={Boolean(busyState)}
-              title={isDsh ? '删除此 DSH 托管对话' : '删除此 Gemini 原生个人对话（需二次确认）'}
+              title={isDsh ? '删除此 DSH 托管对话' : '删除此 Gemini 原生对话（需二次确认）'}
               onClick={() => {
                 if (isDsh) {
                   onDeleteChat(c.chatId, displayTitle)
@@ -303,23 +297,10 @@ export function SessionsView({
             </span>
             <span className="sess-group-hint">
               {isDshGroup
-                ? '由 DeepSeek Harness 自动创建与同步，可安全一键清理历史'
-                : '你在 Gemini 客户端自行创建的个人对话，批量清理时不会删除'}
+                ? '由 DSH 自动创建与同步，可安全一键清理已完成历史'
+                : '在 Gemini 客户端创建的个人对话，批量清理时自动跳过'}
             </span>
           </div>
-          {isDshGroup ? (
-            <button
-              className="btn btn-danger btn-sm"
-              type="button"
-              disabled={cleanableDshCount === 0 || pendingCleanup > 0 || cleaningChats}
-              title="仅清理非运行中且非待确认的 DSH 托管历史对话，不会影响 Gemini 原生对话"
-              onClick={onCleanupChats}
-            >
-              {pendingCleanup > 0
-                ? `清理中（剩余 ${pendingCleanup}）…`
-                : `清理 DSH 历史 (${cleanableDshCount})`}
-            </button>
-          ) : null}
         </div>
 
         {items.length === 0 ? (
@@ -344,89 +325,6 @@ export function SessionsView({
 
   return (
     <section className="view active">
-      {card && Array.isArray(card.buttons) && card.buttons.length > 0 ? (
-        <div className="banner warn">
-          <div>
-            <div className="banner-title">
-              {`需要你的确认：${card.title}${card.chatTitle ? `（${card.chatTitle}）` : ''}`}
-            </div>
-            {card.toolDisplay ? <div className="banner-tool">{card.toolDisplay}</div> : null}
-            <div className="banner-desc">
-              {card.details || 'Gemini 正在等待确认，可直接在此处理。'}
-            </div>
-          </div>
-          <div className="banner-actions">
-            {card.buttons.map((b, idx) => {
-              const isPressing = Boolean(pressingCard && pressingCard.key === card.key)
-              return (
-                <button
-                  key={b.id}
-                  className={`btn ${idx === 0 ? 'btn-primary ' : ''}btn-sm`}
-                  type="button"
-                  disabled={isPressing}
-                  onClick={() => onPressCard(card.chatId, card.key, b.id)}
-                >
-                  {isPressing && pressingCard?.buttonId === b.id ? '处理中…' : b.title}
-                </button>
-              )
-            })}
-          </div>
-        </div>
-      ) : null}
-
-      {activeSessions > 0 ? (
-        <div className="banner info">
-          <div>
-            <div className="banner-title">{`当前有 ${activeSessions} 个对话正在后台调度处理`}</div>
-            {activeIds.length > 0 ? (
-              <div className="ring-chips">
-                {activeIds.map((id) => {
-                  const label = titleById.get(id) || '正在处理的对话'
-                  return (
-                    <span key={id} className="ring-chip current" title={label}>
-                      {label}
-                    </span>
-                  )
-                })}
-              </div>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-
-      {/* Summary KPI Strip */}
-      <div className="metric-grid sess-kpi-grid">
-        <div className="metric-tile">
-          <div className="metric-label">DSH 托管会话</div>
-          <div className="metric-val">{dshAll.length}</div>
-          <div className="metric-sub">
-            {dshRunningCount > 0 ? `${dshRunningCount} 个运行中` : '当前全部空闲'}
-          </div>
-        </div>
-        <div className="metric-tile">
-          <div className="metric-label">Gemini 原生会话</div>
-          <div className="metric-val">{nativeAll.length}</div>
-          <div className="metric-sub">一键清理时自动保护</div>
-        </div>
-        <div className="metric-tile">
-          <div className="metric-label">运行中 / 待确认</div>
-          <div className={`metric-val${attnCount > 0 ? ' tone-warn' : (totalRunningCount > 0 ? ' tone-ok' : '')}`}>
-            {`${totalRunningCount} / ${attnCount}`}
-          </div>
-          <div className="metric-sub">
-            {attnCount > 0 ? '存在待审批卡片' : (totalRunningCount > 0 ? '后台轮询正常' : '无活跃任务')}
-          </div>
-        </div>
-        <div className="metric-tile">
-          <div className="metric-label">可清理 DSH 历史</div>
-          <div className="metric-val">{cleanableDshCount}</div>
-          <div className="metric-sub">
-            {pendingCleanup > 0 ? `正在清理（剩余 ${pendingCleanup}）…` : '仅含已完成 DSH 对话'}
-          </div>
-        </div>
-      </div>
-
-      {/* Main Session Manager Card */}
       <div className="card">
         <div className="sess-toolbar">
           <div className="seg-tabs" role="tablist" aria-label="会话来源筛选">
@@ -465,7 +363,7 @@ export function SessionsView({
               className={`btn btn-sm${onlyActive ? ' btn-primary' : ''}`}
               onClick={() => setOnlyActive(v => !v)}
             >
-              仅看运行中
+              {activeCount > 0 ? `仅看活跃 (${activeCount})` : '仅看活跃'}
             </button>
             <label className="mon-search-box sess-search-box">
               <Search size={12} className="mon-search-icon" aria-hidden="true" />
@@ -487,6 +385,18 @@ export function SessionsView({
                 </button>
               ) : null}
             </label>
+            <button
+              className={`btn btn-sm${confirmingCleanup ? ' btn-danger' : ''}`}
+              type="button"
+              disabled={cleanableDshCount === 0 || pendingCleanup > 0 || cleaningChats}
+              title="仅清理非运行中且非待确认的 DSH 托管历史对话，不会影响 Gemini 原生对话"
+              onClick={handleCleanupClick}
+            >
+              <Trash2 size={11} aria-hidden="true" />
+              {pendingCleanup > 0
+                ? `清理中 (${pendingCleanup})…`
+                : (confirmingCleanup ? `确认清理 ${cleanableDshCount} 条` : `清理历史 (${cleanableDshCount})`)}
+            </button>
           </div>
         </div>
 

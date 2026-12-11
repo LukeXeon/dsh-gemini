@@ -67,6 +67,7 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
   const daemon = new DaemonClient(fakeTransport)
   let resetEpochSeen = 0
   let mutateCount = 0
+  let ensureDaemonCount = 0
 
   const { srv, server } = createMockWebServer()
   const dispose = registerWebUiRoutes(srv, {
@@ -74,6 +75,10 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
     webUiDir: dir,
     onResetTokenUsage: (epoch) => { resetEpochSeen = epoch },
     onMutate: () => { mutateCount += 1 },
+    ensureDaemon: async () => {
+      ensureDaemonCount += 1
+      return true
+    },
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const baseUrl = `http://127.0.0.1:${server.address().port}`
@@ -143,6 +148,15 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
     })
     assert.equal(winRes.status, 200)
     assert.deepEqual(xpcCalls.at(-1), { method: 'window_set', payload: { show: true } })
+
+    const ensureRes = await fetch(`${baseUrl}/dsh-gemini/api/invoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cmd: 'ensure_daemon' }),
+    })
+    assert.equal(ensureRes.status, 200)
+    assert.equal((await ensureRes.json()).result.online, true)
+    assert.equal(ensureDaemonCount, 1)
 
     const badCmd = await fetch(`${baseUrl}/dsh-gemini/api/invoke`, {
       method: 'POST',

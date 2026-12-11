@@ -12,6 +12,7 @@ import {
   ArrowUpDown,
   ChevronDown,
   ChevronRight,
+  Copy,
   Search,
   X,
 } from 'lucide-react'
@@ -39,6 +40,8 @@ interface TraceTableProps {
   recentCalls: McpCallRecord[]
   totalCalls: number
   failedCalls: number
+  inFlightCalls: number
+  onToast: (msg: string) => void
 }
 
 const features = tableFeatures({
@@ -49,10 +52,24 @@ const features = tableFeatures({
 
 const columnHelper = createColumnHelper<typeof features, TraceRow>()
 
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Ignore clipboard failure.
+  }
+  return false
+}
+
 export function TraceTable({
   recentCalls,
   totalCalls,
   failedCalls,
+  inFlightCalls,
+  onToast,
 }: TraceTableProps) {
   const [filter, setFilter] = useState<TraceFilter>('all')
   const [query, setQuery] = useState('')
@@ -98,6 +115,20 @@ export function TraceTable({
     [filteredRows],
   )
 
+  const handleCopyTrace = (r: TraceRow) => {
+    const lines = [
+      `工具: ${r.toolName}`,
+      `状态: ${r.ok ? '成功' : '失败'}`,
+      `时间: ${formatClockTime(r.timestamp)}`,
+      `耗时: ${formatDurationMs(r.durationMs)}`,
+      ...(r.error ? [`错误: ${r.error}`] : []),
+      `参数: ${r.argsSummary || '{}'}`,
+    ]
+    void copyText(lines.join('\n')).then((ok) => {
+      onToast(ok ? '已复制调用详情' : '复制失败，请手动选中复制')
+    })
+  }
+
   const columns = useMemo(() => columnHelper.columns([
     columnHelper.display({
       id: 'status',
@@ -107,7 +138,7 @@ export function TraceTable({
         return (
           <span className={`mon-trace-status ${ok ? 'is-ok' : 'is-err'}`}>
             <span className="mon-trace-dot" />
-            {ok ? 'OK' : 'ERR'}
+            {ok ? '成功' : '失败'}
           </span>
         )
       },
@@ -176,15 +207,23 @@ export function TraceTable({
   const tableRows = table.getRowModel().rows
 
   return (
-    <div className="mon-section">
-      <div className="mon-section-head">
-        <div className="mon-section-title-group">
-          <span className="mon-section-title">实时调用追踪（Traces）</span>
-          <span className="mon-section-meta">
+    <div className="card">
+      <div className="card-head">
+        <div>
+          <div className="card-title mon-title-row">
+            <span>最近工具调用</span>
+            {inFlightCalls > 0 ? (
+              <span className="mon-live-chip">
+                <span className="mon-live-dot" />
+                {`${inFlightCalls} 个工具执行中`}
+              </span>
+            ) : null}
+          </div>
+          <div className="card-sub">
             {rows.length > 0
-              ? `缓冲最近 ${rows.length} 条 · 累计 ${totalCalls} 次`
-              : '等待工具调用'}
-          </span>
+              ? `缓冲最近 ${rows.length} 条 · 累计 ${totalCalls} 次${failedCalls > 0 ? `（失败 ${failedCalls} 次）` : ''}`
+              : '编码过程中 Gemini 调用本地文件、搜索或终端工具时将实时记录'}
+          </div>
         </div>
 
         <div className="mon-trace-controls" data-no-drag>
@@ -217,7 +256,7 @@ export function TraceTable({
             <input
               type="text"
               className="mon-search-input"
-              placeholder="过滤工具 / 参数…"
+              placeholder="过滤工具 / 参数 / 报错…"
               value={query}
               onChange={e => setQuery(e.target.value)}
             />
@@ -240,7 +279,7 @@ export function TraceTable({
           {rows.length === 0
             ? (totalCalls > 0
                 ? `累计 ${totalCalls} 次调用（失败 ${failedCalls} 次），暂无最近缓冲记录`
-                : '尚未捕获到 MCP 工具调用记录')
+                : '尚未捕获到本地工具调用记录')
             : '当前筛选条件下无匹配记录'}
         </div>
       ) : (
@@ -298,10 +337,23 @@ export function TraceTable({
                       <tr className="mon-trace-detail-row">
                         <td colSpan={columns.length + 1}>
                           <div className="mon-trace-detail">
-                            <div className="mon-trace-detail-meta">
-                              <span>{`工具：${r.toolName}`}</span>
-                              <span>{`时间：${formatClockTime(r.timestamp)} (${fmtAgo(r.timestamp) || '刚刚'})`}</span>
-                              <span>{`耗时：${formatDurationMs(r.durationMs)}`}</span>
+                            <div className="mon-trace-detail-head">
+                              <div className="mon-trace-detail-meta">
+                                <span>{`工具：${r.toolName}`}</span>
+                                <span>{`时间：${formatClockTime(r.timestamp)} (${fmtAgo(r.timestamp) || '刚刚'})`}</span>
+                                <span>{`耗时：${formatDurationMs(r.durationMs)}`}</span>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  handleCopyTrace(r)
+                                }}
+                              >
+                                <Copy size={11} aria-hidden="true" />
+                                复制详情
+                              </button>
                             </div>
                             {!r.ok ? (
                               <div className="mon-trace-detail-err">

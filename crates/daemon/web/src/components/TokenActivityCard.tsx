@@ -21,7 +21,7 @@ import {
   type HeatmapCellItem,
 } from '../utils/activity'
 import { fmtExact, fmtNum } from '../utils/format'
-import { EChartView, readChartPalette, type ChartPalette } from './EChartView'
+import { EChartView, useChartPalette, type ChartPalette } from './EChartView'
 
 interface TokenActivityCardProps {
   tokenUsage: TokenUsageTelemetry | undefined
@@ -98,15 +98,7 @@ export function TokenActivityCard({
   const [chartMode, setChartMode] = useState<ChartMode>('trend')
   const [pinnedDateKey, setPinnedDateKey] = useState<string | null>(null)
   const [confirmingReset, setConfirmingReset] = useState(false)
-  const [palette, setPalette] = useState<ChartPalette>(() => readChartPalette())
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
-    const syncPalette = () => setPalette(readChartPalette())
-    const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    mq.addEventListener('change', syncPalette)
-    return () => mq.removeEventListener('change', syncPalette)
-  }, [])
+  const palette = useChartPalette()
 
   useEffect(() => {
     if (!confirmingReset) return undefined

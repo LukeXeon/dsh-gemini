@@ -7,12 +7,13 @@ import { Sidebar } from './components/Sidebar'
 import { TokenActivityCard } from './components/TokenActivityCard'
 import { Topbar } from './components/Topbar'
 import { invokeCommand, isTauriRuntime, startWindowDragIfEligible } from './tauri'
-import type { DashboardPayload, GeminiStatus, TelemetryPayload, TopicId } from './types'
+import type { DashboardPayload, GeminiStatus, SelfTestItem, TelemetryPayload, TopicId } from './types'
 import { resolvePhaseMeta } from './utils/format'
 import { buildProbeSnapshot, type ProbeSnapshot } from './utils/monitor'
 
 const POLL_INTERVAL_MS = 1500
 const MAX_PROBE_HISTORY = 24
+const POLL_DISCONNECT_THRESHOLD = 2
 
 function parseTopicParam(raw: string | null): TopicId | null {
   if (raw === 'quota' || raw === 'sessions' || raw === 'settings') return raw
@@ -35,6 +36,7 @@ export function App() {
   const [telemetry, setTelemetry] = useState<TelemetryPayload>({})
   const [probeHistory, setProbeHistory] = useState<ProbeSnapshot[]>([])
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
+  const [pollDisconnected, setPollDisconnected] = useState<boolean>(false)
   const [toastMsg, setToastMsg] = useState<string>('')
   const [toastVisible, setToastVisible] = useState<boolean>(false)
 
@@ -44,6 +46,7 @@ export function App() {
 
   const pollSeqRef = useRef(0)
   const pollInFlightRef = useRef(false)
+  const pollFailCountRef = useRef(0)
   const busyActionsRef = useRef<Set<string>>(new Set())
   const toastTimerRef = useRef<number | null>(null)
   const contentRef = useRef<HTMLDivElement | null>(null)
@@ -74,6 +77,8 @@ export function App() {
     try {
       const data = await invokeCommand<DashboardPayload>('get_dashboard')
       if (seq === pollSeqRef.current && data) {
+        pollFailCountRef.current = 0
+        setPollDisconnected(false)
         const nextStatus = data.status ?? {}
         const nextTelemetry = data.telemetry ?? {}
         const ts = Date.now()
@@ -90,6 +95,12 @@ export function App() {
       }
     } catch (err) {
       console.error('[dsh-gemini] get_dashboard failed:', err)
+      if (seq === pollSeqRef.current) {
+        pollFailCountRef.current += 1
+        if (pollFailCountRef.current >= POLL_DISCONNECT_THRESHOLD) {
+          setPollDisconnected(true)
+        }
+      }
     } finally {
       if (seq === pollSeqRef.current) {
         pollInFlightRef.current = false
@@ -210,7 +221,7 @@ export function App() {
   }, [runAction])
 
   const handleRepairMcp = useCallback(() => {
-    void runAction('repairMcp', () => invokeCommand('repair_mcp_config'), '已修复本地连接配置')
+    void runAction('repairMcp', () => invokeCommand('repair_mcp_config'), '已修复本地工具通道配置')
   }, [runAction])
 
   const handleToggleWindow = useCallback(() => {
@@ -225,6 +236,30 @@ export function App() {
   const handleRestartGemini = useCallback(() => {
     void runAction('restartGemini', () => invokeCommand('restart_gemini'), '正在重启 Gemini…')
   }, [runAction])
+
+  const handleRunSelftest = useCallback(() => {
+    if (pollDisconnected || status.phase === 'offline') {
+      void runAction('selftest', () => poll(true), '已尝试重新连接')
+      return
+    }
+    void runAction<SelfTestItem[]>(
+      'selftest',
+      () => invokeCommand<SelfTestItem[]>('run_selftest'),
+      (items) => {
+        const list = Array.isArray(items) ? items : []
+        const failed = list.filter(i => !i.ok).length
+        return failed > 0 ? `自检完成：发现 ${failed} 项异常` : '自检完成：所有链路正常'
+      },
+    )
+  }, [poll, pollDisconnected, runAction, status.phase])
+
+  const handleEnsureDaemon = useCallback(() => {
+    void runAction('ensureDaemon', () => invokeCommand('ensure_daemon'), '后台服务已启动')
+  }, [runAction])
+
+  const handleRetryPoll = useCallback(() => {
+    void runAction('retryPoll', () => poll(true), '已刷新连接状态')
+  }, [poll, runAction])
 
   const handleResetTokens = useCallback(async () => {
     await runAction('resetTokens', () => invokeCommand('reset_token_usage'), '已清空用量统计')
@@ -301,17 +336,7 @@ export function App() {
     )
   }, [runAction])
 
-  const phaseMeta = resolvePhaseMeta(status)
-  const settingsBusyAction =
-    busyActions.has('restartGemini')
-      ? 'restartGemini'
-      : busyActions.has('toggleWindow')
-        ? 'toggleWindow'
-        : busyActions.has('openAx')
-          ? 'openAx'
-          : busyActions.has('repairMcp')
-            ? 'repairMcp'
-            : null
+  const phaseMeta = resolvePhaseMeta(status, pollDisconnected)
 
   return (
     <div className="app" onMouseDown={startWindowDragIfEligible}>
@@ -319,20 +344,39 @@ export function App() {
         currentTopic={currentTopic}
         onSelectTopic={handleSelectTopic}
         status={status}
+        mcp={telemetry.mcp}
         phaseMeta={phaseMeta}
+        busyActions={busyActions}
+        pollDisconnected={pollDisconnected}
+        onToggleWindow={handleToggleWindow}
+        onRestartGemini={handleRestartGemini}
       />
 
       <div className="main">
-        <Topbar currentTopic={currentTopic} status={status} telemetry={telemetry} />
+        <Topbar
+          currentTopic={currentTopic}
+          status={status}
+          telemetry={telemetry}
+          pollDisconnected={pollDisconnected}
+          checking={busyActions.has('selftest') || busyActions.has('retryPoll')}
+          onRunSelftest={handleRunSelftest}
+        />
 
         <div ref={contentRef} className="content">
           <BannerSlot
             status={status}
+            mcp={telemetry.mcp}
+            pollDisconnected={pollDisconnected}
             busyActions={busyActions}
+            pressingCard={pressingCard}
+            onPressCard={(cid, key, bid) => void handlePressCard(cid, key, bid)}
             onOpenAccessibility={handleOpenAccessibility}
             onShowLoginWindow={handleShowLoginWindow}
             onFinishLogin={handleFinishLogin}
             onRepairMcp={handleRepairMcp}
+            onRestartGemini={handleRestartGemini}
+            onEnsureDaemon={handleEnsureDaemon}
+            onRetryPoll={handleRetryPoll}
           />
 
           {currentTopic === 'quota' ? (
@@ -351,10 +395,8 @@ export function App() {
             <SessionsView
               status={status}
               telemetry={telemetry}
-              pressingCard={pressingCard}
               busyChats={busyChats}
               cleaningChats={busyActions.has('cleanupChats')}
-              onPressCard={(cid, key, bid) => void handlePressCard(cid, key, bid)}
               onStopChat={(cid, label) => void handleStopChat(cid, label)}
               onDeleteChat={(cid, label) => void handleDeleteChat(cid, label)}
               onCleanupChats={handleCleanupChats}
@@ -369,11 +411,14 @@ export function App() {
               phaseMeta={phaseMeta}
               nowMs={nowMs}
               probeHistory={probeHistory}
-              busyAction={settingsBusyAction}
+              busyActions={busyActions}
+              pollDisconnected={pollDisconnected}
               onToggleWindow={handleToggleWindow}
               onRestartGemini={handleRestartGemini}
+              onRunSelftest={handleRunSelftest}
               onOpenAccessibility={handleOpenAccessibility}
               onRepairMcp={handleRepairMcp}
+              onToast={showToast}
             />
           ) : null}
         </div>

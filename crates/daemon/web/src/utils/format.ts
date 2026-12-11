@@ -9,6 +9,7 @@ export const PHASE_MAP: Record<string, PhaseMeta> = {
   needsLogin: { label: '需要登录账号', tone: 'tone-accent', pulse: true },
   geminiMissing: { label: '未安装 Gemini', tone: 'tone-err', pulse: false },
   error: { label: '连接异常', tone: 'tone-err', pulse: false },
+  offline: { label: '后台服务离线', tone: 'tone-err', pulse: false },
 }
 
 export const QUOTA_MAP: Record<string, { label: string; cls: string }> = {
@@ -19,15 +20,28 @@ export const QUOTA_MAP: Record<string, { label: string; cls: string }> = {
 
 export const TOPICS: Record<TopicId, { title: string; sub: string }> = {
   quota: { title: '额度与用量', sub: '查看 Gemini 剩余额度与每日 Token 活动趋势' },
-  sessions: { title: '会话管理', sub: '管理正在进行的对话与历史记录' },
-  settings: { title: '设置与状态', sub: '管理 Gemini 窗口、系统权限与连接状态' },
+  sessions: { title: '会话管理', sub: '管理运行中的对话与历史记录' },
+  settings: { title: '健康与诊断', sub: '检查运行链路、排查工具调用并一键恢复故障' },
 }
 
-export function resolvePhaseMeta(st: GeminiStatus): PhaseMeta {
+export function resolvePhaseMeta(st: GeminiStatus, pollDisconnected = false): PhaseMeta {
+  if (pollDisconnected) {
+    return { label: '连接已中断', tone: 'tone-err', pulse: false }
+  }
   const activeSessions = Number(st.scheduler?.activeSessions || 0)
   const baseMeta = (st.phase && Object.hasOwn(PHASE_MAP, st.phase))
     ? PHASE_MAP[st.phase]!
     : { label: '状态未知', tone: 'tone-muted', pulse: false }
+  if (
+    st.activeCard
+    && st.phase !== 'offline'
+    && st.phase !== 'needsAccessibility'
+    && st.phase !== 'needsLogin'
+    && st.phase !== 'geminiMissing'
+    && st.phase !== 'error'
+  ) {
+    return { label: '等待确认操作', tone: 'tone-warn', pulse: true }
+  }
   if (st.phase === 'ready' && activeSessions > 0) {
     return {
       label: activeSessions > 1 ? `${activeSessions} 个对话进行中` : '对话进行中',

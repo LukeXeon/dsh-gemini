@@ -168,6 +168,12 @@
   margin-bottom: 4px;
 }
 
+.metric-label-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .metric-val {
   font-size: 15px;
   line-height: 22px;

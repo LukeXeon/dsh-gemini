@@ -33,6 +33,10 @@ body,
   background: var(--dsw-alias-bg-base);
 }
 
+:root[data-embed='true'] .app {
+  grid-template-columns: 196px minmax(0, 1fr);
+}
+
 /* Sidebar (aligned with ui-sidebar & SettingsRoot nav rail) */
 .sidebar {
   background: var(--dsw-specific-sidebar-fill);
@@ -44,7 +48,15 @@ body,
 }
 
 :root[data-embed='true'] .sidebar {
-  padding-top: 14px;
+  padding: 14px 10px 10px;
+}
+
+:root[data-embed='true'] .topbar {
+  padding: 0 18px;
+}
+
+:root[data-embed='true'] .content {
+  padding: 14px 18px 20px;
 }
 
 .brand {
@@ -205,6 +217,22 @@ body,
   font-weight: 500;
 }
 
+.nav-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nav-icon {
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.nav-btn.active .nav-icon {
+  opacity: 1;
+}
+
 .nav-label {
   white-space: nowrap;
   overflow: hidden;
@@ -244,6 +272,62 @@ body,
   color: var(--dsw-alias-state-error-primary);
 }
 
+.sidebar-quick {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  padding: 10px 2px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sidebar-quick-label {
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary);
+  padding: 0 6px;
+}
+
+.sidebar-quick-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.quick-btn {
+  appearance: none;
+  height: 30px;
+  padding: 0 8px;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  min-width: 0;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+@media (hover: hover) {
+  .quick-btn:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.quick-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 .sidebar-foot {
   border-top: 0.5px solid var(--dsw-alias-border-l2);
   padding: 10px 10px 2px;
@@ -261,6 +345,18 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.sidebar-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sidebar-foot-mode {
+  color: var(--dsw-alias-label-caption);
+  flex-shrink: 0;
 }
 
 /* Main */
@@ -310,6 +406,13 @@ body,
   text-overflow: ellipsis;
 }
 
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
 .sync-indicator {
   font-size: 12px;
   line-height: 18px;
@@ -318,6 +421,11 @@ body,
   white-space: nowrap;
   flex-shrink: 0;
   pointer-events: none;
+}
+
+.sync-indicator.is-err {
+  color: var(--dsw-alias-state-error-primary);
+  font-weight: 500;
 }
 
 .content {
@@ -422,7 +530,34 @@ body,
   border-radius: var(--dsw-radius-sm);
 }
 
+.btn-xs {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 16px;
+  border-radius: var(--dsw-radius-xs);
+}
+
+.spin {
+  animation: dsh-spin 0.9s linear infinite;
+}
+
+@keyframes dsh-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 /* Banners */
+.banner-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .banner {
   border-radius: var(--dsw-radius-lg);
   padding: 12px 16px;
@@ -433,9 +568,32 @@ body,
   gap: 14px;
 }
 
-.banner > div:first-child {
+.banner-body {
   min-width: 0;
   flex: 1;
+}
+
+.banner-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.banner-icon {
+  flex-shrink: 0;
+}
+
+.banner-icon.warn {
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.banner-icon.info {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.banner-icon.err {
+  color: var(--dsw-alias-state-error-primary);
 }
 
 .banner.warn {
@@ -458,7 +616,6 @@ body,
   line-height: 20px;
   font-weight: 500;
   color: var(--dsw-alias-label-primary);
-  margin-bottom: 2px;
 }
 
 .banner-desc {

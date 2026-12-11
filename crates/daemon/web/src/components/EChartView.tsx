@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import * as echarts from 'echarts/core'
 import { BarChart, CustomChart, LineChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent } from 'echarts/components'
@@ -186,4 +186,25 @@ export function readChartPalette(): ChartPalette {
     tooltipMain: resolveCssColor('var(--dsw-alias-hovercard-label-secondary)', FALLBACK_PALETTE.tooltipMain),
     tooltipSub: resolveCssColor('var(--dsw-alias-hovercard-label-tertiary)', FALLBACK_PALETTE.tooltipSub),
   }
+}
+
+export function useChartPalette(): ChartPalette {
+  const [palette, setPalette] = useState<ChartPalette>(() => readChartPalette())
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return undefined
+    const syncPalette = () => setPalette(readChartPalette())
+    const mq = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)')
+      : null
+    mq?.addEventListener('change', syncPalette)
+    const obs = new MutationObserver(syncPalette)
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+    return () => {
+      mq?.removeEventListener('change', syncPalette)
+      obs.disconnect()
+    }
+  }, [])
+
+  return palette
 }

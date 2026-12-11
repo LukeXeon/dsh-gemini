@@ -30,6 +30,7 @@ export interface RegisterWebUiOptions {
   getFallbackTokenUsage?: () => unknown
   onResetTokenUsage?: (resetEpoch: number) => void
   onMutate?: () => void
+  ensureDaemon?: () => Promise<boolean>
   webUiDir?: string
 }
 
@@ -191,6 +192,17 @@ async function dispatchInvokeCommand(
       const result = await daemon.repairMcpConfig()
       opts.onMutate?.()
       return result
+    }
+    case 'ensure_daemon': {
+      if (!opts.ensureDaemon) {
+        throw new Error('当前环境不支持自动拉起后台服务')
+      }
+      const online = await opts.ensureDaemon()
+      if (!online) {
+        throw new Error('未能启动 DSH Gemini 后台服务，请检查应用安装状态')
+      }
+      opts.onMutate?.()
+      return { ok: true, online }
     }
     default:
       throw new Error(`Unsupported command: ${cmd}`)
