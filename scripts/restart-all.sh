@@ -41,11 +41,16 @@ fi
 echo "[dsh-gemini] 2/2 Building DSH plugin..."
 (cd "$ROOT/plugin" && pnpm build)
 
+is_dsh_web_cmdline() {
+  local cmdline="$1"
+  [[ "$cmdline" == *web* && ( "$cmdline" == *dsh* || "$cmdline" == *apps/cli/src/bin.ts* || "$cmdline" == *deepseek-harness* ) ]]
+}
+
 find_dsh_web_pids() {
   local pid cmdline
   for pid in $(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true); do
     cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-    if [[ "$cmdline" == *dsh* && "$cmdline" == *web* ]]; then
+    if is_dsh_web_cmdline "$cmdline"; then
       printf '%s\n' "$pid"
     fi
   done
@@ -82,11 +87,16 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   APP_BIN="${APP_PATH}/Contents/MacOS/dsh-gemini-daemon"
   CURRENT_UID="$(id -u)"
 
+  is_dsh_web_cmdline() {
+    local cmdline="$1"
+    [[ "$cmdline" == *web* && ( "$cmdline" == *dsh* || "$cmdline" == *apps/cli/src/bin.ts* || "$cmdline" == *deepseek-harness* ) ]]
+  }
+
   find_web_pids() {
     local pid cmdline
     for pid in $(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true); do
       cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-      if [[ "$cmdline" == *dsh* && "$cmdline" == *web* ]]; then
+      if is_dsh_web_cmdline "$cmdline"; then
         printf "%s\n" "$pid"
       fi
     done
@@ -99,7 +109,7 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
       return 0
     fi
     cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-    [[ "$cmdline" == *dsh* && "$cmdline" == *web* ]]
+    is_dsh_web_cmdline "$cmdline"
   }
 
   echo "[dsh-gemini-restart] $(date "+%Y-%m-%d %H:%M:%S") scheduled relay sleeping ${DELAY_SECS}s..."
