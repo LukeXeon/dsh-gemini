@@ -119,7 +119,7 @@ export function resolveGeminiModelInfo(provider: string, model: string): LlmReso
     id: model,
     name: model === 'default' ? 'Gemini Desktop (Default)' : model,
     inputModalities: ['text', 'image'],
-    context: { contextWindow: 512_000 },
+    context: { contextWindow: 1_048_576 },
     defaultMaxTokens: 65_536,
   }
 }

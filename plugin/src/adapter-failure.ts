@@ -1,6 +1,6 @@
 import type { GenerateOptions, StreamChunk, TokenUsage } from './dsh-types.js'
 import { classifyGeminiFailureCode } from './adapter-classifiers.js'
-import { estimateTurnUsage } from './tokenizer.js'
+import { estimateTurnUsage, type ToolCallUsageItem } from './tokenizer.js'
 
 export type FinishChunk = Extract<StreamChunk, { type: 'finish' }>
 
@@ -100,18 +100,21 @@ export function isErrorTermination(reason: TurnTerminationReason): boolean {
 }
 
 export function usageOfStep(
-  options: Pick<GenerateOptions, 'system' | 'messages'>,
+  options: Pick<GenerateOptions, 'system' | 'messages' | 'tools'>,
   step: {
     reasoningText: string
     outputText: string
+    toolCalls?: readonly ToolCallUsageItem[]
     syncedCount?: number
   },
 ): TokenUsage {
   return estimateTurnUsage({
     system: options.system,
+    tools: options.tools,
     messages: options.messages,
     syncedCount: step.syncedCount,
     reasoningText: step.reasoningText,
     outputText: step.outputText,
+    toolCalls: step.toolCalls,
   })
 }

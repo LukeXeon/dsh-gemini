@@ -1,6 +1,6 @@
 import Tokenizer, { models } from 'ai-tokenizer'
 import * as o200kBase from 'ai-tokenizer/encoding/o200k_base'
-import type { RequestMessage, TokenUsage } from './dsh-types.js'
+import type { DshToolDefinition, RequestMessage, TokenUsage } from './dsh-types.js'
 import {
   createEmptyLedger,
   formatLocalDateKey,
@@ -29,6 +29,14 @@ export const IMAGE_TOKENS_ESTIMATE = 258
 const IMAGE_TILE_EDGE_PX = 768
 const DEFAULT_IMAGE_MAX_EDGE_PX = 2048
 const MESSAGE_OVERHEAD_TOKENS = 4
+const TOOLS_BLOCK_OVERHEAD_TOKENS = 4
+
+const toolsTokenCache = new WeakMap<readonly DshToolDefinition[], number>()
+
+export interface ToolCallUsageItem {
+  name: string
+  arguments: string
+}
 
 /**
  * Estimates Gemini visual tokens for an image using 768px tiling after optional
@@ -99,27 +107,51 @@ export function estimateMessagesTokens(messages: readonly RequestMessage[]): num
   return total
 }
 
+export function estimateToolsTokens(tools: readonly DshToolDefinition[] | undefined): number {
+  if (!tools || tools.length === 0) return 0
+  const cached = toolsTokenCache.get(tools)
+  if (cached !== undefined) return cached
+  const tokens = estimateTextTokens(JSON.stringify(tools)) + TOOLS_BLOCK_OVERHEAD_TOKENS
+  toolsTokenCache.set(tools, tokens)
+  return tokens
+}
+
+export function estimateToolCallsTokens(toolCalls: readonly ToolCallUsageItem[] | undefined): number {
+  if (!toolCalls || toolCalls.length === 0) return 0
+  let total = 0
+  for (const call of toolCalls) {
+    if (!call) continue
+    total += estimateTextTokens(call.name) + estimateTextTokens(call.arguments) + 4
+  }
+  return total
+}
+
 export function estimateTurnUsage(params: {
   system?: string
+  tools?: readonly DshToolDefinition[]
   messages: readonly RequestMessage[]
   syncedCount?: number
   reasoningText: string
   outputText: string
+  toolCalls?: readonly ToolCallUsageItem[]
 }): TokenUsage {
-  const { system, messages, syncedCount = 0, reasoningText, outputText } = params
+  const { system, tools, messages, syncedCount = 0, reasoningText, outputText, toolCalls } = params
   const systemTokens = estimateTextTokens(system)
+  const toolsTokens = estimateToolsTokens(tools)
+  const staticPrefixTokens = systemTokens + toolsTokens
   const canSplitCache = syncedCount > 0 && syncedCount < messages.length
 
   const cacheReadTokens = canSplitCache
-    ? systemTokens + estimateMessagesTokens(messages.slice(0, syncedCount))
+    ? staticPrefixTokens + estimateMessagesTokens(messages.slice(0, syncedCount))
     : 0
   const inputTokens = canSplitCache
     ? estimateMessagesTokens(messages.slice(syncedCount))
-    : systemTokens + estimateMessagesTokens(messages)
+    : staticPrefixTokens + estimateMessagesTokens(messages)
 
   const reasoningTokens = estimateTextTokens(reasoningText)
   const textTokens = estimateTextTokens(outputText)
-  const outputTokens = reasoningTokens + textTokens
+  const toolCallTokens = estimateToolCallsTokens(toolCalls)
+  const outputTokens = reasoningTokens + textTokens + toolCallTokens
   const totalTokens = inputTokens + cacheReadTokens + outputTokens
 
   return {
@@ -136,6 +168,8 @@ export interface TokenUsageRecordMeta {
   sessionId?: string
   timestampMs?: number
   affectsSessionWatermark?: boolean
+  /** Whether this record increments logical turn counters (false for intermediate tool-call steps). */
+  countTurn?: boolean
 }
 
 export interface TokenUsageStats {
@@ -173,14 +207,21 @@ export class TokenUsageTracker implements BackfillTargetTracker {
     return this.ledger.resetAtMs
   }
 
-  private accrueTurn(usage: TokenUsage, timestampMs: number, model?: string | null, updateLastTurn = true): void {
+  private accrueTurn(
+    usage: TokenUsage,
+    timestampMs: number,
+    model?: string | null,
+    updateLastTurn = true,
+    turnDelta = 1,
+  ): void {
     const inTok = Math.max(0, Math.round(usage.inputTokens || 0))
     const cacheTok = Math.max(0, Math.round(usage.cacheReadTokens ?? 0))
     const outTok = Math.max(0, Math.round(usage.outputTokens || 0))
     const reasonTok = Math.max(0, Math.round(usage.reasoningTokens ?? 0))
     const totTok = Math.max(0, Math.round(usage.totalTokens ?? (inTok + cacheTok + outTok)))
+    const turnsInc = turnDelta > 0 ? Math.round(turnDelta) : 0
 
-    this.ledger.turns += 1
+    this.ledger.turns += turnsInc
     this.ledger.totalInputTokens += inTok
     this.ledger.totalCacheReadTokens += cacheTok
     this.ledger.totalOutputTokens += outTok
@@ -206,7 +247,7 @@ export class TokenUsageTracker implements BackfillTargetTracker {
       reasoningTokens: 0,
       totalTokens: 0,
     }
-    dayBucket.turns += 1
+    dayBucket.turns += turnsInc
     dayBucket.inputTokens += inTok
     dayBucket.cacheReadTokens += cacheTok
     dayBucket.outputTokens += outTok
@@ -222,7 +263,7 @@ export class TokenUsageTracker implements BackfillTargetTracker {
       outputTokens: 0,
       totalTokens: 0,
     }
-    hourBucket.turns += 1
+    hourBucket.turns += turnsInc
     hourBucket.inputTokens += inTok
     hourBucket.cacheReadTokens += cacheTok
     hourBucket.outputTokens += outTok
@@ -241,7 +282,7 @@ export class TokenUsageTracker implements BackfillTargetTracker {
       reasoningTokens: 0,
       totalTokens: 0,
     }
-    modelBucket.turns += 1
+    modelBucket.turns += turnsInc
     modelBucket.inputTokens += inTok
     modelBucket.cacheReadTokens += cacheTok
     modelBucket.outputTokens += outTok
@@ -254,8 +295,9 @@ export class TokenUsageTracker implements BackfillTargetTracker {
     const ts = typeof meta?.timestampMs === 'number' && Number.isFinite(meta.timestampMs) && meta.timestampMs > 0
       ? meta.timestampMs
       : Date.now()
-    this.accrueTurn(usage, ts, meta?.model, true)
-    if (meta?.sessionId && meta.affectsSessionWatermark !== false) {
+    const countTurn = meta?.countTurn !== false
+    this.accrueTurn(usage, ts, meta?.model, true, countTurn ? 1 : 0)
+    if (countTurn && meta?.sessionId && meta.affectsSessionWatermark !== false) {
       this.liveTurnsInProcess.set(
         meta.sessionId,
         (this.liveTurnsInProcess.get(meta.sessionId) ?? 0) + 1,

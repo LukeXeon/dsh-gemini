@@ -568,56 +568,23 @@ test('P2-8: isGeminiReplayState validates fields and SessionSyncStore checks com
   assert.equal(resolved.deliveredCount, 0, 'Pre-compaction sessionDelivered watermark must be ignored after compaction')
 })
 
-test('P2-9: extractGeminiTurnsFromSessionEvents uses final step cumulative usage on multi-step tool-calling turns', () => {
+test('P2-9: extractGeminiTurnsFromSessionEvents sums per-step usage on multi-step tool-calling turns and deduplicates attempts', () => {
   const base = 1796700000000
+  const src = { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' }
   const turns = extractGeminiTurnsFromSessionEvents([
-    { seq: 0, time: base, type: 'request/header', data: { header: { config: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } } } },
+    { seq: 0, time: base, type: 'request/header', data: { header: { config: src } } },
     { seq: 1, time: base + 100, type: 'turn/start', data: { turn: 1 } },
-    // Step 1: intermediate tool-calls step
-    {
-      seq: 2,
-      time: base + 1000,
-      type: 'assistant/message',
-      data: {
-        turn: 1,
-        step: 1,
-        usage: { inputTokens: 800, cacheReadTokens: 1200, outputTokens: 100, reasoningTokens: 40, totalTokens: 2100 },
-        message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'read' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
-      },
-    },
-    // Step 2: final stop step with cumulative usage for the whole turn
-    {
-      seq: 3,
-      time: base + 3000,
-      type: 'assistant/message',
-      data: {
-        turn: 1,
-        step: 2,
-        usage: { inputTokens: 1000, cacheReadTokens: 1500, outputTokens: 350, reasoningTokens: 90, totalTokens: 2850 },
-        message: { role: 'assistant', content: [{ type: 'text', text: 'Done!' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
-      },
-    },
-    // Synthetic 0-token auxiliary message must not overwrite final usage
-    {
-      seq: 4,
-      time: base + 3100,
-      type: 'assistant/message',
-      data: {
-        turn: 1,
-        step: 3,
-        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-        message: { role: 'assistant', content: [{ type: 'text', text: 'Title' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
-      },
-    },
+    // Step 1 attempt (replaced by step 1 settled assistant/message, not double-counted)
+    { seq: 2, time: base + 900, type: 'assistant/attempt', data: { turn: 1, step: 1, stream: [{ type: 'usage', usage: { inputTokens: 800, cacheReadTokens: 1200, outputTokens: 80, reasoningTokens: 30, totalTokens: 2080 } }] } },
+    // Step 1: settled intermediate tool-calls step
+    { seq: 3, time: base + 1000, type: 'assistant/message', data: { turn: 1, step: 1, usage: { inputTokens: 800, cacheReadTokens: 1200, outputTokens: 100, reasoningTokens: 40, totalTokens: 2100 }, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc1', name: 'read' }], source: src } } },
+    // Step 2: final stop step (usage delivered via v2/v4 stream chunk)
+    { seq: 4, time: base + 3000, type: 'assistant/message', data: { turn: 1, step: 2, stream: [{ type: 'usage', usage: { inputTokens: 1000, cacheReadTokens: 1500, outputTokens: 350, reasoningTokens: 90, totalTokens: 2850 } }], message: { role: 'assistant', content: [{ type: 'text', text: 'Done!' }], source: src } } },
+    // Synthetic 0-token auxiliary message must not affect step totals
+    { seq: 5, time: base + 3100, type: 'assistant/message', data: { turn: 1, step: 3, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, message: { role: 'assistant', content: [{ type: 'text', text: 'Title' }], source: src } } },
   ])
   assert.equal(turns.length, 1)
-  assert.deepEqual(turns[0].usage, {
-    inputTokens: 1000,
-    cacheReadTokens: 1500,
-    outputTokens: 350,
-    reasoningTokens: 90,
-    totalTokens: 2850,
-  })
+  assert.deepEqual(turns[0].usage, { inputTokens: 1800, cacheReadTokens: 2700, outputTokens: 450, reasoningTokens: 130, totalTokens: 4950 })
 })
 
 test('P2-10: computeMarkdownDelta fallback slice protects UTF-16 surrogate pair boundaries', () => {

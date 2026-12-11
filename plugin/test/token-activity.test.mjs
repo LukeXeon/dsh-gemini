@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { TokenUsageTracker } from '../dist/tokenizer.js'
+import { TokenUsageTracker, estimateTurnUsage } from '../dist/tokenizer.js'
 import {
   backfillFromSessionPersistence,
   extractGeminiTurnsFromSessionEvents,
@@ -515,6 +515,80 @@ test('backfillFromSessionPersistence aborts without ingesting or flushing when r
     assert.equal(tracker.getSessionWatermark('sess_race'), undefined)
     // Only the reset() call itself should have flushed (1 flush), not backfillFromSessionPersistence.
     assert.equal(flushCount - flushBefore, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('estimateTurnUsage includes tools schema and tool-call arguments, and TokenUsageTracker supports countTurn=false', async () => {
+  const tools = [
+    {
+      name: 'apply_patch',
+      description: 'Apply a multi-file unified patch to workspace files.',
+      parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'] },
+    },
+  ]
+  const messages = [
+    { role: 'user', content: 'Fix token estimation' },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"a.ts"}' }] },
+    { role: 'tool', content: 'export const x = 1' },
+  ]
+
+  const baseNoTools = estimateTurnUsage({
+    system: 'sys',
+    messages,
+    syncedCount: 0,
+    reasoningText: '',
+    outputText: '',
+  })
+  const withToolsAndCalls = estimateTurnUsage({
+    system: 'sys',
+    tools,
+    messages,
+    syncedCount: 0,
+    reasoningText: 'plan',
+    outputText: '',
+    toolCalls: [{ name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n+hello world\n*** End Patch' }) }],
+  })
+  assert.ok(withToolsAndCalls.inputTokens > baseNoTools.inputTokens, 'tools schema must contribute to inputTokens on first step')
+  assert.ok(withToolsAndCalls.outputTokens > (withToolsAndCalls.reasoningTokens ?? 0), 'tool-call arguments must contribute to outputTokens')
+
+  const cachedStep = estimateTurnUsage({
+    system: 'sys',
+    tools,
+    messages,
+    syncedCount: 2,
+    reasoningText: '',
+    outputText: 'done',
+  })
+  assert.ok((cachedStep.cacheReadTokens ?? 0) > baseNoTools.inputTokens * 0.5, 'cached step must include tools schema in cacheReadTokens')
+  assert.ok(cachedStep.inputTokens < (cachedStep.cacheReadTokens ?? 0), 'only unsynced delta messages belong in inputTokens')
+
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-v2-upgrade-'))
+  const storagePath = join(dir, 'token_usage.json')
+  try {
+    const tracker = new TokenUsageTracker({ storagePath })
+    // Intermediate tool-calls step accrues tokens without bumping logical turn counters or session watermark.
+    tracker.record({ inputTokens: 1000, cacheReadTokens: 2000, outputTokens: 300, totalTokens: 3300 }, {
+      model: 'Gemini 3.1 Pro',
+      sessionId: 's_live',
+      timestampMs: 1796800000000,
+      countTurn: false,
+    })
+    assert.equal(tracker.getStats().turns, 0)
+    assert.equal(tracker.getStats().totalTokens, 3300)
+    assert.equal(tracker.getSessionWatermark('s_live'), undefined)
+
+    // Final stop step increments logical turn counter and session watermark.
+    tracker.record({ inputTokens: 400, cacheReadTokens: 3300, outputTokens: 200, totalTokens: 3900 }, {
+      model: 'Gemini 3.1 Pro',
+      sessionId: 's_live',
+      timestampMs: 1796800005000,
+      countTurn: true,
+    })
+    assert.equal(tracker.getStats().turns, 1)
+    assert.equal(tracker.getStats().totalTokens, 7200)
+    assert.equal(tracker.getSessionWatermark('s_live')?.countedTurns, 1)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

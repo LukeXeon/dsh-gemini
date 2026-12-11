@@ -298,6 +298,24 @@ function extractReasoningTokensFromBlocks(content: unknown): number {
   return reasoning
 }
 
+function extractUsageFromEventData(data: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (data.usage && typeof data.usage === 'object') {
+    return data.usage as Record<string, unknown>
+  }
+  if (Array.isArray(data.stream)) {
+    for (let i = data.stream.length - 1; i >= 0; i--) {
+      const chunk = data.stream[i]
+      if (chunk && typeof chunk === 'object') {
+        const c = chunk as Record<string, unknown>
+        if (c.type === 'usage' && c.usage && typeof c.usage === 'object') {
+          return c.usage as Record<string, unknown>
+        }
+      }
+    }
+  }
+  return undefined
+}
+
 /**
  * Extract completed Gemini turn token usage records from a single DSH session's own events
  * (caller passes the slice starting at `handle.inheritedEventCount` so forked sessions never
@@ -314,7 +332,8 @@ export function extractGeminiTurnsFromSessionEvents(
     turn: number
     timestampMs: number
     model: string
-    reportedUsage: DailyTokenBucket | null
+    reportedSteps: Map<number, DailyTokenBucket>
+    nextImplicitStep: number
     fallbackInputTokens: number
     fallbackOutputTokens: number
     fallbackReasoningTokens: number
@@ -331,7 +350,8 @@ export function extractGeminiTurnsFromSessionEvents(
         turn,
         timestampMs: timeMs,
         model,
-        reportedUsage: null,
+        reportedSteps: new Map(),
+        nextImplicitStep: 1,
         fallbackInputTokens: 0,
         fallbackOutputTokens: 0,
         fallbackReasoningTokens: 0,
@@ -382,7 +402,7 @@ export function extractGeminiTurnsFromSessionEvents(
       continue
     }
 
-    if (ev.type === 'assistant/message' && data) {
+    if ((ev.type === 'assistant/message' || ev.type === 'assistant/attempt') && data) {
       const msgObj = data.message && typeof data.message === 'object'
         ? data.message as Record<string, unknown>
         : undefined
@@ -400,9 +420,7 @@ export function extractGeminiTurnsFromSessionEvents(
       const acc = ensureTurnAcc(turnNum, timeMs, modelLabel)
       acc.sawGeminiAssistant = true
 
-      const rawUsage = data.usage && typeof data.usage === 'object'
-        ? data.usage as Record<string, unknown>
-        : undefined
+      const rawUsage = extractUsageFromEventData(data)
       if (rawUsage) {
         const inTok = nonNegInt(rawUsage.inputTokens)
         const cacheTok = nonNegInt(rawUsage.cacheReadTokens)
@@ -411,19 +429,21 @@ export function extractGeminiTurnsFromSessionEvents(
         const totTok = nonNegInt(rawUsage.totalTokens) || (inTok + cacheTok + outTok)
         // Skip synthetic 0-token auxiliary responses (e.g. compaction / title generation).
         if (totTok > 0 || inTok > 0 || outTok > 0) {
-          // Each step in a multi-step tool-calling turn emits cumulative usage for the turn
-          // (matching online TokenUsageTracker.record() which records only the final stop step).
-          // Replace rather than sum so intermediate tool-call steps are never double-counted.
-          acc.reportedUsage = {
+          // Each step in a multi-step tool-calling turn is an independent LLM forward pass;
+          // deduplicate by step (attempt -> message replacement) and sum across steps.
+          const stepKey = typeof data.step === 'number' && Number.isFinite(data.step)
+            ? data.step
+            : acc.nextImplicitStep++
+          acc.reportedSteps.set(stepKey, {
             turns: 1,
             inputTokens: inTok,
             cacheReadTokens: cacheTok,
             outputTokens: outTok,
             reasoningTokens: reasonTok,
             totalTokens: totTok,
-          }
+          })
         }
-      } else if (msgObj && hasGeminiReplayMarker(msgObj)) {
+      } else if (ev.type === 'assistant/message' && msgObj && hasGeminiReplayMarker(msgObj)) {
         const msgEst = estimateMessageTokens({
           role: 'assistant',
           content: (msgObj.content as RequestMessage['content']) ?? [],
@@ -438,18 +458,30 @@ export function extractGeminiTurnsFromSessionEvents(
   const results: ExtractedSessionTurnUsage[] = []
   for (const acc of ordered) {
     if (!acc.sawGeminiAssistant || acc.timestampMs <= 0) continue
-    if (acc.reportedUsage && acc.reportedUsage.totalTokens > 0) {
-      const u = acc.reportedUsage
+    if (acc.reportedSteps.size > 0) {
+      let inputTokens = 0
+      let cacheReadTokens = 0
+      let outputTokens = 0
+      let reasoningTokens = 0
+      let totalTokens = 0
+      for (const s of acc.reportedSteps.values()) {
+        inputTokens += s.inputTokens
+        cacheReadTokens += s.cacheReadTokens
+        outputTokens += s.outputTokens
+        reasoningTokens += s.reasoningTokens
+        totalTokens += s.totalTokens
+      }
+      if (totalTokens <= 0) continue
       results.push({
         turn: acc.turn,
         timestampMs: acc.timestampMs,
         model: acc.model,
         usage: {
-          inputTokens: u.inputTokens,
-          outputTokens: u.outputTokens,
-          totalTokens: u.totalTokens,
-          ...(u.cacheReadTokens > 0 ? { cacheReadTokens: u.cacheReadTokens } : {}),
-          ...(u.reasoningTokens > 0 ? { reasoningTokens: u.reasoningTokens } : {}),
+          inputTokens,
+          outputTokens,
+          totalTokens,
+          ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+          ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
         },
       })
     } else if (acc.fallbackOutputTokens > 0) {

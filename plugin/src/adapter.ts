@@ -344,6 +344,7 @@ export class GeminiDesktopAdapter {
   ): AsyncIterable<StreamChunk> {
     let turn: ActiveTurnController | undefined
     let resumed = false
+    let resumedBaseSyncedCount: number | undefined
     const attachments = this.getAttachments()
     const currentCompactionHash = computeLatestCompactionHash(options.messages)
     const currentLastAnchor = computeLastSyncedAnchor(options.messages)
@@ -391,6 +392,7 @@ export class GeminiDesktopAdapter {
           if (delivered > 0) {
             turn = existing
             resumed = true
+            resumedBaseSyncedCount = existing.syncedCount
             bindTurnTools(existing)
             existing.syncedCount = existing.pendingSteerFromIndex !== null
               ? existing.pendingSteerFromIndex
@@ -522,6 +524,7 @@ export class GeminiDesktopAdapter {
     let textBlockIndex: number | null = null
     let stepText = ''
     let stepEmittedText = ''
+    const stepToolCalls: Array<{ name: string; arguments: string }> = []
     let nextBlockIndex = 0
     let finishedReason: TurnTerminationReason = 'stop'
     let completedNormally = false
@@ -673,6 +676,7 @@ export class GeminiDesktopAdapter {
 
           for (const call of activeBatch) {
             const idx = nextBlockIndex++
+            stepToolCalls.push({ name: call.name, arguments: call.arguments })
             yield { type: 'block-start', index: idx, blockType: 'tool-call' }
             yield {
               type: 'tool-call-delta',
@@ -916,10 +920,15 @@ export class GeminiDesktopAdapter {
         ? buildReplayEnvelope(turn.activeChatId, turn.syncedCount, replayCtx())
         : undefined
       const stepUsage = usageOfStep(options, {
-        syncedCount: replay?.syncedCount,
+        syncedCount: resumed ? resumedBaseSyncedCount : replay?.syncedCount,
         reasoningText: stepReasoning,
         outputText: stepEmittedText,
+        toolCalls: stepToolCalls,
       })
+      const stepModel = (options.model && options.model !== 'default') ? options.model : (this.lastKnownModel ?? undefined)
+      if (stepModel) this.lastKnownModel = stepModel
+      this.tokenTracker?.record(stepUsage, { model: stepModel, sessionId: sid, timestampMs: Date.now(), countTurn: false })
+      this.onTurnComplete?.()
       yield { type: 'usage', usage: stepUsage }
       yield buildFinishChunk('tool-calls', { replayState: stepReplayState })
       return
@@ -935,21 +944,13 @@ export class GeminiDesktopAdapter {
 
     if (finishedReason === 'stop' && !options.signal?.aborted && (completedNormally || turn.deliveredToGemini)) {
       const usage = usageOfStep(options, {
-        syncedCount: replay?.syncedCount,
-        reasoningText: turn.totalReasoning,
-        outputText: turn.emittedText,
+        syncedCount: resumed ? resumedBaseSyncedCount : replay?.syncedCount,
+        reasoningText: stepReasoning,
+        outputText: stepEmittedText,
       })
-      const effectiveModel = (options.model && options.model !== 'default')
-        ? options.model
-        : (this.lastKnownModel ?? undefined)
-      if (effectiveModel) {
-        this.lastKnownModel = effectiveModel
-      }
-      this.tokenTracker?.record(usage, {
-        model: effectiveModel,
-        sessionId: sid,
-        timestampMs: Date.now(),
-      })
+      const effectiveModel = (options.model && options.model !== 'default') ? options.model : (this.lastKnownModel ?? undefined)
+      if (effectiveModel) this.lastKnownModel = effectiveModel
+      this.tokenTracker?.record(usage, { model: effectiveModel, sessionId: sid, timestampMs: Date.now(), countTurn: true })
       this.onTurnComplete?.()
       yield { type: 'usage', usage }
     }
