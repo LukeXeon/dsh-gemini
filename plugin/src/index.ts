@@ -9,6 +9,7 @@ import type {
   ApprovalServiceLike,
   AttachmentStoreLike,
   DshContext,
+  JobRegistryLike,
   SessionActivityEventPayload,
   SessionPersistenceLike,
   SessionsRegistryLike,
@@ -29,6 +30,7 @@ import {
 import { extractChatIdFromSessionEvents, syncNativeTitleToSession } from './title-backfill.js'
 import { backfillFromSessionPersistence } from './token-activity.js'
 import { TokenUsageTracker } from './tokenizer.js'
+import { JobStallWatchdog } from './job-watchdog.js'
 import { registerWebUiRoutes } from './web-ui.js'
 
 export const name = 'dsh-gemini'
@@ -82,6 +84,17 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let approvalRef: ApprovalServiceLike | undefined
   let webServerRef: WebServerLike | undefined
   let webRouteOwnedByInject = false
+  let fallbackJobWatchdogDispose: (() => void) | null = null
+
+  const startJobWatchdog = (jobs: JobRegistryLike): (() => void) => {
+    const watchdog = new JobStallWatchdog({
+      jobs,
+      agents: ctx.agents,
+      providerId: config.provider,
+      logger: ctx.logger,
+    })
+    return watchdog.start()
+  }
 
   const buildStatusPayload = async (forceRefresh = false) => {
     const now = Date.now()
@@ -405,6 +418,16 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         webCtx.effect(() => registerWebRoutes(webCtx.webServer), 'dsh-gemini.webRoutes()')
       }
     })
+    ctx.inject(['jobs'], (jobsCtx) => {
+      const jobsService = (jobsCtx.get?.('jobs') as JobRegistryLike | undefined) ?? jobsCtx.jobs
+      if (!jobsService) return
+      if (typeof jobsCtx.effect === 'function') {
+        jobsCtx.effect(() => startJobWatchdog(jobsService), 'dsh-gemini.jobWatchdog()')
+      } else {
+        fallbackJobWatchdogDispose?.()
+        fallbackJobWatchdogDispose = startJobWatchdog(jobsService)
+      }
+    })
   } else {
     attachmentsRef = (ctx.get?.('attachments') as AttachmentStoreLike | undefined) ?? ctx.attachments
     agentPresetsRef = (ctx.get?.('agentPresets') as AgentPresetRegistryLike | undefined) ?? ctx.agentPresets
@@ -415,6 +438,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     agentDefaultModelRef = (ctx.get?.('agentDefaultModel') as AgentDefaultModelLike | undefined) ?? ctx.agentDefaultModel
     approvalRef = (ctx.get?.('approval') as ApprovalServiceLike | undefined) ?? ctx.approval
     webServerRef = (ctx.get?.('webServer') as WebServerLike | undefined) ?? ctx.webServer
+    const jobsService = (ctx.get?.('jobs') as JobRegistryLike | undefined) ?? ctx.jobs
+    if (jobsService) {
+      fallbackJobWatchdogDispose = startJobWatchdog(jobsService)
+    }
   }
   const getAttachments = (): AttachmentStoreLike | undefined => attachmentsRef
 
@@ -830,6 +857,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       if (reconnectTimer) clearTimeout(reconnectTimer)
       if (telemetryTimer) clearInterval(telemetryTimer)
       if (reaperTimer) clearInterval(reaperTimer)
+      if (fallbackJobWatchdogDispose) {
+        try { fallbackJobWatchdogDispose() } catch {}
+        fallbackJobWatchdogDispose = null
+      }
       toolCatalog.dispose()
       for (const client of sseClients) {
         try { client.end() } catch {}

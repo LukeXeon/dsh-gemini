@@ -520,7 +520,7 @@ export class McpBridgeServer {
     }
     this.jobRunningPolls.set(key, count)
     if (count < JOB_RUNNING_POLL_HINT_THRESHOLD) return res
-    const hint = `\n[dsh-gemini hint: job ${jobId} is still running after ${count} checks. Stop polling job_output — briefly report status and end your turn; DSH will automatically wake you with a completion notice as soon as this job finishes.]`
+    const hint = `\n[dsh-gemini hint: job ${jobId} is still running after ${count} checks. Stop polling job_output — briefly report status and end your turn; DSH will automatically wake you as soon as this job finishes, or if it stalls with no progress.]`
     const content = res.content.map(b => ({ ...b }))
     for (let i = content.length - 1; i >= 0; i--) {
       const blk = content[i]
@@ -636,7 +636,7 @@ function decorateToolSchema(
     const prev = properties.timeout_ms as Record<string, unknown>
     const prevDesc = typeof prev.description === 'string' ? prev.description.trim() : ''
     const guidance = tool.name === 'job_output'
-      ? `Values above ${limit} are lowered to ${limit} (also the default when wait=true). Do NOT loop job_output repeatedly if the job is still running — end your turn instead and DSH will automatically wake you with a completion notice when the job finishes.`
+      ? `Values above ${limit} are lowered to ${limit} (also the default when wait=true). Do NOT loop job_output repeatedly if the job is still running — end your turn instead and DSH will automatically wake you when the job finishes or if it stalls.`
       : `Values above ${limit} are lowered to ${limit}, which is also the default here. Do NOT busy-loop wait_agent while waiting for subagents — end your turn and DSH will automatically wake you when they finish.`
     properties.timeout_ms = {
       ...prev,

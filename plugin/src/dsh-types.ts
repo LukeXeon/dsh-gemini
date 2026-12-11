@@ -256,6 +256,68 @@ export interface DshLlmServiceLike {
   stream?(options: GenerateOptions): AsyncIterable<StreamChunk>
 }
 
+export interface UserNoticeMessageLike {
+  readonly id: string
+  readonly role: 'user'
+  readonly content: ReadonlyArray<{ readonly type: 'text'; readonly text: string }>
+  readonly source: {
+    readonly kind: string
+    readonly form: 'notice'
+    readonly summary: string
+  }
+}
+
+export interface AgentLike {
+  readonly status?: 'idle' | 'running' | string
+  readonly session: SessionLike
+  readonly inbox?: {
+    readonly nextStep?: readonly unknown[]
+    readonly nextTurn?: readonly unknown[]
+  }
+  readonly ctx?: { tools?: DshContext['tools'] }
+  followup?(message: UserNoticeMessageLike): void
+}
+
+export interface JobViewLike {
+  readonly id: string
+  readonly kind: string
+  readonly label: string
+  readonly owner?: string
+  readonly status: 'running' | 'stopping' | 'completed' | 'killed' | 'failed' | string
+  readonly startedAt: number
+  readonly finishedAt?: number
+  readonly output?: { readonly total: number; readonly earliest: number }
+}
+
+export interface JobChunkLike {
+  readonly at: number
+  readonly text: string
+  readonly channel?: string
+}
+
+export interface JobOutputReadLike {
+  readonly chunks: readonly JobChunkLike[]
+  readonly next: number
+  readonly lossy: boolean
+}
+
+export type JobEventLike =
+  | { readonly type: 'registered' | 'progress' | 'stopping' | 'removed'; readonly job: JobViewLike }
+  | { readonly type: 'settled'; readonly job: JobViewLike; readonly cause?: string; readonly awaited?: boolean }
+  | { readonly type: 'output'; readonly id: string; readonly owner?: string; readonly total: number }
+
+export interface JobRegistryLike {
+  readonly events: {
+    subscribe(
+      filter: { readonly owner: string } | { readonly owners: 'all' | 'scope' },
+      listener: (event: JobEventLike) => void,
+    ): () => void
+  }
+  list(caller?: string): readonly JobViewLike[]
+  get(id: string, caller?: string): JobViewLike
+  readAt?(id: string, from: number, caller?: string): JobOutputReadLike
+}
+
 export interface DshContext {
   logger: {
     info(message: string): void
@@ -265,14 +327,7 @@ export interface DshContext {
   }
   llm: DshLlmServiceLike
   agents: {
-    get(id: string): {
-      session: SessionLike
-      inbox?: {
-        readonly nextStep?: readonly unknown[]
-        readonly nextTurn?: readonly unknown[]
-      }
-      ctx?: { tools?: DshContext['tools'] }
-    } | undefined
+    get(id: string): AgentLike | undefined
     list?(): readonly unknown[]
     turnBoundaryOf?(session: unknown): {
       lastTurn: number
@@ -281,6 +336,7 @@ export interface DshContext {
       lastStepBoundary?: string | null
     }
   }
+  jobs?: JobRegistryLike
   sessions?: SessionsRegistryLike
   sessionPersistence?: SessionPersistenceLike
   sessionTitle?: SessionTitleServiceLike
