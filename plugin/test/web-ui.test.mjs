@@ -20,8 +20,11 @@ function createMockWebServer() {
   }
   const server = createServer(async (req, res) => {
     const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname
+    // Mirror DSH host webserver prefix semantics: exact match, or prefix p matching p and p/<anything>.
     const matched = routes.find((r) => (
-      r.kind === 'exact' ? pathname === r.path : pathname.startsWith(r.path)
+      r.kind === 'exact'
+        ? pathname === r.path
+        : (pathname === r.path || pathname.startsWith(`${r.path}/`))
     ))
     if (!matched) {
       res.writeHead(404)

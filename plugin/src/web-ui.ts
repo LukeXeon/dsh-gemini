@@ -257,25 +257,22 @@ export function registerWebUiRoutes(
     },
   })
 
-  const disposeUiRedirect = srv.register({
-    kind: 'exact',
-    path: '/dsh-gemini/ui',
-    auth: 'required',
-    handler: (req, res) => {
-      const parsed = new URL(req.url || '/dsh-gemini/ui', 'http://127.0.0.1')
-      const location = `/dsh-gemini/ui/${parsed.search}`
-      res.writeHead(302, { location, 'cache-control': 'no-store' })
-      res.end()
-    },
-  })
-
   const disposeUiAssets = srv.register({
     kind: 'prefix',
-    path: '/dsh-gemini/ui/',
+    path: '/dsh-gemini/ui',
     auth: 'required',
     handler: async (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         res.writeHead(405, { allow: 'GET, HEAD' })
+        res.end()
+        return
+      }
+      const parsed = new URL(req.url || '/dsh-gemini/ui', 'http://127.0.0.1')
+      if (parsed.pathname === '/dsh-gemini/ui') {
+        res.writeHead(302, {
+          location: `/dsh-gemini/ui/${parsed.search}`,
+          'cache-control': 'no-store',
+        })
         res.end()
         return
       }
@@ -309,7 +306,6 @@ export function registerWebUiRoutes(
 
   return () => {
     disposeUiAssets()
-    disposeUiRedirect()
     disposeInvoke()
   }
 }

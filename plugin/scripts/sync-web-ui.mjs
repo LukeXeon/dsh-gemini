@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -26,3 +26,12 @@ if (!existsSync(join(webDistDir, 'index.html'))) {
 rmSync(targetDir, { recursive: true, force: true })
 mkdirSync(dirname(targetDir), { recursive: true })
 cpSync(webDistDir, targetDir, { recursive: true })
+
+// Ensure module scripts and stylesheets always send same-origin DSH auth cookies
+// when served under authenticated `ctx.webServer` routes.
+const targetIndex = join(targetDir, 'index.html')
+const html = readFileSync(targetIndex, 'utf8')
+const patchedHtml = html.replace(/\scrossorigin(?=>|\s)/g, ' crossorigin="use-credentials"')
+if (patchedHtml !== html) {
+  writeFileSync(targetIndex, patchedHtml, 'utf8')
+}

@@ -681,10 +681,10 @@ test('apply() registers /dsh-gemini/status inside webServer inject scope effect 
   )
 
   try {
-    assert.equal(registered, 4, 'Status + Web UI routes should be registered via webCtx.effect')
+    assert.equal(registered, 3, 'Status + Web UI routes should be registered via webCtx.effect')
     assert.equal(disposed, 0)
     webScopeEffectCleanup?.()
-    assert.equal(disposed, 4, 'Disposing webServer inject scope must dispose all registered routes')
+    assert.equal(disposed, 3, 'Disposing webServer inject scope must dispose all registered routes')
   } finally {
     rootEffectCleanup?.()
   }

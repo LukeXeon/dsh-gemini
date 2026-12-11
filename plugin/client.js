@@ -88,15 +88,20 @@ window.__ModuleLoader__.load({
       '.dsh-gemini-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:none;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;flex:none;transition:background-color .12s ease,color .12s ease;}',
       '@media (hover: hover){.dsh-gemini-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);}}',
       '.dsh-gemini-icon-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px;}',
-      '.dsh-gemini-modal-backdrop{position:fixed;inset:0;z-index:1150;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:rgba(15,17,21,0.34);backdrop-filter:blur(4px);opacity:0;transition:opacity 220ms cubic-bezier(0.2,0.9,0.2,1);}',
+      '.dsh-gemini-modal-layer{position:fixed;inset:0;z-index:1150;}',
+      '.dsh-gemini-modal-layer[data-phase="collapsing"],.dsh-gemini-modal-layer[data-phase="closing"]{pointer-events:none;}',
+      '.dsh-gemini-modal-backdrop{position:fixed;inset:0;background:rgba(15,17,21,0.34);backdrop-filter:blur(4px);opacity:0;transition:opacity 240ms cubic-bezier(0.22,1,0.36,1);}',
       '.dsh-gemini-modal-backdrop[data-phase="open"]{opacity:1;}',
-      '.dsh-gemini-modal-window{width:min(920px,calc(100vw - 48px));height:min(680px,calc(100dvh - 64px));display:flex;flex-direction:column;overflow:hidden;border-radius:var(--dsw-radius-xl,20px);background:var(--dsw-alias-bg-base,#fff);border:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,0.12));box-shadow:var(--dsw-elevation-prominent,0 20px 60px rgba(0,0,0,0.22));will-change:transform,opacity;transition:transform 260ms cubic-bezier(0.2,0.9,0.2,1),opacity 220ms ease;}',
-      '.dsh-gemini-modal-window[data-phase="entering"]{transition:none;opacity:0.72;}',
-      '.dsh-gemini-modal-window[data-phase="open"]{transform:translate3d(0,0,0) scale(1,1);opacity:1;}',
-      '.dsh-gemini-modal-window[data-phase="collapsing"]{transition:transform 220ms cubic-bezier(0.4,0,0.2,1),opacity 110ms ease 110ms;opacity:0;}',
-      '.dsh-gemini-modal-window[data-phase="closing"]{transition:transform 200ms cubic-bezier(0.4,0,0.2,1),opacity 170ms ease;opacity:0;}',
-      '.dsh-gemini-popover[data-collapsing-target="true"]{pointer-events:none;opacity:0;animation:dsh-gemini-pop-reveal 120ms ease 90ms forwards;}',
-      '@keyframes dsh-gemini-pop-reveal{from{opacity:0;}to{opacity:1;}}',
+      '.dsh-gemini-modal-window{position:fixed;z-index:1;overflow:hidden;box-sizing:border-box;border-radius:var(--dsw-radius-xl,20px);background:var(--dsw-alias-bg-base,#fff);border:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,0.12));box-shadow:var(--dsw-elevation-prominent,0 20px 60px rgba(0,0,0,0.22));color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;will-change:left,top,width,height,border-radius;transition:left 260ms cubic-bezier(0.22,1,0.36,1),top 260ms cubic-bezier(0.22,1,0.36,1),width 260ms cubic-bezier(0.22,1,0.36,1),height 260ms cubic-bezier(0.22,1,0.36,1),border-radius 260ms cubic-bezier(0.22,1,0.36,1),background-color 220ms ease;}',
+      '.dsh-gemini-modal-window[data-phase="entering"]{transition:none;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);}',
+      '.dsh-gemini-modal-window[data-phase="collapsing"]{border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);}',
+      '.dsh-gemini-modal-window[data-phase="closing"]{transition:transform 180ms cubic-bezier(0.4,0,1,1),opacity 160ms ease;transform:scale(0.96);opacity:0;}',
+      '.dsh-gemini-modal-content{position:absolute;inset:0;display:flex;flex-direction:column;opacity:0;transition:opacity 150ms ease 60ms;}',
+      '.dsh-gemini-modal-window[data-phase="open"] .dsh-gemini-modal-content{opacity:1;}',
+      '.dsh-gemini-modal-window[data-phase="collapsing"] .dsh-gemini-modal-content{opacity:0;transition:opacity 95ms ease;}',
+      '.dsh-gemini-morph-summary{position:absolute;top:0;left:0;width:min(264px,calc(100vw - 24px));padding:12px;box-sizing:border-box;overflow:hidden;pointer-events:none;opacity:0;transition:opacity 90ms ease;}',
+      '.dsh-gemini-modal-window[data-phase="entering"] .dsh-gemini-morph-summary{opacity:1;transition:none;}',
+      '.dsh-gemini-modal-window[data-phase="collapsing"] .dsh-gemini-morph-summary{opacity:1;transition:opacity 145ms ease 85ms;}',
       '.dsh-gemini-modal-bar{height:38px;flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 10px 0 14px;background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-layer-1));border-bottom:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,0.1));}',
       '.dsh-gemini-modal-bar-left{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:12px;font-weight:500;color:var(--dsw-alias-label-primary);}',
       '.dsh-gemini-modal-bar-actions{display:inline-flex;align-items:center;gap:4px;flex:none;}',
@@ -209,19 +214,17 @@ window.__ModuleLoader__.load({
       return 'light'
     }
 
-    function computeFlipTransform(originRect) {
-      if (!originRect || typeof window === 'undefined') {
-        return 'translate3d(0, 16px, 0) scale(0.92, 0.92)'
+    function computeTargetModalRect() {
+      const vw = typeof window !== 'undefined' ? Math.max(320, window.innerWidth || 1024) : 1024
+      const vh = typeof window !== 'undefined' ? Math.max(320, window.innerHeight || 768) : 768
+      const width = Math.min(920, Math.max(320, vw - 48))
+      const height = Math.min(680, Math.max(320, vh - 64))
+      return {
+        left: Math.round((vw - width) / 2),
+        top: Math.round((vh - height) / 2),
+        width: Math.round(width),
+        height: Math.round(height),
       }
-      const vw = Math.max(320, window.innerWidth || 1024)
-      const vh = Math.max(320, window.innerHeight || 768)
-      const targetW = Math.min(920, Math.max(320, vw - 48))
-      const targetH = Math.min(680, Math.max(320, vh - 64))
-      const dx = (originRect.left + originRect.width / 2) - (vw / 2)
-      const dy = (originRect.top + originRect.height / 2) - (vh / 2)
-      const sx = Math.max(0.2, Math.min(1, originRect.width / targetW))
-      const sy = Math.max(0.2, Math.min(1, originRect.height / targetH))
-      return `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`
     }
 
     function renderSvgIcon(kind) {
@@ -483,7 +486,7 @@ window.__ModuleLoader__.load({
           const [status, setStatus] = React.useState(statusStore.getSnapshot())
           const [viewMode, setViewMode] = React.useState('closed')
           const [modalPhase, setModalPhase] = React.useState('idle')
-          const [flipTransform, setFlipTransform] = React.useState('translate3d(0, 16px, 0) scale(0.92, 0.92)')
+          const [morphRect, setMorphRect] = React.useState(null)
           const [iframeSrc, setIframeSrc] = React.useState('')
           const [iframeLoaded, setIframeLoaded] = React.useState(false)
           const [fallbackCoords, setFallbackCoords] = React.useState(null)
@@ -496,7 +499,6 @@ window.__ModuleLoader__.load({
 
           const open = viewMode === 'popover'
           const expanded = viewMode === 'expanded'
-          const isCollapsingToPopover = expanded && modalPhase === 'collapsing'
 
           const clearAnimHandles = () => {
             if (animTimerRef.current !== null) {
@@ -546,15 +548,19 @@ window.__ModuleLoader__.load({
               : (btnRef.current && typeof btnRef.current.getBoundingClientRect === 'function'
                   ? btnRef.current.getBoundingClientRect()
                   : null)
-            if (rect) {
-              originRectRef.current = {
-                left: rect.left,
-                top: rect.top,
-                width: rect.width,
-                height: rect.height,
-              }
-            }
-            setFlipTransform(computeFlipTransform(originRectRef.current))
+            const btnRect = (btnRef.current && typeof btnRef.current.getBoundingClientRect === 'function')
+              ? btnRef.current.getBoundingClientRect()
+              : null
+            const originRect = rect ? {
+              left: Math.round(rect.left),
+              top: Math.round(rect.top),
+              width: Math.round(rect.width),
+              height: Math.round(rect.height),
+              btnLeft: btnRect ? btnRect.left : null,
+              btnTop: btnRect ? btnRect.top : null,
+            } : computeTargetModalRect()
+            originRectRef.current = originRect
+            setMorphRect(originRect)
             setIframeLoaded(false)
             setIframeSrc(resolveEndpoint(`dsh-gemini/ui/?embed=1&theme=${encodeURIComponent(resolvedTheme)}`))
             setModalPhase('entering')
@@ -563,10 +569,12 @@ window.__ModuleLoader__.load({
               rafRef.current = requestAnimationFrame(() => {
                 rafRef.current = requestAnimationFrame(() => {
                   rafRef.current = null
+                  setMorphRect(computeTargetModalRect())
                   setModalPhase('open')
                 })
               })
             } else {
+              setMorphRect(computeTargetModalRect())
               setModalPhase('open')
             }
           }
@@ -574,22 +582,31 @@ window.__ModuleLoader__.load({
           const finishModal = (nextMode) => {
             if (viewMode !== 'expanded') return
             clearAnimHandles()
-            let targetRect = originRectRef.current
-            if (!targetRect && btnRef.current && typeof btnRef.current.getBoundingClientRect === 'function') {
-              const rect = btnRef.current.getBoundingClientRect()
-              targetRect = {
-                left: rect.left,
-                top: Math.max(12, rect.top - 220),
-                width: 264,
-                height: 210,
+            if (nextMode === 'popover') {
+              let targetRect = originRectRef.current
+              const btnRect = (btnRef.current && typeof btnRef.current.getBoundingClientRect === 'function')
+                ? btnRef.current.getBoundingClientRect()
+                : null
+              if (targetRect && btnRect && typeof targetRect.btnLeft === 'number' && typeof targetRect.btnTop === 'number') {
+                targetRect = {
+                  left: Math.round(targetRect.left + (btnRect.left - targetRect.btnLeft)),
+                  top: Math.round(targetRect.top + (btnRect.top - targetRect.btnTop)),
+                  width: targetRect.width,
+                  height: targetRect.height,
+                }
+              } else if (!targetRect && btnRect) {
+                targetRect = {
+                  left: Math.round(btnRect.left),
+                  top: Math.max(12, Math.round(btnRect.top - 220)),
+                  width: 264,
+                  height: 210,
+                }
               }
-            }
-            if (targetRect) {
-              setFlipTransform(computeFlipTransform(targetRect))
-            }
-            if (nextMode === 'popover' && !supportsCssAnchor()) {
-              const next = measureFallback()
-              if (next) setFallbackCoords(next)
+              if (targetRect) setMorphRect(targetRect)
+              if (!supportsCssAnchor()) {
+                const next = measureFallback()
+                if (next) setFallbackCoords(next)
+              }
             }
             setModalPhase(nextMode === 'popover' ? 'collapsing' : 'closing')
             animTimerRef.current = setTimeout(() => {
@@ -597,7 +614,7 @@ window.__ModuleLoader__.load({
               setViewMode(nextMode)
               setModalPhase('idle')
               setIframeLoaded(false)
-            }, nextMode === 'popover' ? 220 : 200)
+            }, nextMode === 'popover' ? 260 : 185)
           }
 
           React.useEffect(() => {
@@ -622,13 +639,18 @@ window.__ModuleLoader__.load({
                 finishModal('closed')
               }
             }
+            const onResize = () => {
+              if (modalPhase === 'open') setMorphRect(computeTargetModalRect())
+            }
             window.addEventListener('keydown', onKeyDown)
             window.addEventListener('message', onMessage)
+            window.addEventListener('resize', onResize)
             return () => {
               window.removeEventListener('keydown', onKeyDown)
               window.removeEventListener('message', onMessage)
+              window.removeEventListener('resize', onResize)
             }
-          }, [expanded, resolvedTheme])
+          }, [expanded, modalPhase, resolvedTheme])
 
           React.useEffect(() => {
             if (!open) return undefined
@@ -723,48 +745,25 @@ window.__ModuleLoader__.load({
             pillChildren.push(h('span', { key: `part-${idx}` }, part))
           })
 
-          const popoverNode = (open || isCollapsingToPopover) ? h(
-            'div',
-            {
-              ref: popRef,
-              role: 'dialog',
-              'aria-label': translate('dialog.heading'),
-              className: 'dsh-gemini-popover',
-              'data-fallback': useFallback ? 'true' : undefined,
-              'data-collapsing-target': isCollapsingToPopover ? 'true' : undefined,
-              style: useFallback ? { left: `${fallbackCoords.left}px`, bottom: `${fallbackCoords.bottom}px` } : undefined,
-            },
-            h(
-              'div',
-              { className: 'dsh-gemini-pop-head' },
-              h(
-                'div',
-                { className: 'dsh-gemini-pop-head-left' },
+          const renderPopoverContent = (interactive) => [
+            h('div', { key: 'head', className: 'dsh-gemini-pop-head' },
+              h('div', { className: 'dsh-gemini-pop-head-left' },
                 h('span', { className: 'dsh-gemini-pop-title' }, translate('dialog.heading')),
                 status.accountTier ? h('span', { className: 'dsh-gemini-pop-tier' }, status.accountTier) : null,
               ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dsh-gemini-icon-btn',
-                  'data-dsh-gemini-expand': 'true',
-                  title: translate('dialog.expand'),
-                  'aria-label': translate('dialog.expand'),
-                  onClick: startExpand,
-                },
-                renderSvgIcon('expand'),
-              ),
+              h('button', {
+                type: 'button',
+                className: 'dsh-gemini-icon-btn',
+                'data-dsh-gemini-expand': interactive ? 'true' : undefined,
+                tabIndex: interactive ? undefined : -1,
+                title: translate('dialog.expand'),
+                'aria-label': translate('dialog.expand'),
+                onClick: interactive ? startExpand : undefined,
+              }, renderSvgIcon('expand')),
             ),
-            notice ? h('div', { className: 'dsh-gemini-notice', 'data-tone': notice.tone }, notice.text) : null,
-            h(
-              'div',
-              { className: 'dsh-gemini-section' },
-              renderQuotaPools(pools),
-            ),
-            hasMeta ? h(
-              'dl',
-              { className: 'dsh-gemini-meta' },
+            notice ? h('div', { key: 'notice', className: 'dsh-gemini-notice', 'data-tone': notice.tone }, notice.text) : null,
+            h('div', { key: 'sec', className: 'dsh-gemini-section' }, renderQuotaPools(pools)),
+            hasMeta ? h('dl', { key: 'meta', className: 'dsh-gemini-meta' },
               status.currentModel ? h('dt', { key: 'model-dt' }, translate('dialog.model')) : null,
               status.currentModel ? h('dd', { key: 'model-dd', title: status.currentModel }, status.currentModel) : null,
               hasTodayTokens ? h('dt', { key: 'today-dt' }, translate('dialog.todayUsage')) : null,
@@ -772,92 +771,94 @@ window.__ModuleLoader__.load({
               status.creditsText ? h('dt', { key: 'credits-dt' }, translate('dialog.credits')) : null,
               status.creditsText ? h('dd', { key: 'credits-dd', title: status.creditsText }, status.creditsText) : null,
             ) : null,
-          ) : null
+          ]
 
-          const modalWindowStyle = modalPhase === 'open'
-            ? undefined
-            : { transform: flipTransform }
-
-          const modalNode = expanded ? h(
+          const popoverNode = open ? h(
             'div',
             {
+              ref: popRef,
+              role: 'dialog',
+              'aria-label': translate('dialog.heading'),
+              className: 'dsh-gemini-popover',
+              'data-fallback': useFallback ? 'true' : undefined,
+              style: useFallback ? { left: `${fallbackCoords.left}px`, bottom: `${fallbackCoords.bottom}px` } : undefined,
+            },
+            ...renderPopoverContent(true),
+          ) : null
+
+          const activeModalRect = morphRect || computeTargetModalRect()
+          const modalWindowStyle = {
+            left: `${activeModalRect.left}px`,
+            top: `${activeModalRect.top}px`,
+            width: `${activeModalRect.width}px`,
+            height: `${activeModalRect.height}px`,
+          }
+
+          const modalNode = expanded ? h('div', {
+            className: 'dsh-gemini-modal-layer',
+            'data-dsh-gemini-modal': 'true',
+            'data-phase': modalPhase,
+          },
+            h('div', {
               className: 'dsh-gemini-modal-backdrop',
-              'data-dsh-gemini-modal': 'true',
               'data-phase': modalPhase,
               onMouseDown: (ev) => {
                 if (ev.target === ev.currentTarget) finishModal('closed')
               },
+            }),
+            h('div', {
+              role: 'dialog',
+              'aria-modal': 'true',
+              'aria-label': translate('modal.title'),
+              className: 'dsh-gemini-modal-window',
+              'data-phase': modalPhase,
+              style: modalWindowStyle,
             },
-            h(
-              'div',
-              {
-                role: 'dialog',
-                'aria-modal': 'true',
-                'aria-label': translate('modal.title'),
-                className: 'dsh-gemini-modal-window',
-                'data-phase': modalPhase,
-                style: modalWindowStyle,
-              },
-              h(
-                'div',
-                { className: 'dsh-gemini-modal-bar' },
-                h(
-                  'div',
-                  { className: 'dsh-gemini-modal-bar-left' },
-                  h('span', { className: 'dsh-gemini-dot', style: { background: stateDotColor(status) } }),
-                  h('span', null, translate('modal.title')),
-                  status.accountTier ? h('span', { className: 'dsh-gemini-pop-tier' }, status.accountTier) : null,
-                ),
-                h(
-                  'div',
-                  { className: 'dsh-gemini-modal-bar-actions' },
-                  h(
-                    'button',
-                    {
+              h('div', { className: 'dsh-gemini-morph-summary', 'aria-hidden': 'true' }, ...renderPopoverContent(false)),
+              h('div', { className: 'dsh-gemini-modal-content' },
+                h('div', { className: 'dsh-gemini-modal-bar' },
+                  h('div', { className: 'dsh-gemini-modal-bar-left' },
+                    h('span', { className: 'dsh-gemini-dot', style: { background: stateDotColor(status) } }),
+                    h('span', null, translate('modal.title')),
+                    status.accountTier ? h('span', { className: 'dsh-gemini-pop-tier' }, status.accountTier) : null,
+                  ),
+                  h('div', { className: 'dsh-gemini-modal-bar-actions' },
+                    h('button', {
                       type: 'button',
                       className: 'dsh-gemini-icon-btn',
                       'data-dsh-gemini-collapse': 'true',
                       title: translate('modal.collapse'),
                       'aria-label': translate('modal.collapse'),
                       onClick: () => finishModal('popover'),
-                    },
-                    renderSvgIcon('collapse'),
-                  ),
-                  h(
-                    'button',
-                    {
+                    }, renderSvgIcon('collapse')),
+                    h('button', {
                       type: 'button',
                       className: 'dsh-gemini-icon-btn',
                       'data-dsh-gemini-close': 'true',
                       title: translate('modal.close'),
                       'aria-label': translate('modal.close'),
                       onClick: () => finishModal('closed'),
-                    },
-                    renderSvgIcon('close'),
+                    }, renderSvgIcon('close')),
                   ),
                 ),
-              ),
-              h(
-                'div',
-                { className: 'dsh-gemini-modal-body' },
-                h('iframe', {
-                  ref: iframeRef,
-                  src: iframeSrc,
-                  title: translate('modal.title'),
-                  className: 'dsh-gemini-modal-iframe',
-                  'data-loaded': iframeLoaded ? 'true' : 'false',
-                  onLoad: () => {
-                    setIframeLoaded(true)
-                    postThemeToIframe(resolvedTheme)
-                  },
-                }),
+                h('div', { className: 'dsh-gemini-modal-body' },
+                  h('iframe', {
+                    ref: iframeRef,
+                    src: iframeSrc,
+                    title: translate('modal.title'),
+                    className: 'dsh-gemini-modal-iframe',
+                    'data-loaded': iframeLoaded ? 'true' : 'false',
+                    onLoad: () => {
+                      setIframeLoaded(true)
+                      postThemeToIframe(resolvedTheme)
+                    },
+                  }),
+                ),
               ),
             ),
           ) : null
 
-          const activeOverlay = isCollapsingToPopover
-            ? h(React.Fragment, null, popoverNode, modalNode)
-            : (expanded ? modalNode : popoverNode)
+          const activeOverlay = expanded ? modalNode : popoverNode
 
           return h(
             'span',
