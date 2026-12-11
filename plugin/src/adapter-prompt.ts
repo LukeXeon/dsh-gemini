@@ -13,7 +13,12 @@ import type {
 } from './dsh-types.js'
 import type { McpToolContentBlock } from './mcp-bridge.js'
 import type { McpToolResult } from './turn-bridge.js'
-import { renderReplayHistoryPrefix, summarizeHistoryMessage } from './prompt-history.js'
+import {
+  formatStructuredPrompt,
+  renderReplayHistoryPrefix,
+  splitUserMessagesAndReminders,
+  summarizeHistoryMessage,
+} from './prompt-history.js'
 
 export {
   buildCanonicalMcpDescription,
@@ -38,9 +43,6 @@ export const DEFAULT_IMAGE_REQUEST_TARGET: ImageRequestTarget = {
   maxImageBytes: 10 * 1024 * 1024,
   imageTargetBytes: 4 * 1024 * 1024,
 }
-
-export const FAKE_COMPACTION_SUMMARY =
-  'Gemini Desktop manages conversation context natively in the existing chat session; history compaction is a no-op.'
 
 const TURN_TRIGGER_SOURCE_KINDS = new Set([
   'user',
@@ -868,7 +870,6 @@ export function buildDeltaPrompt(
   const hasDeltaSlice = replay !== undefined && replay.syncedCount > 0 && replay.syncedCount < messages.length
   const canReuse = replay !== undefined && (hasDeltaSlice || hasCompaction)
 
-  let latestText = ''
   let imageRefs: ImageAttachmentRef[] = []
   let historyPrefix = ''
   let systemPrefix = ''
@@ -890,9 +891,9 @@ export function buildDeltaPrompt(
         const deltaText = added.length > 0
           ? clipMiddle(added.join('\n\n'), MAX_SYSTEM_INSTRUCTIONS_CHARS)
           : sysInfo.text
-        systemPrefix = `<dsh-mode-update>\n以下是当前会话最新新增或变更的宿主模式与系统约束，请严格遵守：\n${deltaText}\n</dsh-mode-update>\n\n`
+        systemPrefix = `<dsh-system mode="delta">\n${deltaText}\n</dsh-system>`
       } else {
-        systemPrefix = `<dsh-mode-update>\n以下是当前会话最新生效的宿主模式与系统约束更新，请严格遵守：\n${sysInfo.text}\n</dsh-mode-update>\n\n`
+        systemPrefix = `<dsh-system mode="delta">\n${sysInfo.text}\n</dsh-system>`
       }
     }
     let sliceStart = hasDeltaSlice
@@ -915,28 +916,24 @@ export function buildDeltaPrompt(
     const unsyncedTools = formatUnsyncedToolResults(messages, deltaSlice, attachments)
     toolResultsPrefix = unsyncedTools.prefix
     activeUsers = dedupeTailReminders(rawUsers)
-    latestText = activeUsers.map(m => extractTextFromMessage(m, attachments)).filter(Boolean).join('\n\n').trim()
     imageRefs = [...unsyncedTools.toolImageRefs, ...extractImageRefs(activeUsers)]
   } else {
     if (hasSubstantiveSystem) {
-      systemPrefix = `<dsh-system-instructions>\n${sysInfo.text}\n</dsh-system-instructions>\n\n`
+      systemPrefix = `<dsh-system>\n${sysInfo.text}\n</dsh-system>`
     }
 
     const splitIdx = findCurrentTurnSplitIndex(messages, deliveredCount)
     if (splitIdx <= 0) {
       activeUsers = dedupeTailReminders(messages.filter(m => m.role === 'user'))
-      latestText = activeUsers.map(m => extractTextFromMessage(m, attachments)).filter(Boolean).join('\n\n').trim()
       imageRefs = extractImageRefs(activeUsers)
     } else {
       const priorSlice = messages.slice(0, splitIdx)
       activeUsers = dedupeTailReminders(messages.slice(splitIdx).filter(m => m.role === 'user'))
-      latestText = activeUsers.map(m => extractTextFromMessage(m, attachments)).filter(Boolean).join('\n\n').trim()
       imageRefs = extractImageRefs(activeUsers)
       historyPrefix = renderReplayHistoryPrefix(
         priorSlice,
         activeUsers,
         {
-          fakeCompactionSummary: FAKE_COMPACTION_SUMMARY,
           extractTextFromMessage,
           getMessageSourceKind,
           isCompactionCheckpointMessage,
@@ -952,28 +949,35 @@ export function buildDeltaPrompt(
     }
   }
 
+  const { userTexts, reminders } = splitUserMessagesAndReminders(
+    activeUsers,
+    {
+      extractTextFromMessage,
+      isAmbientRuntimeReminder,
+      isEphemeralTimeReminder,
+      isPrePromptStatusReminder,
+      isTurnTrailingSystemReminder,
+    },
+    attachments,
+  )
+
   const sid = options.sessionId ? String(options.sessionId) : 'default'
   const nonce = randomBytes(4).toString('hex')
-  const headerLines: string[] = [`[DSH sid=${sid} turn=${nonce}]`]
-  if (!canReuse) {
-    headerLines.push(
-      `你正在通过 DeepSeek Harness (DSH) 的本地 MCP 服务器 "${mcpServerName}" 为用户执行本地编码任务。` +
-      `调用 "${mcpServerName}" 工具时请传入 _dsh_sid="${sid}" 和 _dsh_turn="${nonce}"。` +
-      `所有本地文件读写、搜索、终端命令及 git 操作都必须通过 "${mcpServerName}" MCP 工具执行（不要调用 Gemini 内置的 git MCP 或其他本地工具），不要凭空猜测文件内容。`,
-    )
-  } else {
-    headerLines.push(`(调用 "${mcpServerName}" MCP 工具时请继续传入 _dsh_sid="${sid}"、_dsh_turn="${nonce}")`)
-  }
-
-  let promptBody = latestText
-  if (!promptBody) {
-    promptBody = imageRefs.length > 0 ? '请查看附带的图片并按要求处理。' : '继续。'
-  } else if (!activeUsers.some(isTurnTriggerUserPrompt) && imageRefs.length === 0) {
-    promptBody = `继续。\n\n${promptBody}`
-  }
+  const text = formatStructuredPrompt({
+    sid,
+    nonce,
+    mcpServerName,
+    systemBlock: systemPrefix,
+    historyBlock: historyPrefix,
+    toolResultsBlock: toolResultsPrefix,
+    reminders,
+    userTexts,
+    hasImages: imageRefs.length > 0,
+    hasTurnTrigger: activeUsers.some(isTurnTriggerUserPrompt),
+  })
 
   return {
-    text: `${headerLines.join('\n')}\n\n${systemPrefix}${historyPrefix}${toolResultsPrefix}${promptBody}`,
+    text,
     imageRefs,
     chatId: canReuse ? replay.geminiChatId : undefined,
     systemHash: sysInfo.hash,

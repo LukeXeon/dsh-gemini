@@ -4,7 +4,7 @@ use objc2_foundation::NSString;
 
 #[test]
 pub(super) fn composer_text_matches_tolerates_minor_normalization_on_large_dsh_prompts() {
-    let header = "[DSH sid=session-123 turn=abc] ";
+    let header = "[DSH2 sid=session-123 turn=abc mcp=dsh] ";
     let body = "x".repeat(5000);
     let full = format!("{header}{body}");
     let want = norm(&full);
@@ -18,7 +18,7 @@ pub(super) fn composer_text_matches_tolerates_minor_normalization_on_large_dsh_p
     assert!(composer_text_matches(&slightly_shorter, &want));
 
     // Different prompt with wrong prefix or stale draft is rejected.
-    let wrong_prefix = format!("[DSH sid=other turn=999] {}", "x".repeat(5000));
+    let wrong_prefix = format!("[DSH2 sid=other turn=999 mcp=dsh] {}", "x".repeat(5000));
     assert!(!composer_text_matches(&wrong_prefix, &want));
 
     // Empty or truncated draft is rejected.

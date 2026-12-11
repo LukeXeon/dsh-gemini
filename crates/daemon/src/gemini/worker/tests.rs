@@ -397,46 +397,6 @@ fn active_card_cleanup_and_login_lost_reset_worker_state() {
 }
 
 #[test]
-fn runtime_cache_schema_upgrade_clears_polluted_pre_v2_models_preserving_quota() {
-    use crate::types::{sanitize_loaded_runtime_cache, QuotaDetails};
-
-    let legacy = RuntimeCache {
-        schema_version: 0,
-        version: Some("1.153.4.1690".into()),
-        ui_language: Some("zh_CN".into()),
-        models: vec![
-            "Carbon".into(),
-            "Carbon 中".into(),
-            "Carbon 高".into(),
-            "自动".into(),
-        ],
-        current_model: Some("自动".into()),
-        models_synced_at_ms: Some(1796780479986),
-        account_tier: Some("Ultra".into()),
-        quota_details: Some(QuotaDetails {
-            pools: vec![],
-            credits_remaining: Some(100),
-            credits_text: Some("剩余点数：100".into()),
-            source_updated_text: None,
-            synced_at_ms: 1796781651555,
-            error: None,
-        }),
-        saved_window_pos: None,
-        dsh_chat_ids: vec![],
-    };
-
-    let sanitized = sanitize_loaded_runtime_cache(legacy);
-    assert!(sanitized.models.is_empty());
-    assert!(sanitized.current_model.is_none());
-    assert!(sanitized.models_synced_at_ms.is_none());
-    assert_eq!(sanitized.account_tier.as_deref(), Some("Ultra"));
-    assert_eq!(
-        sanitized.quota_details.and_then(|q| q.credits_remaining),
-        Some(100)
-    );
-}
-
-#[test]
 fn composer_readiness_defers_needs_login_while_window_hydrates() {
     // Explicit Sign-In button immediately enters NeedsLogin without waiting for grace.
     assert_eq!(

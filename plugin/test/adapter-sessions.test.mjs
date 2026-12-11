@@ -447,7 +447,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
       childChunks.push(ch)
     }
     assert.equal(turnPayloads[1].chatId, undefined, 'Forked child session must not hijack parent geminiChatId')
-    assert.match(turnPayloads[1].text, /<conversation-history>/)
+    assert.match(turnPayloads[1].text, /<dsh-history>/)
     assert.match(turnPayloads[1].text, /父会话第一轮回答/)
     assert.match(turnPayloads[1].text, /子智能体独立分析任务/)
     assert.equal(childChunks.at(-1).replayState.response.geminiChatId, 'chat_gen_2')
@@ -470,7 +470,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     }
     assert.equal(turnPayloads.length, 3, 'Bound-session compaction must run in-thread on the existing chat')
     assert.equal(turnPayloads[2].chatId, 'chat_gen_1', 'Compaction must inject into existing chat_gen_1 (never a new background chat)')
-    assert.match(turnPayloads[2].text, /^\[DSH compact turn=[0-9a-f]+\]/)
+    assert.match(turnPayloads[2].text, /^\[DSH2 compact turn=[0-9a-f]+\]/)
     assert.equal(deletedChats.length, 0, 'Compaction request must not delete any Gemini chat')
     const summaryText = compactionCallChunks
       .filter(ch => ch.type === 'text-delta')
@@ -739,9 +739,9 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
     // Must preserve Turn 1 workspace instructions (`AGENTS.md` and `cwd`)!
     assert.match(freshFollowupReq.text, /Instructions from: AGENTS\.md/)
     assert.match(freshFollowupReq.text, /Current working directory: "\/repo"/)
-    // Aborted message A must ONLY appear inside <conversation-history> marked as interrupted, NEVER in active prompt body!
-    const [histPart, activeBodyPart] = freshFollowupReq.text.split('</conversation-history>')
-    assert.ok(activeBodyPart, 'Fresh chat must frame prior context in <conversation-history>')
+    // Aborted message A must ONLY appear inside <dsh-history> marked as interrupted, NEVER in active prompt body!
+    const [histPart, activeBodyPart] = freshFollowupReq.text.split('</dsh-history>')
+    assert.ok(activeBodyPart, 'Fresh chat must frame prior context in <dsh-history>')
     assert.match(histPart, /该条消息已被用户中断/)
     assert.match(histPart, /第一条已点发送但未出started的消息A/)
     assert.ok(!activeBodyPart.includes('第一条已点发送但未出started的消息A'), 'Active prompt body must NOT contain aborted message A')

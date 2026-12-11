@@ -7,7 +7,6 @@ import { join } from 'node:path'
 import { TokenUsageTracker, estimateTurnUsage } from '../dist/tokenizer.js'
 import {
   backfillFromSessionPersistence,
-  extractGeminiTurnsFromSessionEvents,
   formatLocalDateKey,
   formatLocalHourKey,
 } from '../dist/token-activity.js'
@@ -228,31 +227,6 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
-})
-
-test('extractGeminiTurnsFromSessionEvents estimates fallback tokens for legacy pre-tokenizer Gemini turns', () => {
-  const turns = extractGeminiTurnsFromSessionEvents([
-    { seq: 0, time: 1796700000000, type: 'turn/start', data: { turn: 1 } },
-    { seq: 1, time: 1796700000100, type: 'user/message', data: { role: 'user', content: '帮我检查一下代码逻辑' } },
-    {
-      seq: 2,
-      time: 1796700005000,
-      type: 'assistant/message',
-      data: {
-        turn: 1,
-        step: 1,
-        message: {
-          role: 'assistant',
-          content: [{ type: 'text', text: '检查完毕，未发现异常。' }],
-          source: {
-            replayState: { response: { geminiChatId: 'c_legacy_1', syncedCount: 2 } },
-          },
-        },
-      },
-    },
-  ])
-  assert.equal(turns.length, 1)
-  assert.ok(turns[0].usage.totalTokens > 10)
 })
 
 test('React + TypeScript TokenActivityCard renders 36-week ECharts heatmap, streaks, stacked trend chart, and model breakdown', async () => {

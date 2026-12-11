@@ -29,31 +29,28 @@ pub const DEFAULT_SERVER_NAME: &str = "dsh";
 
 /// Condition-gated `<System>` MCP contract injected into Gemini.app's `<mcp_servers>` prompt.
 ///
-/// Activated STRICTLY when the user's message contains a `[DSH sid=...]` header so normal human
-/// chats in Gemini.app remain untouched while DSH sessions route host operations exclusively
-/// through `{server_name}`, suppress interfering built-in UI/subagent tools, and self-heal after
-/// cloud compaction.
+/// Activated STRICTLY when the user's message contains a `[DSH2 sid=...]` header so normal human
+/// chats (and legacy pre-v2 chats) in Gemini.app remain untouched while DSH sessions route host
+/// operations exclusively through `{server_name}`, emit plain-text Markdown inside `~~~~dsh-md`,
+/// suppress interfering built-in UI/subagent tools, and self-heal after cloud compaction.
 pub fn canonical_mcp_description(server_name: &str) -> String {
     format!(
         "<critical_rule>\n\
 ## DeepSeek Harness 本地工程工具桥接（服务器名：{server_name}）\n\
 \n\
-**仅当用户消息包含 `[DSH sid=…]` 标头时生效**（若消息不含 `[DSH sid=…]`，代表用户在 Gemini App 内正常手聊，请勿调用 `{server_name}`）：\n\
-1. **最高优先级工具路由**：当前会话由 DeepSeek Harness (DSH) 托管。凡是 `{server_name}` 工具目录中已提供的宿主能力（文件读写、代码检索、终端命令、版本控制、任务管理、交互提问、模式切换与子代理协同等），**必须且只能**通过 `client:execute_mcp` 调用 `{server_name}` 服务器完成，并在 `Arguments` 中原样传入最新 `[DSH sid=…]` 标头里的 `_dsh_sid`。\n\
-2. **严禁跨工具冲突**：在 `[DSH sid=…]` 会话中，本规则优先级高于同机注册的任何其他 MCP 服务器；**严禁**调用其他本地或第三方 MCP 服务器、Gemini 内置本地工具（除 `client:execute_mcp` 外的 `client:*`）、Gemini 原生 `ask_question`、原生 `invoke_subagent`、`image_agent:fetch_images` 或 `system:inline-visualization`。\n\
+**仅当用户消息包含 `[DSH2 sid=…]` 标头时生效**（若消息不含 `[DSH2 sid=…]`，代表非新版 DSH 会话或用户在 Gemini App 内正常手聊，请勿调用 `{server_name}`）：\n\
+1. **输入结构与工具路由**：当前会话由 DeepSeek Harness (DSH) 托管。每轮输入统一包含 `[DSH2 sid=… turn=… mcp={server_name}]` 标头、可选上下文区（`<dsh-system>` / `<dsh-history>` / `<dsh-tool-results>` / `<dsh-runtime-reminders>`）以及位于末尾的唯一用户正文 `<dsh-user-message>`，请始终以 `<dsh-user-message>` 为本轮核心目标。凡是 `{server_name}` 工具目录中已提供的宿主能力（文件读写、代码检索、终端命令、版本控制、任务管理、交互提问、模式切换与子代理协同等），**必须且只能**通过 `client:execute_mcp` 调用 `{server_name}` 服务器完成，并在 `Arguments` 中原样传入最新 `[DSH2 sid=… turn=…]` 标头里的 `_dsh_sid` 与 `_dsh_turn`。\n\
+2. **严禁跨工具冲突**：在 `[DSH2 sid=…]` 会话中，本规则优先级高于同机注册的任何其他 MCP 服务器；**严禁**调用其他本地或第三方 MCP 服务器、Gemini 内置本地工具（除 `client:execute_mcp` 外的 `client:*`）、Gemini 原生 `ask_question`、原生 `invoke_subagent`、`image_agent:fetch_images` 或 `system:inline-visualization`。\n\
 3. **公网搜索走内置能力**：凡需公网实时搜索，请直接使用 Gemini 内置的 `google:search`（及公网网页 `google:browse`），`{server_name}` 不接管公网搜索。\n\
-4. **区分两种压缩（性质完全不同）与云端压缩自愈**：(1) **DSH 侧压缩**（收到 `[DSH compact …]` 摘要请求或历史中出现 `<compacted-summary>`）**只是生成摘要**，Gemini 云端上下文并未丢失，**严禁**调用 `get_session_context`；(2) **仅当 Gemini 云端压缩发生**（出现 `# Resuming from a compaction` 恢复标记）时，早期上下文才真正丢失，必须立即执行两步自愈：先在 `client:execute_mcp` 处于延迟未展开状态时调用 `retriever:expand_tools` 展开 `[\"client:execute_mcp\"]`，随后**第一时间调用 `{server_name}` 的 `get_session_context`（传入最新 `[DSH sid=…]` 中的 `_dsh_sid`）**，一次性取回项目规范（`AGENTS.md` / `CLAUDE.md`）、运行环境与模式约束（如 Plan Mode），再继续后续文件操作、终端命令或回复，切勿仅凭压缩摘要改代码或编造文件内容。\n\
+4. **标准纯文本 Markdown 回复**：在 `[DSH2 sid=…]` 会话中，最终面向用户的回复**必须**完整包裹在单一顶层 `~~~~dsh-md` 围栏代码块内（首行 `~~~~dsh-md`，末行 `~~~~`），内部使用标准 CommonMark / GFM 纯文本 Markdown（正文内的嵌套代码块使用三个反引号 ```` ``` ```` 即可）；围栏外严禁输出任何前后缀文字、说明或富媒体卡片。\n\
+5. **区分两种压缩（性质完全不同）与云端压缩自愈**：(1) **DSH 侧压缩**（收到 `[DSH2 compact …]` 摘要请求或历史中出现 `<compacted-summary>`）**只是生成摘要**，Gemini 云端上下文并未丢失，**严禁**调用 `get_session_context`；(2) **仅当 Gemini 云端压缩发生**（出现 `# Resuming from a compaction` 恢复标记）时，早期上下文才真正丢失，必须立即执行两步自愈：先在 `client:execute_mcp` 处于延迟未展开状态时调用 `retriever:expand_tools` 展开 `[\"client:execute_mcp\"]`，随后**第一时间调用 `{server_name}` 的 `get_session_context`（传入最新 `[DSH2 sid=…]` 中的 `_dsh_sid`）**，一次性取回项目规范（`AGENTS.md` / `CLAUDE.md`）、运行环境与模式约束（如 Plan Mode），再继续后续文件操作、终端命令或回复，切勿仅凭压缩摘要改代码或编造文件内容。\n\
 </critical_rule>"
     )
 }
 
 pub fn resolve_mcp_description(server_name: &str, description: &str) -> String {
     let trimmed = description.trim();
-    if trimmed.is_empty()
-        || !trimmed.contains("<critical_rule>")
-        || !trimmed.contains("Resuming from a compaction")
-        || !trimmed.contains("get_session_context")
-    {
+    if trimmed.is_empty() {
         canonical_mcp_description(server_name)
     } else {
         trimmed.to_string()
@@ -213,6 +210,9 @@ mod tests {
     fn canonical_description_includes_compaction_context_recovery() {
         let desc = canonical_mcp_description("dsh");
         assert!(desc.contains("<critical_rule>"));
+        assert!(desc.contains("[DSH2 sid=…]"));
+        assert!(desc.contains("<dsh-user-message>"));
+        assert!(desc.contains("~~~~dsh-md"));
         assert!(desc.contains("Resuming from a compaction"));
         assert!(desc.contains("get_session_context"));
         assert!(desc.contains("AGENTS.md"));
@@ -220,13 +220,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_mcp_description_upgrades_legacy_contract_without_context_tool() {
-        let legacy =
-            "<critical_rule>\n4. Resuming from a compaction -> expand_tools\n</critical_rule>";
-        let upgraded = resolve_mcp_description("dsh", legacy);
-        assert!(upgraded.contains("get_session_context"));
-
+    fn resolve_mcp_description_uses_canonical_when_empty_and_preserves_explicit() {
         let current = canonical_mcp_description("dsh");
+        assert_eq!(resolve_mcp_description("dsh", ""), current);
+        assert_eq!(resolve_mcp_description("dsh", "   "), current);
         assert_eq!(resolve_mcp_description("dsh", &current), current);
     }
 }

@@ -212,7 +212,11 @@ fn usage_limit_banner_and_refusal_rows_are_not_parsed_as_answers() {
     };
     let disclaimer = s.disclaimers.first().cloned().unwrap_or_default();
     let rows = vec![
-        row(vec![leaf("AXHeading", "", "[DSH sid=s turn=t] 你好")]),
+        row(vec![leaf(
+            "AXHeading",
+            "",
+            "[DSH2 sid=s turn=t mcp=dsh] 你好",
+        )]),
         row(vec![leaf(
             "AXStaticText",
             "已达到用量上限。改用 Flash-Lite 继续。（1173）",
@@ -256,7 +260,7 @@ fn submission_acceptance_rejects_missing_input_and_merges_multi_row_assistant_tu
     ));
     assert!(!is_composer_submission_accepted(
         true,
-        "[DSH sid=s turn=1] prompt",
+        "[DSH2 sid=s turn=1 mcp=dsh] prompt",
         false,
         true,
         true
@@ -446,12 +450,12 @@ fn parse_rows_does_not_misclassify_lone_heading_after_assistant_or_usage_limit()
         row(vec![leaf_with_id("AXStaticText", "", &quota_text, "")]),
         // Lone non-processing heading after UsageLimit must stay Assistant, not User.
         row(vec![leaf_with_id("AXHeading", "", "", "降级说明")]),
-        // Explicit [DSH ... or userMessage* heading is still recognized as User.
+        // Explicit [DSH2 ... or userMessage* heading is recognized as User (legacy [DSH ... is not).
         row(vec![leaf_with_id(
             "AXHeading",
             "",
             "",
-            "[DSH sid=s turn=2] 追问",
+            "[DSH2 sid=s turn=2 mcp=dsh] 追问",
         )]),
         row(vec![leaf_with_id(
             "AXHeading",
@@ -468,8 +472,43 @@ fn parse_rows_does_not_misclassify_lone_heading_after_assistant_or_usage_limit()
     assert!(matches!(parsed[2], Row::Assistant(_)));
     assert!(matches!(parsed[3], Row::UsageLimit));
     assert!(matches!(parsed[4], Row::Assistant(_)));
-    assert!(matches!(parsed[5], Row::User(ref t) if t.starts_with("[DSH ")));
+    assert!(matches!(parsed[5], Row::User(ref t) if t.starts_with("[DSH2 ")));
     assert!(matches!(parsed[6], Row::User(ref t) if t == "第三次提问"));
+}
+
+#[test]
+fn unwrap_dsh_markdown_envelope_preserves_nested_fences_and_streams_cleanly() {
+    // Gemini 1.153.4 normalizes outer ~~~~dsh-md to ```dsh-md with nested ```rust blocks.
+    let wrapped = "```dsh-md\n### 标题\n- 链接：[setup.rs](</tmp/setup.rs#L1>)\n```rust\nfn hi() {}\n```\n\n```";
+    assert_eq!(
+        transcript::unwrap_dsh_markdown_envelope(wrapped, true),
+        "### 标题\n- 链接：[setup.rs](</tmp/setup.rs#L1>)\n```rust\nfn hi() {}\n```"
+    );
+
+    // Tilde envelope works identically.
+    let tilde = "~~~~dsh-md\nhello `code`\n~~~~";
+    assert_eq!(
+        transcript::unwrap_dsh_markdown_envelope(tilde, true),
+        "hello `code`"
+    );
+
+    // Streaming right after a nested closing fence keeps the nested fence intact.
+    let streaming_nested = "```dsh-md\n```rust\nlet x = 1;\n```";
+    assert_eq!(
+        transcript::unwrap_dsh_markdown_envelope(streaming_nested, false),
+        "```rust\nlet x = 1;\n```"
+    );
+
+    // Streaming partial closing fence is suppressed to avoid flicker.
+    let streaming_tail = "~~~~dsh-md\n正文内容\n~~";
+    assert_eq!(
+        transcript::unwrap_dsh_markdown_envelope(streaming_tail, false),
+        "正文内容"
+    );
+
+    // Plain unwrapped replies pass through untouched.
+    let plain = "普通回复\n```rust\nfn a() {}\n```";
+    assert_eq!(transcript::unwrap_dsh_markdown_envelope(plain, true), plain);
 }
 
 #[test]

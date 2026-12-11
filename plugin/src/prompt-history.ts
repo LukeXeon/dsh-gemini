@@ -2,9 +2,9 @@ import type { AttachmentStoreLike, ContentBlock, RequestMessage } from './dsh-ty
 
 const MAX_REPLAY_HISTORY_CHARS = 24_000
 const MAX_REPLAY_TOOL_CHARS = 1_500
+const INLINE_SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi
 
 export interface HistoryRenderHelpers {
-  fakeCompactionSummary: string
   extractTextFromMessage: (msg: RequestMessage, attachments?: AttachmentStoreLike) => string
   getMessageSourceKind: (msg: RequestMessage) => string | undefined
   isCompactionCheckpointMessage: (msg: RequestMessage) => boolean
@@ -14,6 +14,96 @@ export interface HistoryRenderHelpers {
   isPrePromptStatusReminder: (msg: RequestMessage) => boolean
   isTurnTrailingSystemReminder: (msg: RequestMessage) => boolean
   isTurnTriggerUserPrompt: (msg: RequestMessage) => boolean
+}
+
+export interface UserReminderSplitHelpers {
+  extractTextFromMessage: (msg: RequestMessage, attachments?: AttachmentStoreLike) => string
+  isAmbientRuntimeReminder: (msg: RequestMessage) => boolean
+  isEphemeralTimeReminder: (msg: RequestMessage) => boolean
+  isPrePromptStatusReminder: (msg: RequestMessage) => boolean
+  isTurnTrailingSystemReminder: (msg: RequestMessage) => boolean
+}
+
+export interface StructuredPromptParts {
+  sid: string
+  nonce: string
+  mcpServerName: string
+  systemBlock?: string
+  historyBlock?: string
+  toolResultsBlock?: string
+  reminders: readonly string[]
+  userTexts: readonly string[]
+  hasImages: boolean
+  hasTurnTrigger: boolean
+}
+
+/**
+ * Separates ambient `<system-reminder>` / runtime status blocks from genuine user prompt text
+ * so the user's request body stays clean and unambiguously delimited inside `<dsh-user-message>`.
+ */
+export function splitUserMessagesAndReminders(
+  activeUsers: readonly RequestMessage[],
+  helpers: UserReminderSplitHelpers,
+  attachments?: AttachmentStoreLike,
+): { userTexts: string[]; reminders: string[] } {
+  const userTexts: string[] = []
+  const reminders: string[] = []
+  for (const m of activeUsers) {
+    const raw = helpers.extractTextFromMessage(m, attachments).trim()
+    if (!raw) continue
+    const isWholeReminder =
+      helpers.isAmbientRuntimeReminder(m)
+      || helpers.isTurnTrailingSystemReminder(m)
+      || helpers.isPrePromptStatusReminder(m)
+      || helpers.isEphemeralTimeReminder(m)
+    if (isWholeReminder) {
+      reminders.push(raw)
+      continue
+    }
+    const inlineMatches = raw.match(INLINE_SYSTEM_REMINDER_RE)
+    if (inlineMatches && inlineMatches.length > 0) {
+      for (const block of inlineMatches) {
+        const trimmed = block.trim()
+        if (trimmed) reminders.push(trimmed)
+      }
+      const cleaned = raw.replace(INLINE_SYSTEM_REMINDER_RE, '').replace(/\n{3,}/g, '\n\n').trim()
+      if (cleaned) userTexts.push(cleaned)
+    } else {
+      userTexts.push(raw)
+    }
+  }
+  return { userTexts, reminders }
+}
+
+/**
+ * Assembles a uniform, strictly partitioned DSH2 prompt for Gemini:
+ * `[DSH2 sid=<sid> turn=<nonce> mcp=<server>]` header, optional context blocks
+ * (`<dsh-system>`, `<dsh-history>`, `<dsh-tool-results>`, `<dsh-runtime-reminders>`),
+ * followed ALWAYS by a dedicated `<dsh-user-message>` body block at the end.
+ */
+export function formatStructuredPrompt(parts: StructuredPromptParts): string {
+  const sections: string[] = [
+    `[DSH2 sid=${parts.sid} turn=${parts.nonce} mcp=${parts.mcpServerName}]`,
+  ]
+  if (parts.systemBlock?.trim()) sections.push(parts.systemBlock.trim())
+  if (parts.historyBlock?.trim()) sections.push(parts.historyBlock.trim())
+  if (parts.toolResultsBlock?.trim()) sections.push(parts.toolResultsBlock.trim())
+  if (parts.reminders.length > 0) {
+    sections.push(`<dsh-runtime-reminders>\n${parts.reminders.join('\n\n')}\n</dsh-runtime-reminders>`)
+  }
+  const userBody = parts.userTexts.join('\n\n').trim()
+  if (!userBody) {
+    if (parts.hasImages) {
+      sections.push('<dsh-user-message>\n请查看附带的图片并按要求处理。\n</dsh-user-message>')
+    } else {
+      sections.push('<dsh-user-message kind="continue">\n继续执行当前任务。\n</dsh-user-message>')
+    }
+  } else if (!parts.hasTurnTrigger && !parts.hasImages) {
+    sections.push(`<dsh-user-message kind="continue">\n${userBody}\n</dsh-user-message>`)
+  } else {
+    sections.push(`<dsh-user-message>\n${userBody}\n</dsh-user-message>`)
+  }
+  return sections.join('\n\n')
 }
 
 export function summarizeHistoryMessage(
@@ -55,7 +145,7 @@ export function summarizeHistoryMessage(
 }
 
 /**
- * Renders the `<conversation-history>` prefix for fresh / non-reusable Gemini chats,
+ * Renders the `<dsh-history>` block for fresh / non-reusable Gemini chats,
  * keeping compaction checkpoints and pinned workspace reminders ahead of a bounded recent tail.
  */
 export function renderReplayHistoryPrefix(
@@ -74,7 +164,7 @@ export function renderReplayHistoryPrefix(
     if (helpers.isEmptyRetryMarker(m)) continue
     if (helpers.isCompactionCheckpointMessage(m)) {
       const compactRaw = helpers.extractTextFromMessage(m, attachments)
-      if (compactRaw && !compactRaw.includes(helpers.fakeCompactionSummary)) {
+      if (compactRaw) {
         renderedPrior.push({ pinned: true, text: compactRaw })
       }
       continue
@@ -137,5 +227,5 @@ export function renderReplayHistoryPrefix(
     if (budget <= 0) break
   }
   const combined = [...pinnedItems, ...selectedTail].join('\n\n').trim()
-  return combined ? `<conversation-history>\n${combined}\n</conversation-history>\n\n` : ''
+  return combined ? `<dsh-history>\n${combined}\n</dsh-history>` : ''
 }

@@ -2,13 +2,10 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import writeFileAtomic from 'write-file-atomic'
 import type {
-  ContentBlock,
-  RequestMessage,
   SessionEventLike,
   SessionPersistenceLike,
   TokenUsage,
 } from './dsh-types.js'
-import { estimateMessageTokens } from './tokenizer.js'
 
 export const TOKEN_LEDGER_SCHEMA_VERSION = 1
 const MAX_DAILY_BUCKETS = 400
@@ -287,17 +284,6 @@ function hasGeminiReplayMarker(msgObj: Record<string, unknown> | undefined): boo
   return typeof resp?.geminiChatId === 'string' && resp.geminiChatId.length > 0
 }
 
-function extractReasoningTokensFromBlocks(content: unknown): number {
-  if (!Array.isArray(content)) return 0
-  let reasoning = 0
-  for (const b of content as ContentBlock[]) {
-    if (b && typeof b === 'object' && b.type === 'reasoning' && typeof b.text === 'string' && b.text) {
-      reasoning += estimateMessageTokens({ role: 'assistant', content: b.text })
-    }
-  }
-  return reasoning
-}
-
 function extractUsageFromEventData(data: Record<string, unknown>): Record<string, unknown> | undefined {
   if (data.usage && typeof data.usage === 'object') {
     return data.usage as Record<string, unknown>
@@ -334,9 +320,6 @@ export function extractGeminiTurnsFromSessionEvents(
     model: string
     reportedSteps: Map<number, DailyTokenBucket>
     nextImplicitStep: number
-    fallbackInputTokens: number
-    fallbackOutputTokens: number
-    fallbackReasoningTokens: number
     sawGeminiAssistant: boolean
   }
 
@@ -352,9 +335,6 @@ export function extractGeminiTurnsFromSessionEvents(
         model,
         reportedSteps: new Map(),
         nextImplicitStep: 1,
-        fallbackInputTokens: 0,
-        fallbackOutputTokens: 0,
-        fallbackReasoningTokens: 0,
         sawGeminiAssistant: false,
       }
       turnsByNum.set(turn, acc)
@@ -390,15 +370,6 @@ export function extractGeminiTurnsFromSessionEvents(
     if (ev.type === 'request/context' && data) {
       if (typeof data.provider === 'string') activeProvider = data.provider
       if (typeof data.model === 'string') activeModel = data.model
-      continue
-    }
-
-    if (ev.type === 'user/message' && data && activeProvider === targetProvider && currentTurnNum > 0 && timeMs > 0) {
-      const acc = ensureTurnAcc(currentTurnNum, timeMs, normalizeModelLabel(activeModel))
-      acc.fallbackInputTokens += estimateMessageTokens({
-        role: 'user',
-        content: (data.content as RequestMessage['content']) ?? '',
-      })
       continue
     }
 
@@ -443,13 +414,6 @@ export function extractGeminiTurnsFromSessionEvents(
             totalTokens: totTok,
           })
         }
-      } else if (ev.type === 'assistant/message' && msgObj && hasGeminiReplayMarker(msgObj)) {
-        const msgEst = estimateMessageTokens({
-          role: 'assistant',
-          content: (msgObj.content as RequestMessage['content']) ?? [],
-        })
-        acc.fallbackOutputTokens += msgEst
-        acc.fallbackReasoningTokens += extractReasoningTokensFromBlocks(msgObj.content)
       }
     }
   }
@@ -482,21 +446,6 @@ export function extractGeminiTurnsFromSessionEvents(
           totalTokens,
           ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
           ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
-        },
-      })
-    } else if (acc.fallbackOutputTokens > 0) {
-      const inTok = Math.max(8, acc.fallbackInputTokens)
-      const outTok = acc.fallbackOutputTokens
-      const reasonTok = Math.min(outTok, acc.fallbackReasoningTokens)
-      results.push({
-        turn: acc.turn,
-        timestampMs: acc.timestampMs,
-        model: acc.model,
-        usage: {
-          inputTokens: inTok,
-          outputTokens: outTok,
-          totalTokens: inTok + outTok,
-          ...(reasonTok > 0 ? { reasoningTokens: reasonTok } : {}),
         },
       })
     }

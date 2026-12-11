@@ -119,8 +119,8 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
 
     assert.equal(requests.length, 1)
     assert.equal(requests[0].chatId, undefined)
-    assert.match(requests[0].text, /\[DSH sid=sess_1 turn=[0-9a-f]+\]/)
-    assert.match(requests[0].text, /看看这张图/)
+    assert.match(requests[0].text, /^\[DSH2 sid=sess_1 turn=[0-9a-f]+ mcp=dsh\]/)
+    assert.match(requests[0].text, /<dsh-user-message>\n[\s\S]*看看这张图[\s\S]*\n<\/dsh-user-message>$/)
     assert.equal(requests[0].images.length, 1)
     assert.ok(requests[0].images[0].endsWith('att_img_1.png'))
     assert.equal(capturedImages.length, 1)
@@ -170,10 +170,10 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
 
     assert.equal(requests.length, 2)
     assert.equal(requests[1].chatId, 'chat_1')
-    assert.match(requests[1].text, /\[DSH sid=sess_1 turn=[0-9a-f]+\]/)
+    assert.match(requests[1].text, /^\[DSH2 sid=sess_1 turn=[0-9a-f]+ mcp=dsh\]/)
     assert.notEqual(requests[0].text.slice(0, 48), requests[1].text.slice(0, 48))
     assert.ok(!requests[1].text.includes('旧消息'))
-    assert.ok(requests[1].text.includes('第二轮新指令'))
+    assert.match(requests[1].text, /<dsh-user-message>\n第二轮新指令\n<\/dsh-user-message>$/)
 
     // 4. `session-title` mirrors Gemini.app's native sidebar title for `chat_1` and NEVER creates
     // or deletes temporary Gemini Desktop chats.
@@ -609,8 +609,9 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
       }
     })()
     await new Promise(r => setTimeout(r, 30))
-    // Verify first-turn prompt instructs using dsh MCP for git as well.
-    assert.ok(requests[0].text.includes('不要调用 Gemini 内置的 git MCP'))
+    // Verify first-turn prompt uses the structured DSH2 header and <dsh-user-message> envelope.
+    assert.match(requests[0].text, /^\[DSH2 sid=sess_partial turn=[0-9a-f]+ mcp=dsh\]/)
+    assert.match(requests[0].text, /<dsh-user-message>\nrun two tools\n<\/dsh-user-message>$/)
 
     const p1 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'a.ts' })
     const p2 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'b.ts' })

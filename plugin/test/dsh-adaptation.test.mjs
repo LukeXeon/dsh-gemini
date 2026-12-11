@@ -102,7 +102,7 @@ test('P0-2 & P1-2: unknown purpose runs in an ephemeral isolated chat and auto-d
   assert.equal(auxChunks.at(-1).reason.kind, 'stop')
   assert.equal(sentPayloads.length, 1)
   assert.equal(sentPayloads[0].chatId, undefined, 'ephemeral auxiliary request must not reuse session chatId')
-  assert.match(sentPayloads[0].text, /^\[DSH aux purpose=auto-review turn=[0-9a-f]+\]/)
+  assert.match(sentPayloads[0].text, /^\[DSH2 aux purpose=auto-review turn=[0-9a-f]+\]/)
   assert.doesNotMatch(sentPayloads[0].text, /sid=/)
   assert.match(sentPayloads[0].text, /256 tokens/)
   assert.deepEqual(deletedChatIds, ['ephemeral_chat_42'])

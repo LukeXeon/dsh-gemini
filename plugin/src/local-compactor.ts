@@ -145,7 +145,6 @@ interface ErrorTrailEntry {
 
 export interface LocalCompactionOptions {
   readonly maxChars?: number
-  readonly legacyFakeSummary?: string
   readonly archiveInfo?: CompactionArchiveInfo
 }
 
@@ -667,7 +666,6 @@ export function buildAdvancedLocalCompactionSummary(
       const payload = JSON.stringify({
         messages,
         maxChars: options.maxChars,
-        legacyFakeSummary: options.legacyFakeSummary,
         archiveInfo: options.archiveInfo,
       })
       const result = nativeCompact(payload)
@@ -679,7 +677,6 @@ export function buildAdvancedLocalCompactionSummary(
     }
   }
   const maxChars = Math.max(1_200, options.maxChars ?? DEFAULT_MAX_SUMMARY_CHARS)
-  const legacyFakeSummary = options.legacyFakeSummary
 
   const priorSummaries: string[] = []
   const sideConstraints: string[] = []
@@ -760,7 +757,7 @@ export function buildAdvancedLocalCompactionSummary(
       if (!raw || raw.includes(COMPACTION_INSTRUCTION_MARKER)) continue
       const prevSummary = extractCompactedBody(raw)
       if (prevSummary !== undefined) {
-        if (prevSummary && prevSummary !== legacyFakeSummary) {
+        if (prevSummary) {
           priorSummaries.push(prevSummary)
         }
         continue

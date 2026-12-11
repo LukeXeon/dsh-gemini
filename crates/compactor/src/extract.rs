@@ -44,8 +44,6 @@ pub struct CompactionInput {
     #[serde(default)]
     pub max_chars: Option<usize>,
     #[serde(default)]
-    pub legacy_fake_summary: Option<String>,
-    #[serde(default)]
     pub archive_info: Option<ArchiveInfoInput>,
 }
 
@@ -582,7 +580,7 @@ pub fn extract_state(input: &CompactionInput) -> ExtractedState {
                     continue;
                 }
                 if let Some(prev) = extract_compacted_body(&raw) {
-                    if !prev.is_empty() && input.legacy_fake_summary.as_deref() != Some(prev) {
+                    if !prev.is_empty() {
                         prior_summaries.push(prev.to_string());
                     }
                     continue;

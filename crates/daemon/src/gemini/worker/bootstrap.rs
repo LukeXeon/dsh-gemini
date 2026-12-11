@@ -28,8 +28,7 @@ impl Worker {
     }
 
     pub(super) fn cache_matches_current_app(&self) -> bool {
-        if self.cache.schema_version != RUNTIME_CACHE_SCHEMA_VERSION
-            || self.cache.models.is_empty()
+        if self.cache.models.is_empty()
             || self.cache.version.is_none()
             || self.cache.version != self.status.version
             || self.cache.ui_language != self.status.ui_language

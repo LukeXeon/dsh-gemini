@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildCanonicalMcpDescription } from '../dist/adapter-classifiers.js'
+import { buildDeltaPrompt } from '../dist/adapter-prompt.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import {
   SESSION_CONTEXT_TOOL_NAME,
@@ -35,11 +37,14 @@ async function postMcp(url, token, body) {
 
 test('buildCanonicalMcpDescription distinguishes Gemini cloud compaction from DSH compaction', () => {
   const desc = buildCanonicalMcpDescription('dsh')
+  assert.match(desc, /\[DSH2 sid=…\]/)
+  assert.match(desc, /<dsh-user-message>/)
+  assert.match(desc, /~~~~dsh-md/)
   assert.match(desc, /# Resuming from a compaction/)
   assert.match(desc, /get_session_context/)
   assert.match(desc, /AGENTS\.md/)
   assert.match(desc, /CLAUDE\.md/)
-  assert.match(desc, /\[DSH compact/)
+  assert.match(desc, /\[DSH2 compact/)
   assert.match(desc, /<compacted-summary>/)
 })
 
@@ -183,4 +188,47 @@ test('McpBridgeServer exposes and locally serves get_session_context without exe
   } finally {
     await srv.stop()
   }
+})
+
+test('buildDeltaPrompt separates <system-reminder> into <dsh-runtime-reminders> and isolates <dsh-user-message>', () => {
+  const res = buildDeltaPrompt(
+    {
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_struct',
+      system: 'Custom developer instructions for DSH workspace.',
+      messages: [
+        {
+          role: 'user',
+          content: '请修复登录 bug\n<system-reminder>\nTime sampled: 2026-12-11T19:30:00+08:00\n</system-reminder>',
+          source: { kind: 'user' },
+        },
+        {
+          role: 'user',
+          content: '<system-reminder>\nCurrent working directory: "/repo"\n</system-reminder>',
+          source: { kind: 'runtime-context' },
+        },
+      ],
+    },
+    undefined,
+    'dsh',
+  )
+  assert.match(res.text, /^\[DSH2 sid=sess_struct turn=[0-9a-f]+ mcp=dsh\]/)
+  assert.match(res.text, /<dsh-system>\nCustom developer instructions for DSH workspace\.\n<\/dsh-system>/)
+  assert.match(res.text, /<dsh-runtime-reminders>[\s\S]*Time sampled: 2026-12-11T19:30:00\+08:00[\s\S]*Current working directory: "\/repo"[\s\S]*<\/dsh-runtime-reminders>/)
+  assert.match(res.text, /<dsh-user-message>\n请修复登录 bug\n<\/dsh-user-message>$/)
+  const userBlock = res.text.slice(res.text.indexOf('<dsh-user-message>'))
+  assert.doesNotMatch(userBlock, /<system-reminder>/, 'user body must never be polluted by <system-reminder>')
+})
+
+test('canonical MCP description stays in sync between plugin TS and daemon Rust setup.rs', () => {
+  const setupRs = readFileSync(new URL('../../crates/daemon/src/gemini/setup.rs', import.meta.url), 'utf8')
+  const m = setupRs.match(/pub fn canonical_mcp_description\(server_name: &str\) -> String \{\s*format!\(\s*"([\s\S]*?)"\s*\)\s*\}/)
+  assert.ok(m, 'canonical_mcp_description format string must exist in setup.rs')
+  const rustTemplate = m[1]
+    .replace(/\\\n\s*/g, '')
+    .replace(/\\n/g, '\n')
+    .replace(/\\"/g, '"')
+    .replace(/\{server_name\}/g, 'dsh')
+  assert.equal(buildCanonicalMcpDescription('dsh'), rustTemplate)
 })

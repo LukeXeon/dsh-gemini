@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto'
 import type { GenerateOptions, RequestMessage, StreamChunk } from './dsh-types.js'
 import type { DaemonClient } from './daemon-client.js'
 import {
-  FAKE_COMPACTION_SUMMARY,
   computeMarkdownDelta,
   findLastReplayState,
   isMissingChatError,
@@ -41,14 +40,14 @@ function extractPlainText(msg: RequestMessage): string {
  * Builds the in-thread compaction prompt injected directly into the session's EXISTING Gemini
  * conversation (`chatId`).
  *
- * Uses `[DSH compact turn=<nonce>]` (starts with `"[DSH "` so the Rust AX transcript parser
+ * Uses `[DSH2 compact turn=<nonce>]` (starts with `"[DSH2 "` so the Rust AX transcript parser
  * recognizes the row as `Row::User`, while omitting `sid=` so the `<System>` MCP rule stays
  * dormant and Gemini outputs a pure text checkpoint without invoking any tools).
  */
 export function buildInThreadCompactionPrompt(maxTokens?: number): string {
   const nonce = randomBytes(4).toString('hex')
   const lines = [
-    `[DSH compact turn=${nonce}]`,
+    `[DSH2 compact turn=${nonce}]`,
     '上下文压缩检查点（Context Checkpoint Compaction）：',
     '请立即对当前会话截至目前的全部工作生成一份完整、高信息密度的结构化交接总结（Markdown），以便紧接着在下一轮无缝继续执行。',
     '',
@@ -72,14 +71,14 @@ const MAX_AUXILIARY_PROMPT_CHARS = 96_000
  * Builds a self-contained, tool-free prompt for arbitrary DSH auxiliary purposes
  * (e.g. `auto-review`, `timeline-report`, or future DSH features).
  *
- * Starts with `[DSH aux ...]` (without `sid=`) so the Rust AX transcript parser
+ * Starts with `[DSH2 aux ...]` (without `sid=`) so the Rust AX transcript parser
  * classifies it as `Row::User` while keeping the `<System>` MCP routing rule dormant.
  */
 export function buildAuxiliaryPrompt(options: GenerateOptions): string {
   const nonce = randomBytes(4).toString('hex')
   const purpose = (options.purpose ?? 'auxiliary').replace(/[^\w.-]/g, '_')
   const parts: string[] = [
-    `[DSH aux purpose=${purpose} turn=${nonce}]`,
+    `[DSH2 aux purpose=${purpose} turn=${nonce}]`,
     'Do not call any tools (neither MCP tools nor built-in tools). Follow the instructions below and output ONLY the requested response.',
   ]
   if (typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens) && options.maxTokens > 0 && options.maxTokens < 65_536) {
@@ -119,10 +118,9 @@ export function buildAuxiliaryPrompt(options: GenerateOptions): string {
  */
 export function buildStructuredCompactionSummary(
   messages: readonly RequestMessage[],
-  legacyFakeSummary?: string,
   archiveInfo?: CompactionArchiveInfo,
 ): string {
-  return buildAdvancedLocalCompactionSummary(messages, { legacyFakeSummary, archiveInfo })
+  return buildAdvancedLocalCompactionSummary(messages, { archiveInfo })
 }
 
 export async function* emitStaticTextResponse(
@@ -192,7 +190,6 @@ async function* runBusyOrUnboundCompactionFallback(
   }
   const localSummary = buildStructuredCompactionSummary(
     options.messages,
-    FAKE_COMPACTION_SUMMARY,
     archiveInfo,
   )
   yield* emitStaticTextResponse(localSummary, options.signal)
@@ -410,7 +407,6 @@ export async function* runCompactionStream(
   if (!blockOpened || !emittedSummary.trim()) {
     const fallbackSummary = buildStructuredCompactionSummary(
       options.messages,
-      FAKE_COMPACTION_SUMMARY,
       archiveInfo,
     )
     if (!blockOpened) {

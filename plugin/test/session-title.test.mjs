@@ -20,8 +20,8 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
     'Plugin Config must remain strictly free of extra user-config knobs',
   )
 
-  // 1. Sidebar title cleaner rejects raw `[DSH sid=...]` prompt headers & placeholders, keeps real Gemini titles
-  assert.equal(extractCleanGeminiSidebarTitle('[DSH sid=session-123 turn=abc] 你好'), undefined)
+  // 1. Sidebar title cleaner rejects raw `[DSH2 sid=...]` prompt headers & placeholders, keeps real Gemini titles
+  assert.equal(extractCleanGeminiSidebarTitle('[DSH2 sid=session-123 turn=abc mcp=dsh] 你好'), undefined)
   assert.equal(extractCleanGeminiSidebarTitle('新对话'), undefined)
   assert.equal(extractCleanGeminiSidebarTitle('New chat'), undefined)
   assert.equal(extractCleanGeminiSidebarTitle('  提交代码改造进度核查 \n '), '提交代码改造进度核查')
@@ -85,7 +85,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
           type: 'observation',
           chatId: 'chat_sse_1',
           turnId: payload.turnId ?? 1,
-          chatTitle: '[DSH sid=sess_sse turn=1] 原始未改名标题',
+          chatTitle: '[DSH2 sid=sess_sse turn=1 mcp=dsh] 原始未改名标题',
           running: true,
           userSeen: true,
           summary: null,
@@ -127,13 +127,13 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       }
 
       if (turnMode === 'post-done-rename') {
-        chatsState.set('chat_post_1', '[DSH sid=sess_post turn=1] 你好')
+        chatsState.set('chat_post_1', '[DSH2 sid=sess_post turn=1 mcp=dsh] 你好')
         send({ type: 'started', chatId: 'chat_post_1', turnId: payload.turnId ?? 2 })
         send({
           type: 'done',
           chatId: 'chat_post_1',
           turnId: payload.turnId ?? 2,
-          chatTitle: '[DSH sid=sess_post turn=1] 你好',
+          chatTitle: '[DSH2 sid=sess_post turn=1 mcp=dsh] 你好',
           reason: 'completed',
           markdown: '你好！',
         })
@@ -146,7 +146,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       }
 
       if (turnMode === 'late-backfill') {
-        chatsState.set('chat_late_1', '[DSH sid=sess_late turn=1] 长耗时任务')
+        chatsState.set('chat_late_1', '[DSH2 sid=sess_late turn=1 mcp=dsh] 长耗时任务')
         send({ type: 'started', chatId: 'chat_late_1', turnId: payload.turnId ?? 3 })
         await new Promise(r => setTimeout(r, 120))
         chatsState.set('chat_late_1', '大型项目架构重构审计')

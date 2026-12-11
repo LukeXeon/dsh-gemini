@@ -37,7 +37,6 @@ impl Worker {
     }
 
     pub(super) fn persist_cache(&mut self) {
-        self.cache.schema_version = RUNTIME_CACHE_SCHEMA_VERSION;
         self.cache.version = self.status.version.clone();
         self.cache.ui_language = self.status.ui_language.clone();
         self.cache.models = self.status.models.clone();

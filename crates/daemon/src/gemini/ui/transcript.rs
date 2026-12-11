@@ -89,6 +89,74 @@ fn is_ax_internal_placeholder(value: &str) -> bool {
     false
 }
 
+fn parse_fence_line(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+    if len < 3 {
+        return None;
+    }
+    Some((ch, len, trimmed[len..].trim()))
+}
+
+fn is_partial_closing_fence(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && (t.bytes().all(|b| b == b'~') || t.bytes().all(|b| b == b'`'))
+}
+
+/// Unwraps the outer `~~~~dsh-md` (or Gemini-normalized ```` ```dsh-md ````) plain-text Markdown
+/// envelope while preserving nested code fences verbatim and suppressing streaming tail flicker.
+/// Falls back transparently to returning `raw` unchanged when no `dsh-md` envelope is present.
+pub fn unwrap_dsh_markdown_envelope(raw: &str, finished: bool) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let Some(first_idx) = lines.iter().position(|l| !l.trim().is_empty()) else {
+        return raw.to_string();
+    };
+    let Some((_, _, info)) = parse_fence_line(lines[first_idx]) else {
+        return raw.to_string();
+    };
+    if !info.eq_ignore_ascii_case("dsh-md") {
+        return raw.to_string();
+    }
+
+    let body = &lines[first_idx + 1..];
+    let last_non_empty = body.iter().rposition(|l| !l.trim().is_empty());
+    let mut out: Vec<&str> = Vec::with_capacity(body.len());
+    let mut nested_fence: Option<(char, usize)> = None;
+
+    for (i, &line) in body.iter().enumerate() {
+        let is_last_non_empty = last_non_empty == Some(i);
+        if let Some((n_ch, n_len)) = nested_fence {
+            out.push(line);
+            if let Some((ch, len, rest)) = parse_fence_line(line) {
+                if ch == n_ch && len >= n_len && rest.is_empty() {
+                    nested_fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some((ch, len, rest)) = parse_fence_line(line) {
+            if rest.is_empty() && is_last_non_empty {
+                break;
+            }
+            nested_fence = Some((ch, len));
+            out.push(line);
+            continue;
+        }
+        if !finished && i + 1 == body.len() && is_partial_closing_fence(line) {
+            break;
+        }
+        out.push(line);
+    }
+
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
 pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
     let buttons: Vec<CardButton> = group
         .all(&|n| {
@@ -212,7 +280,8 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
         }
     }
     if !md_parts.is_empty() {
-        a.markdown = Some(md_parts.join("\n\n"));
+        let joined = md_parts.join("\n\n");
+        a.markdown = Some(unwrap_dsh_markdown_envelope(&joined, a.finished));
     }
     a
 }
@@ -258,7 +327,10 @@ pub fn merge_assistant_rows<'a>(
         dst.markdown = if md_parts.is_empty() {
             None
         } else {
-            Some(md_parts.join("\n\n"))
+            Some(unwrap_dsh_markdown_envelope(
+                &md_parts.join("\n\n"),
+                dst.finished,
+            ))
         };
     }
     merged
@@ -322,14 +394,14 @@ pub fn parse_rows(sel: &Selectors, rows: &[Tree]) -> Vec<Row> {
         let is_user = if lone_heading {
             let d = &kids[0].node.desc;
             let trimmed = d.trim_start();
-            if trimmed.starts_with("[DSH ") || kids[0].node.id.starts_with("userMessage") {
+            if trimmed.starts_with("[DSH2 ") || kids[0].node.id.starts_with("userMessage") {
                 true
             } else if sel.processing_headers.iter().any(|h| h == d) {
                 false
             } else {
                 // Only treat an unmarked lone heading as a user row when it is the first row.
                 // After an existing User, Assistant, or UsageLimit row, a lone heading without
-                // a `[DSH ` or `userMessage` marker is an assistant status/section heading.
+                // a `[DSH2 ` or `userMessage` marker is an assistant status/section heading.
                 out.is_empty()
             }
         } else {

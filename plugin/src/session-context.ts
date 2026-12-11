@@ -246,13 +246,13 @@ export function buildSessionContextToolSchema(): McpToolSchema {
   return {
     name: SESSION_CONTEXT_TOOL_NAME,
     description:
-      'Retrieve the current DSH session\'s authoritative workspace instructions (AGENTS.md / CLAUDE.md), runtime context, available skills, and active system/mode constraints (e.g. Plan Mode). Two fundamentally different compactions exist: (1) DSH-side compaction ([DSH compact ...] requests or <compacted-summary>) only generates a summary while Gemini cloud context remains intact — Do NOT call this tool; (2) Gemini cloud compaction (# Resuming from a compaction) actually drops earlier context — ONLY call this tool in that case.',
+      'Retrieve the current DSH session\'s authoritative workspace instructions (AGENTS.md / CLAUDE.md), runtime context, available skills, and active system/mode constraints (e.g. Plan Mode). Two fundamentally different compactions exist: (1) DSH-side compaction ([DSH2 compact ...] requests or <compacted-summary>) only generates a summary while Gemini cloud context remains intact — Do NOT call this tool; (2) Gemini cloud compaction (# Resuming from a compaction) actually drops earlier context — ONLY call this tool in that case.',
     inputSchema: {
       type: 'object',
       properties: {
         _dsh_sid: {
           type: 'string',
-          description: 'DSH session ID copied verbatim from the [DSH sid=...] message header.',
+          description: 'DSH session ID copied verbatim from the [DSH2 sid=...] message header.',
         },
       },
       required: ['_dsh_sid'],

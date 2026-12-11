@@ -27,13 +27,9 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-pub const RUNTIME_CACHE_SCHEMA_VERSION: u32 = 2;
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeCache {
-    #[serde(default)]
-    pub schema_version: u32,
     pub version: Option<String>,
     pub ui_language: Option<String>,
     #[serde(default)]
@@ -48,22 +44,12 @@ pub struct RuntimeCache {
     pub dsh_chat_ids: Vec<String>,
 }
 
-pub fn sanitize_loaded_runtime_cache(mut cache: RuntimeCache) -> RuntimeCache {
-    if cache.schema_version != RUNTIME_CACHE_SCHEMA_VERSION {
-        cache.models.clear();
-        cache.current_model = None;
-        cache.models_synced_at_ms = None;
-    }
-    cache
-}
-
 pub fn load_runtime_cache() -> RuntimeCache {
     let path = runtime_cache_path();
-    let cache = std::fs::read_to_string(&path)
+    std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    sanitize_loaded_runtime_cache(cache)
+        .unwrap_or_default()
 }
 
 fn write_atomic_private_file(path: &std::path::Path, bytes: &[u8]) {

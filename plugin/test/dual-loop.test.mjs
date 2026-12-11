@@ -195,8 +195,7 @@ test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn whil
   await new Promise(r => setTimeout(r, 25))
   const oldNonce = registry.getTurn('sess_l2')?.turnNonce
   assert.ok(oldNonce && /^[0-9a-f]{8}$/.test(oldNonce), 'turn 1 must have an 8-hex turnNonce')
-  assert.match(sentPrompts[0], new RegExp(`turn=${oldNonce}`))
-  assert.match(sentPrompts[0], new RegExp(`_dsh_turn="${oldNonce}"`))
+  assert.match(sentPrompts[0], new RegExp(`^\\[DSH2 sid=sess_l2 turn=${oldNonce} mcp=dsh\\]`))
 
   const call1Promise = registry.dispatchMcpToolCall('sess_l2', 'read', { file_path: 'a.ts' }, undefined, oldNonce)
   const step1Chunks = await step1

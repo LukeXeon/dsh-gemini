@@ -117,8 +117,9 @@ test('First-turn error rollback + DSH native retry + leading user-approval notic
       errChunks.push(ch)
     }
 
-    // 1. Leading `user-approval` on Turn 1 must NOT split Turn 1 into `<conversation-history>`
-    assert.doesNotMatch(turnPayloads[0].text, /<conversation-history>/)
+    // 1. Leading `user-approval` on Turn 1 must NOT split Turn 1 into `<dsh-history>`
+    assert.doesNotMatch(turnPayloads[0].text, /<dsh-history>/)
+    assert.match(turnPayloads[0].text, /<dsh-user-message>/)
     assert.equal(turnPayloads[0].images.length, 1)
     assert.equal(errChunks.at(-1).reason.kind, 'error')
     assert.equal(errChunks.at(-1).reason.failure.code, 'SERVER')
@@ -966,9 +967,9 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
     assert.equal(stopCalls.length, 2, 'parked Gemini turn must be stopped when system prompt mode changes')
     assert.equal(turnPayloads.length, 3)
     assert.equal(turnPayloads[2].chatId, 'chat_steer_live')
-    assert.match(turnPayloads[2].text, /<dsh-mode-update>/)
+    assert.match(turnPayloads[2].text, /<dsh-system mode="delta">/)
     assert.match(turnPayloads[2].text, /PLAN MODE ACTIVE: Do not mutate additional files/)
-    assert.doesNotMatch(turnPayloads[2].text, /Base instructions header\./, 'delta <dsh-mode-update> must not re-dump unchanged 20KB base boilerplate')
+    assert.doesNotMatch(turnPayloads[2].text, /Base instructions header\./, 'delta <dsh-system mode="delta"> must not re-dump unchanged 20KB base boilerplate')
     assert.match(turnPayloads[2].text, /<dsh-tool-results>/)
     assert.match(turnPayloads[2].text, /\[tool read\]\nread plan\.md ok/)
     assert.equal(step4Chunks.at(-1).reason.kind, 'stop')

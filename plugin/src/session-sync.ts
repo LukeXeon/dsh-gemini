@@ -19,11 +19,12 @@ import {
 } from './session-context.js'
 
 export const MAX_SYNC_SESSIONS = 200
+const SYNC_STORE_VERSION = 2
 const DEFAULT_PERSIST_DEBOUNCE_MS = 1_500
 let syncTmpSeq = 0
 
 interface PersistedSyncStore {
-  version: 1
+  version: typeof SYNC_STORE_VERSION
   sync: Record<string, GeminiReplayState>
   delivered: Record<string, number>
   deliveredCompaction?: Record<string, string>
@@ -58,7 +59,7 @@ export class SessionSyncStore {
     try {
       const raw = readFileSync(this.syncStatePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<PersistedSyncStore>
-      if (!parsed || typeof parsed !== 'object') return
+      if (!parsed || typeof parsed !== 'object' || parsed.version !== SYNC_STORE_VERSION) return
       if (Array.isArray(parsed.deletedChats)) {
         for (const cid of parsed.deletedChats.slice(-MAX_SYNC_SESSIONS)) {
           if (typeof cid === 'string' && cid.length > 0) {
@@ -80,11 +81,8 @@ export class SessionSyncStore {
             const persistedHash = parsed.deliveredCompaction && typeof parsed.deliveredCompaction === 'object'
               ? parsed.deliveredCompaction[sid]
               : undefined
-            const fallbackHash = typeof persistedHash === 'string' && persistedHash.length > 0
-              ? persistedHash
-              : this.sessionSyncState.get(sid)?.compactionHash
-            if (fallbackHash) {
-              this.sessionDeliveredCompaction.set(sid, fallbackHash)
+            if (typeof persistedHash === 'string' && persistedHash.length > 0) {
+              this.sessionDeliveredCompaction.set(sid, persistedHash)
             }
           }
         }
@@ -114,7 +112,7 @@ export class SessionSyncStore {
       const dir = dirname(this.syncStatePath)
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       const payload: PersistedSyncStore = {
-        version: 1,
+        version: SYNC_STORE_VERSION,
         sync: Object.fromEntries(this.sessionSyncState.entries()),
         delivered: Object.fromEntries(this.sessionDelivered.entries()),
         deliveredCompaction: Object.fromEntries(this.sessionDeliveredCompaction.entries()),

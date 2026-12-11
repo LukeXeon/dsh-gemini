@@ -21,7 +21,7 @@ use crate::types::{
     load_runtime_cache, now_ms, quota_exhausted_message, save_runtime_cache,
     upgrade_required_message, ActiveCardSnapshot, AxSchedulerStatus, ChatSummary,
     ConfirmButtonEvent, DriverPhase, GeminiStatus, QuotaDetails, QuotaPoolKind, QuotaState,
-    RuntimeCache, SelfTestItem, SendTurnOutcome, RUNTIME_CACHE_SCHEMA_VERSION,
+    RuntimeCache, SelfTestItem, SendTurnOutcome,
 };
 
 /// Fair viewport time slice per active session when 2+ sessions run concurrently.
