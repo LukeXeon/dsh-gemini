@@ -687,8 +687,19 @@ impl Driver {
             .ok_or_else(|| anyhow!("无法在 Gemini 中打开对话 {chat_id}"))?;
         }
         self.invalidate_sidebar_cache();
-        // Let the transcript render.
-        sleep_ms(250);
+        // Wait briefly for the switched chat's transcript table to finish mounting
+        // (especially after returning from a zero-state New Chat left by model sync).
+        sleep_ms(120);
+        let _ = wait_for(
+            Duration::from_millis(1200),
+            Duration::from_millis(80),
+            || {
+                let p = self.pane().ok()?;
+                (p.transcript_table.is_some()
+                    && (!Self::pane_has_no_transcript_rows(&p) || p.mode_task.is_none()))
+                .then_some(())
+            },
+        );
         Ok(())
     }
 

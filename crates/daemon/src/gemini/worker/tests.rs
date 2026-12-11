@@ -489,6 +489,43 @@ fn find_target_user_row_ignores_prior_same_prefix_and_anchors_pure_image_turns()
 }
 
 #[test]
+fn find_target_user_row_matches_unique_dsh_turn_nonce_despite_prior_drift_or_truncation() {
+    use crate::gemini::worker::runtime::{extract_dsh_turn_nonce, find_target_user_row_index};
+
+    let t8 = "<dsh-turn sid=\"s1\" turn=\"7af32b23\" mcp=\"dsh\" />\n\n<dsh-user-message>\nhi\n</dsh-user-message>";
+    let t9 = "<dsh-turn sid=\"s1\" turn=\"36f689ac\" mcp=\"dsh\" />\n\n<dsh-user-message>\n当前的思考强度是？\n</dsh-user-message>";
+    assert_eq!(extract_dsh_turn_nonce(t8), Some("7af32b23"));
+    assert_eq!(extract_dsh_turn_nonce(t9), Some("36f689ac"));
+    assert_eq!(extract_dsh_turn_nonce("plain prompt"), None);
+    assert_eq!(
+        extract_dsh_turn_nonce("<dsh-turn sid=\"s1\" turn=\"\" mcp=\"dsh\" />"),
+        None
+    );
+
+    let rows = vec![
+        Row::User(t8.into()),
+        Row::Assistant(AssistantRow::default()),
+        Row::User(t9.into()),
+        Row::Assistant(AssistantRow::default()),
+    ];
+    // Even if prior_user_rows over-counted (e.g. 99) or the window is truncated with stagnant raw_row_count
+    // (virtualized top rows evicted), the unique `<dsh-turn ... turn="36f689ac" />` nonce still matches immediately.
+    assert_eq!(
+        find_target_user_row_index(&rows, t9, 99, 50, 50, 12, false),
+        Some(2)
+    );
+    // Before t9 mounts, t8's different nonce must never falsely match t9.
+    let before_t9 = vec![
+        Row::User(t8.into()),
+        Row::Assistant(AssistantRow::default()),
+    ];
+    assert_eq!(
+        find_target_user_row_index(&before_t9, t9, 0, 2, 2, 12, true),
+        None
+    );
+}
+
+#[test]
 fn shutdown_command_in_batch_takes_priority_and_rejects_pending_commands() {
     use crate::gemini::worker::runtime::prioritize_shutdown_and_reject_pending;
 

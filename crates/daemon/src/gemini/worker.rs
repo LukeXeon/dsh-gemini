@@ -175,6 +175,8 @@ pub(super) struct Watch {
     /// Timestamp of the last urgent `NeedsAttention` preemption or unresolved visit,
     /// rate-limiting repeated preemptions so sibling chats are never starved.
     last_attention_preempt: Option<Instant>,
+    /// Timestamp of the last stall diagnostic warning emitted for this watch.
+    last_stall_warn: Option<Instant>,
 }
 
 impl Watch {
@@ -190,6 +192,7 @@ impl Watch {
             card_seen: None,
             ready_harvested: false,
             last_attention_preempt: None,
+            last_stall_warn: None,
         }
     }
 

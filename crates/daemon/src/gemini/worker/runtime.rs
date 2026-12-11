@@ -440,6 +440,19 @@ impl Worker {
                 self.emit_status();
             }
         } else if let Some(w) = self.watches.get_mut(&target_cid) {
+            let age = w.since.elapsed();
+            if should_log_watch_stall(age, w.last_stall_warn) {
+                w.last_stall_warn = Some(Instant::now());
+                let cur_displayed = entries
+                    .iter()
+                    .find(|e| e.selected)
+                    .map(|e| e.chat_id.as_str());
+                log::warn!(
+                    "watch stall (chat={target_cid}, turn={}): failed to switch to target chat (displayed={cur_displayed:?}, age={:.1}s)",
+                    w.turn_id,
+                    age.as_secs_f32()
+                );
+            }
             if entries
                 .iter()
                 .find(|e| e.chat_id == target_cid)
@@ -455,25 +468,41 @@ impl Worker {
             return;
         };
         let expect = w.expect.clone();
+        let turn_id = w.turn_id;
         let prior_user_rows = w.prior_user_rows;
         let prior_raw_rows = w.prior_raw_rows;
         let watch_age = w.since.elapsed();
-        let Ok(pane) = self.d.pane() else {
-            if ax::was_api_disabled() && !ax::is_trusted() {
-                self.status.ax_trusted = false;
-                self.set_phase(
-                    DriverPhase::NeedsAccessibility,
-                    Some("辅助功能权限已失效，请在系统设置中重新授权".into()),
-                );
+        let last_stall_warn = w.last_stall_warn;
+        let pane = match self.d.pane() {
+            Ok(p) => p,
+            Err(e) => {
+                if should_log_watch_stall(watch_age, last_stall_warn) {
+                    if let Some(wm) = self.watches.get_mut(chat_id) {
+                        wm.last_stall_warn = Some(Instant::now());
+                    }
+                    log::warn!(
+                        "watch stall (chat={chat_id}, turn={turn_id}): pane() failed: {e} (age={:.1}s)",
+                        watch_age.as_secs_f32()
+                    );
+                }
+                if ax::was_api_disabled() && !ax::is_trusted() {
+                    self.status.ax_trusted = false;
+                    self.set_phase(
+                        DriverPhase::NeedsAccessibility,
+                        Some("辅助功能权限已失效，请在系统设置中重新授权".into()),
+                    );
+                }
+                return;
             }
-            return;
         };
         let sidebar_entry = entries.iter().find(|e| e.chat_id == chat_id);
         let sidebar_badge = sidebar_entry.and_then(|e| e.badge.as_ref());
         let running = pane.stop.is_some() || matches!(sidebar_badge, Some(Badge::InProgress));
+        let has_transcript_table = pane.transcript_table.is_some();
         const TRANSCRIPT_LIMITS: &[usize] = &[12, 24, 48];
         let mut rows = Vec::new();
         let mut user_idx = None;
+        let mut last_raw_row_count = 0usize;
         for (step_idx, &limit) in TRANSCRIPT_LIMITS.iter().enumerate() {
             let (fetched, raw_row_count) = match self.d.transcript_from_with_raw_count(&pane, limit)
             {
@@ -485,6 +514,7 @@ impl Worker {
                     break;
                 }
             };
+            last_raw_row_count = raw_row_count;
             let is_last_step = step_idx + 1 == TRANSCRIPT_LIMITS.len();
             let allow_truncated = prior_user_rows == 0 || is_last_step;
             user_idx = find_target_user_row_index(
@@ -513,6 +543,27 @@ impl Worker {
             ),
             None => (false, None),
         };
+        if user_seen {
+            if let Some(wm) = self.watches.get_mut(chat_id) {
+                wm.last_stall_warn = None;
+            }
+        } else if should_log_watch_stall(watch_age, last_stall_warn) {
+            if let Some(wm) = self.watches.get_mut(chat_id) {
+                wm.last_stall_warn = Some(Instant::now());
+            }
+            if !has_transcript_table {
+                log::warn!(
+                    "watch stall (chat={chat_id}, turn={turn_id}): transcript_table missing (running={running}, age={:.1}s)",
+                    watch_age.as_secs_f32()
+                );
+            } else {
+                log::warn!(
+                    "watch stall (chat={chat_id}, turn={turn_id}): target user row not matched (raw_rows={last_raw_row_count}, parsed_rows={}, prior_user={prior_user_rows}, prior_raw={prior_raw_rows}, running={running}, age={:.1}s)",
+                    rows.len(),
+                    watch_age.as_secs_f32()
+                );
+            }
+        }
         // Gemini's refusal error and banner arrive as rows after the user's message.
         let limit_shown = pane.quota_exhausted
             || (watch_age >= USAGE_LIMIT_NOTICE_GRACE
@@ -648,6 +699,34 @@ pub(super) fn prioritize_shutdown_and_reject_pending(cmds: &mut VecDeque<Cmd>) -
     Some(shutdown)
 }
 
+const WATCH_STALL_WARN_GRACE: Duration = Duration::from_secs(6);
+const WATCH_STALL_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+pub(super) fn should_log_watch_stall(age: Duration, last_warn: Option<Instant>) -> bool {
+    age >= WATCH_STALL_WARN_GRACE
+        && last_warn.is_none_or(|t| t.elapsed() >= WATCH_STALL_WARN_INTERVAL)
+}
+
+/// Extract the unique `turn="..."` nonce from a `<dsh-turn ... />` header line when present.
+pub(super) fn extract_dsh_turn_nonce(text: &str) -> Option<&str> {
+    let first_line = text.lines().find(|l| !l.trim().is_empty())?.trim_start();
+    if !first_line.starts_with("<dsh-turn ") {
+        return None;
+    }
+    let header_end = first_line.find('>').unwrap_or(first_line.len());
+    let header = &first_line[..header_end];
+    let key = "turn=\"";
+    let start = header.find(key)? + key.len();
+    let rest = &header[start..];
+    let end = rest.find('"')?;
+    let nonce = rest[..end].trim();
+    if nonce.is_empty() {
+        None
+    } else {
+        Some(nonce)
+    }
+}
+
 /// Locate the `Row::User` anchoring the current turn, strictly after `prior_user_rows`
 /// (supporting empty-text pure-image turns and preventing same-prefix matches on previous turns).
 pub(super) fn find_target_user_row_index(
@@ -659,6 +738,16 @@ pub(super) fn find_target_user_row_index(
     limit: usize,
     allow_truncated_fallback: bool,
 ) -> Option<usize> {
+    // Every DSH turn carries a fresh unique `turn="..."` nonce in its `<dsh-turn ... />` header.
+    // Matching by that nonce is immune to `prior_user_rows`/`prior_raw_rows` drift and
+    // NSTableView row virtualization evicting older rows from the top of the transcript.
+    if let Some(want_nonce) = extract_dsh_turn_nonce(expect) {
+        return rows.iter().rposition(|r| match r {
+            Row::User(t) => extract_dsh_turn_nonce(t) == Some(want_nonce),
+            _ => false,
+        });
+    }
+
     let expect_norm = norm(expect);
     let expect_head: String = expect_norm.chars().take(120).collect();
     let window_complete = raw_row_count <= limit;
