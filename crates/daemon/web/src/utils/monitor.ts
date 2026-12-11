@@ -149,29 +149,31 @@ export function buildProbeGroups(status: GeminiStatus, mcp?: McpTelemetry): Prob
   const listening = mcp?.listening ?? Boolean(mcp)
   const toolCount = Number(mcp?.toolCount ?? 0)
   const syncedAgo = fmtAgo(mcp?.lastToolsListAt ?? undefined)
+  const bridgeDown = mcp !== undefined && !listening
 
   mcpItems.push({
     id: 'meta:mcp-link',
     name: '本地工具通道 (MCP)',
-    ok: listening && connected,
-    warn: listening && !connected,
+    ok: !bridgeDown,
+    warn: false,
     detail: !mcp
       ? '等待插件上报状态'
-      : (connected
-          ? `已连接 · ${toolCount} 个工具就绪`
-          : `监听中，等待 Gemini 连接 · ${toolCount} 个工具`),
-    ...(listening && !connected ? { action: 'restartGemini' as const, actionLabel: '重启重连' } : {}),
+      : (bridgeDown
+          ? '本地工具服务未在监听'
+          : (connected
+              ? `已连接 · ${toolCount} 个工具就绪`
+              : `监听就绪（待首次对话连接） · ${toolCount} 个工具`)),
   })
 
   if (mcp) {
     mcpItems.push({
       id: 'meta:mcp-tools',
       name: '工具目录同步',
-      ok: toolCount > 0,
-      warn: toolCount === 0,
+      ok: toolCount > 0 || !connected,
+      warn: connected && toolCount === 0,
       detail: toolCount > 0
         ? `已就绪 ${toolCount} 项${syncedAgo ? ` · ${syncedAgo}同步` : ''}`
-        : '尚未拉取工具列表',
+        : (connected ? '尚未拉取工具列表' : '待首次对话按需同步'),
     })
   }
 
@@ -210,9 +212,10 @@ export function buildProbeSnapshot(
   const regOk = status.mcpConfig ? Boolean(status.mcpConfig.registered) : true
   const failedNames = items.filter(i => !i.ok).map(i => i.name)
   if (!regOk) failedNames.push('本地工具配置注册')
-  const totalCount = items.length + 1
-  const okCount = totalCount - failedNames.length
-  const warn = failedNames.length === 0 && Boolean(mcp && !mcp.clientConnected)
+  if (mcp !== undefined && !mcp.listening) failedNames.push('本地工具通道 (MCP)')
+  const totalCount = items.length + 1 + (mcp !== undefined ? 1 : 0)
+  const okCount = Math.max(0, totalCount - failedNames.length)
+  const warn = false
   return {
     ts,
     overallOk: failedNames.length === 0,

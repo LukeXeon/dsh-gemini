@@ -240,16 +240,16 @@ export function BannerSlot({
         </div>
       </div>,
     )
-  } else if (status.running && status.phase === 'ready' && mcp?.listening && !mcp.clientConnected) {
+  } else if (status.running && status.phase === 'ready' && mcp !== undefined && !mcp.listening) {
     banners.push(
       <div key="mcp-disconnected" className="banner warn">
         <div className="banner-body">
           <div className="banner-title-row">
             <Plug size={14} className="banner-icon warn" aria-hidden="true" />
-            <div className="banner-title">本地工具通道尚未连上 Gemini</div>
+            <div className="banner-title">本地工具服务未在监听</div>
           </div>
           <div className="banner-desc">
-            DSH 本地工具服务正在监听，但 Gemini 尚未建立连接；重启 Gemini 通常可立即重新握手。
+            DSH 本地 MCP 桥接服务未启动监听，请检查 DSH 插件状态或重启服务。
           </div>
         </div>
         <div className="banner-actions">

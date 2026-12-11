@@ -59,7 +59,8 @@ export function SettingsView({
   const failedItems = items.filter(i => !i.ok)
   const mcpConnected = Boolean(mcp?.clientConnected)
   const mcpListening = mcp?.listening ?? Boolean(mcp)
-  const mcpWarn = !regOk || (mcpListening && !mcpConnected)
+  const mcpBridgeDown = mcp !== undefined && !mcpListening
+  const mcpWarn = !regOk || mcpBridgeDown
 
   const probeGroups = useMemo(() => buildProbeGroups(status, mcp), [status, mcp])
   const recentCalls = useMemo(
@@ -99,21 +100,25 @@ export function SettingsView({
         ? `${status.version ? `v${status.version} · ` : ''}${status.showWindow ? '桌面可见' : '后台静默'}`
         : (status.message || '尚未运行'))
 
-  const mcpTone = !regOk
+  const mcpTone = !regOk || mcpBridgeDown
     ? 'tone-err'
-    : (mcpConnected ? 'tone-ok' : (mcpListening ? 'tone-warn' : ''))
+    : (mcpConnected || mcpListening ? 'tone-ok' : '')
   const mcpVal = !regOk
     ? '配置失效'
-    : (mcpConnected
-        ? '已连接'
-        : (mcpListening ? '等待握手' : '等待状态'))
+    : (mcpBridgeDown
+        ? '未在监听'
+        : (mcpConnected
+            ? '已连接'
+            : (mcpListening ? '待机就绪' : '等待状态')))
   const mcpSub = !regOk
     ? '需修复本地 MCP 配置'
-    : (mcp
-        ? `${Number(mcp.toolCount ?? 0)} 个工具就绪${inFlightCalls > 0 ? ` · ${inFlightCalls} 执行中` : ''}`
-        : '等待插件上报通道状态')
+    : (mcpBridgeDown
+        ? '本地 MCP 桥接服务未监听'
+        : (mcp
+            ? `${Number(mcp.toolCount ?? 0)} 个工具就绪${inFlightCalls > 0 ? ` · ${inFlightCalls} 执行中` : ''}`
+            : '等待插件上报通道状态'))
 
-  const issueCount = failedItems.length + (regOk ? 0 : 1) + (mcpListening && !mcpConnected ? 1 : 0)
+  const issueCount = failedItems.length + (regOk ? 0 : 1) + (mcpBridgeDown ? 1 : 0)
   const summaryPillCls = isOffline
     ? 'err'
     : (failedItems.length > 0 || !regOk
@@ -194,7 +199,7 @@ export function SettingsView({
           </button>
 
           <button
-            className={`btn${status.phase === 'error' || (mcpListening && !mcpConnected) ? ' btn-primary' : ''}`}
+            className={`btn${status.phase === 'error' ? ' btn-primary' : ''}`}
             type="button"
             disabled={busyActions.has('restartGemini') || isOffline}
             onClick={onRestartGemini}

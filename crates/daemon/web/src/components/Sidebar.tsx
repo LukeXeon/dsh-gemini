@@ -60,7 +60,7 @@ function computeHealthBadge(
   if (failedItems.length > 0) {
     return { text: `${failedItems.length} 异常`, cls: 'err' }
   }
-  if (!regOk || (mcp?.listening && !mcp.clientConnected)) {
+  if (!regOk || (mcp !== undefined && !mcp.listening)) {
     return { text: '需关注', cls: 'warn' }
   }
   if (items.length === 0) return { text: '--', cls: '' }
