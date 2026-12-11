@@ -179,33 +179,123 @@ pub fn extract_code_entities(text: &str) -> HashSet<String> {
     entities
 }
 
-/// Splits text into bounded sentence/code-block units respecting CJK & Unicode sentence boundaries.
+/// Splits text into bounded sentence/code-block units respecting Markdown line structure,
+/// CJK punctuation, and Unicode sentence boundaries while skipping bare headings/dividers
+/// and avoiding mid-code splits like `const ok = !` or `1.`.
 pub fn split_into_units(text: &str) -> Vec<String> {
     let mut units = Vec::new();
-    for para in text.split("\n\n") {
-        let trimmed = para.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    let mut in_fence = false;
+    let mut fence_buf = String::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
         if trimmed.starts_with("```") {
-            let compact = collapse_whitespace(trimmed);
-            if compact.chars().count() >= 16 {
-                units.push(truncate_chars(&compact, 260));
+            if in_fence {
+                fence_buf.push(' ');
+                fence_buf.push_str(trimmed);
+                let compact = collapse_whitespace(&fence_buf);
+                if compact.chars().count() >= 16 {
+                    units.push(truncate_chars(&compact, 260));
+                }
+                fence_buf.clear();
+                in_fence = false;
+            } else {
+                in_fence = true;
+                fence_buf.clear();
+                fence_buf.push_str(trimmed);
             }
             continue;
         }
+        if in_fence {
+            if fence_buf.len() < 512 {
+                fence_buf.push(' ');
+                fence_buf.push_str(trimmed);
+            }
+            continue;
+        }
+        if trimmed.is_empty() || is_structural_noise_line(trimmed) {
+            continue;
+        }
+
+        // Keep short/medium Markdown bullet or numbered lines intact so `1. foo` or `const ok = !x`
+        // never gets shattered into dangling fragments.
+        let char_len = trimmed.chars().count();
+        if char_len <= 180 {
+            let compact = collapse_whitespace(trimmed);
+            if compact.chars().count() >= 4 {
+                units.push(compact);
+            }
+            continue;
+        }
+
+        let mut pending = String::new();
         for sent in trimmed.unicode_sentences() {
-            // Further split on Chinese sentence terminators that Unicode UAX#29 occasionally merges.
             for sub in split_cjk_sentences(sent) {
-                let compact = collapse_whitespace(&sub);
-                if compact.chars().count() < 4 {
+                let piece = collapse_whitespace(&sub);
+                if piece.is_empty() {
                     continue;
                 }
-                units.push(truncate_chars(&compact, 360));
+                if !pending.is_empty() {
+                    pending.push(' ');
+                    pending.push_str(&piece);
+                    if !is_dangling_fragment(&pending) {
+                        if pending.chars().count() >= 4 {
+                            units.push(truncate_chars(&pending, 360));
+                        }
+                        pending.clear();
+                    }
+                } else if is_dangling_fragment(&piece) {
+                    pending = piece;
+                } else if piece.chars().count() >= 4 {
+                    units.push(truncate_chars(&piece, 360));
+                }
             }
+        }
+        if pending.chars().count() >= 4 {
+            units.push(truncate_chars(&pending, 360));
+        }
+    }
+    if in_fence {
+        let compact = collapse_whitespace(&fence_buf);
+        if compact.chars().count() >= 16 {
+            units.push(truncate_chars(&compact, 260));
         }
     }
     units
+}
+
+fn is_structural_noise_line(trimmed: &str) -> bool {
+    // Standalone Markdown headings (e.g. `### 1. 实现方案`), horizontal rules, and table dividers.
+    if trimmed.starts_with('#') {
+        let after_hashes = trimmed.trim_start_matches('#');
+        if after_hashes.starts_with(' ') || after_hashes.is_empty() {
+            return true;
+        }
+    }
+    if trimmed.len() >= 3
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '-' | '*' | '_' | '=' | ' '))
+    {
+        return true;
+    }
+    if trimmed.contains('|')
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_dangling_fragment(s: &str) -> bool {
+    let t = s.trim();
+    if t.chars().count() < 12 {
+        return true;
+    }
+    // Merge fragments cut right after an operator like `= !` or list number like `1.`.
+    t.ends_with("= !") || t.ends_with("(!") || t.ends_with("&& !") || t.ends_with("|| !")
 }
 
 fn split_cjk_sentences(s: &str) -> Vec<String> {

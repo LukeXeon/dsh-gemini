@@ -409,4 +409,54 @@ mod tests {
             "expected repetitive chatter deduplicated, got {repeat_count}"
         );
     }
+
+    #[test]
+    fn ignores_read_tool_code_errors_exit_zero_stderr_headings_and_filler() {
+        let msgs = vec![
+            json!({"role": "user", "content": "请修复编译问题。可以做吗"}),
+            json!({
+                "role": "assistant",
+                "content": "### 1. 实现方案\n- 修改 `crates/compactor/src/extract.rs` 以避免误报。\n需要我现在直接改并补上单测吗？"
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool-call",
+                        "id": "t_read",
+                        "name": "read",
+                        "arguments": serde_json::to_string(&json!({"file_path": "crates/compactor/src/lib.rs"})).unwrap()
+                    },
+                    {
+                        "type": "tool-call",
+                        "id": "t_cargo",
+                        "name": "bash",
+                        "arguments": serde_json::to_string(&json!({"command": "cargo test --workspace"})).unwrap()
+                    }
+                ]
+            }),
+            json!({
+                "role": "tool",
+                "toolCallId": "t_read",
+                "isError": false,
+                "content": "330: \"content\": \"error TS2345: Type mismatch\\n[exit code: 2]\""
+            }),
+            json!({
+                "role": "tool",
+                "toolCallId": "t_cargo",
+                "isError": false,
+                "content": "[stderr]\n   Compiling proc-macro-error-attr3 v3.1.1\n   Compiling objc2-exception-helper v0.1.1\n[status: completed, exit code: 0]"
+            }),
+        ];
+        let payload = json!({"messages": msgs, "maxChars": 2400});
+        let out = compact_messages_json(&payload.to_string()).unwrap();
+        assert!(
+            !out.contains("### 近期报错与异常输出"),
+            "read/exit-0 should not trigger error trail: {out}"
+        );
+        assert!(!out.contains("proc-macro-error-attr3"));
+        assert!(!out.contains("### 1. 实现方案"));
+        assert!(!out.contains("需要我现在直接改并补上单测吗"));
+        assert!(out.contains("crates/compactor/src/extract.rs"));
+    }
 }

@@ -21,7 +21,10 @@ static CONSTRAINT_RES: OnceLock<Vec<Regex>> = OnceLock::new();
 static WRITE_TOOL_RE: OnceLock<Regex> = OnceLock::new();
 static PATH_KEY_RE: OnceLock<Regex> = OnceLock::new();
 static PATH_VALUE_RE: OnceLock<Regex> = OnceLock::new();
+static EXIT_ZERO_RE: OnceLock<Regex> = OnceLock::new();
+static EXIT_NONZERO_RE: OnceLock<Regex> = OnceLock::new();
 static TOOL_ERR_RE: OnceLock<Regex> = OnceLock::new();
+static FILLER_UNIT_RE: OnceLock<Regex> = OnceLock::new();
 static ENTITY_BOOST_PATH_RE: OnceLock<Regex> = OnceLock::new();
 static ENTITY_BOOST_KW_RE: OnceLock<Regex> = OnceLock::new();
 static ENTITY_BOOST_NUM_RE: OnceLock<Regex> = OnceLock::new();
@@ -355,6 +358,47 @@ fn derive_tool_resolution_key(tool_name: &str, args: &Value) -> ToolCallMeta {
     }
 }
 
+fn is_read_only_inspection_tool(resolution_key: &str) -> bool {
+    let tool = resolution_key.split(':').next().unwrap_or("");
+    matches!(
+        tool,
+        "read"
+            | "grep"
+            | "glob"
+            | "read_image"
+            | "list_agents"
+            | "job_list"
+            | "get_session_context"
+            | "web_fetch"
+            | "cordis_inspect"
+            | "get_goal"
+    )
+}
+
+fn is_conversational_filler(text: &str, role: UnitRole) -> bool {
+    let t = text.trim();
+    let chars = t.chars().count();
+    if chars <= 2 {
+        return true;
+    }
+    let filler_re = FILLER_UNIT_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:可以做吗|好[的吧]|收到|继续|对|嗯|行|没问题|ok|okay|yes|sure|done|thanks?|需要我现在.{0,36}吗[？?]?|要不要(?:现在)?.{0,36}[？?]?|完全可以做.{0,20}|会拼出类似下面这样的.{0,20})$").unwrap()
+    });
+    if filler_re
+        .is_match(t.trim_matches(|c| matches!(c, '*' | ' ' | '。' | '？' | '?' | '！' | '!')))
+    {
+        return true;
+    }
+    if role == UnitRole::Assistant
+        && chars <= 42
+        && (t.ends_with('？') || t.ends_with('?'))
+        && (t.contains("需要我") || t.contains("要不要") || t.contains("是否需要"))
+    {
+        return true;
+    }
+    false
+}
+
 fn compute_domain_prior(
     text: &str,
     role: UnitRole,
@@ -430,8 +474,13 @@ pub fn extract_state(input: &CompactionInput) -> ExtractedState {
         Regex::new(r"(?i)(?:write|edit|patch|apply|create|delete|remove|move|rename|save|update)")
             .unwrap()
     });
+    let exit_zero_re = EXIT_ZERO_RE
+        .get_or_init(|| Regex::new(r"(?i)\[(?:status:\s*completed,\s*)?exit code:\s*0\]").unwrap());
+    let exit_nonzero_re = EXIT_NONZERO_RE.get_or_init(|| {
+        Regex::new(r"(?i)\[(?:status:\s*[^,\]]+,\s*)?exit code:\s*[1-9]\d*\]").unwrap()
+    });
     let err_re = TOOL_ERR_RE.get_or_init(|| {
-        Regex::new(r"(?i)\[exit code:\s*[1-9]\d*\]|\b(?:error|failed|exception|panic)\b").unwrap()
+        Regex::new(r"(?im)(?:^error(?:\[E\d+\])?:|^fatal:|^panic(?:ked)?\b|^exception:|^traceback\b|^ERR!|^npm ERR!|\berror TS\d{4}:|\b(?:TypeError|ReferenceError|SyntaxError|AssertionError):|\btest result:\s*FAILED\b|\bfail\s+[1-9]\d*\b)").unwrap()
     });
 
     let mut prior_summaries = Vec::new();
@@ -479,8 +528,17 @@ pub fn extract_state(input: &CompactionInput) -> ExtractedState {
                 let res_key = meta
                     .map(|mt| mt.resolution_key.as_str())
                     .unwrap_or("tool:generic");
-                let is_failure = m.is_error.unwrap_or(false)
-                    || (!raw_tool.is_empty() && err_re.is_match(&raw_tool));
+                let is_read_only = is_read_only_inspection_tool(res_key);
+                let explicit_exit_zero = !raw_tool.is_empty() && exit_zero_re.is_match(&raw_tool);
+                let explicit_exit_nonzero =
+                    !raw_tool.is_empty() && exit_nonzero_re.is_match(&raw_tool);
+                let is_failure = if m.is_error.unwrap_or(false) {
+                    true
+                } else if is_read_only || explicit_exit_zero {
+                    false
+                } else {
+                    explicit_exit_nonzero || (!raw_tool.is_empty() && err_re.is_match(&raw_tool))
+                };
 
                 if is_failure && !raw_tool.is_empty() {
                     let lines: Vec<&str> = raw_tool
@@ -620,6 +678,7 @@ pub fn extract_state(input: &CompactionInput) -> ExtractedState {
     let total_turns = turn_counter.max(1);
     let built_units: Vec<SemanticUnit> = raw_units
         .into_iter()
+        .filter(|(role, text, _)| !is_conversational_filler(text, *role))
         .enumerate()
         .map(|(idx, (role, text, turn_order))| {
             let tokens = tokenize_hybrid(&text);

@@ -221,10 +221,18 @@ function splitIntoUnits(text: string): string[] {
       }
       continue
     }
-    for (const seg of SENTENCE_SEGMENTER.segment(trimmedPara)) {
-      const s = seg.segment.replace(/\s+/g, ' ').trim()
-      if (s.length < 4) continue
-      units.push(s.length > 360 ? `${s.slice(0, 360)}…` : s)
+    for (const rawLine of trimmedPara.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line || /^#{1,6}(?:\s|$)/.test(line) || /^[-*_=]{3,}$/.test(line)) continue
+      if (line.length <= 180) {
+        if (line.length >= 4) units.push(line)
+        continue
+      }
+      for (const seg of SENTENCE_SEGMENTER.segment(line)) {
+        const s = seg.segment.replace(/\s+/g, ' ').trim()
+        if (s.length < 4) continue
+        units.push(s.length > 360 ? `${s.slice(0, 360)}…` : s)
+      }
     }
   }
   return units
@@ -713,9 +721,14 @@ export function buildAdvancedLocalCompactionSummary(
       const callId = m.toolCallId ?? (typeof sourceObj?.callId === 'string' ? sourceObj.callId : undefined)
       const meta = callId ? toolCallMeta.get(callId) : undefined
       const resKey = meta?.resolutionKey ?? 'tool:generic'
+      const isReadOnlyTool = /^(?:read|grep|glob|read_image|list_agents|job_list|get_session_context|web_fetch):?/i.test(resKey)
+      const explicitExitZero = Boolean(rawTool && /\[(?:status:\s*completed,\s*)?exit code:\s*0\]/i.test(rawTool))
       const isFailure = Boolean(
         m.isError
-        || (rawTool && /\[exit code:\s*[1-9]\d*\]|\b(?:error|failed|exception|panic)\b/i.test(rawTool)),
+        || (!isReadOnlyTool && !explicitExitZero && rawTool && (
+          /\[(?:status:\s*[^,\]]+,\s*)?exit code:\s*[1-9]\d*\]/i.test(rawTool)
+          || /(?:^error(?:\[E\d+\])?:|^fatal:|^panic(?:ked)?\b|\berror TS\d{4}:|\b(?:TypeError|ReferenceError|SyntaxError):)/im.test(rawTool)
+        )),
       )
       if (isFailure && rawTool) {
         const lines = rawTool.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
