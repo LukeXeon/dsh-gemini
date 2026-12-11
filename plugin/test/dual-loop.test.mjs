@@ -637,3 +637,83 @@ test('L9: compaction idle watchdog times out stalled stream with TIMEOUT and sto
   assert.equal(finish.reason.failure.code, 'TIMEOUT')
   assert.equal(stoppedTurns.length, 1)
 })
+
+test('L10: context-injection stops Gemini BEFORE settling parked MCP tool calls and warns Gemini previous reply was discarded', async () => {
+  const events = []
+  const sentPrompts = []
+  let turnNum = 0
+
+  const daemon = {
+    async *sendTurnStream(payload, signal) {
+      turnNum++
+      sentPrompts.push(payload.text)
+      yield { type: 'submitted', chatId: 'chat_l10', turnId: payload.turnId }
+      yield { type: 'started', chatId: 'chat_l10', turnId: payload.turnId }
+      if (turnNum === 1) {
+        await new Promise((resolve) => {
+          if (signal?.aborted) return resolve()
+          signal?.addEventListener('abort', resolve, { once: true })
+        })
+        return
+      }
+      yield { type: 'done', chatId: 'chat_l10', turnId: payload.turnId, reason: 'completed', markdown: '完整方案已输出' }
+    },
+    async stopTurn() {
+      events.push('stopTurn:start')
+      await new Promise(r => setTimeout(r, 35))
+      events.push('stopTurn:done')
+      return { submitted: true, chatId: 'chat_l10' }
+    },
+    async stopChat() { return true },
+    async pressCard() { return true },
+  }
+
+  const registry = new TurnBridgeRegistry()
+  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+
+  const msg1 = { role: 'user', content: '分析 AsyncReply 并给出重构方案', source: { kind: 'user', rpcId: 'rpc-l10' } }
+  const step1Promise = drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Neon',
+    sessionId: 'sess_l10',
+    messages: [msg1],
+  })
+  await new Promise(r => setTimeout(r, 25))
+  const mcpPromise = registry.dispatchMcpToolCall('sess_l10', 'read', { file_path: 'runtime/core/ExecSessionRef.kt' })
+    .then((res) => {
+      events.push('mcp:resolved')
+      return res
+    })
+  const step1Chunks = await step1Promise
+  const toolBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+
+  const step2Messages = [
+    msg1,
+    { role: 'assistant', content: [toolBlock], source: { replayState: step1Chunks.at(-1).replayState } },
+    { role: 'tool', toolCallId: toolBlock.id, content: [{ type: 'text', text: 'data class ExecSessionRef(val binder: IBinder)' }], isError: false },
+    {
+      role: 'user',
+      content: '<system-reminder>\nAdditional instructions from: runtime/core/AGENTS.md\n</system-reminder>',
+      source: { kind: 'agent-instructions' },
+    },
+  ]
+  const step2Chunks = await drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Neon',
+    sessionId: 'sess_l10',
+    messages: step2Messages,
+  })
+
+  const mcpRes = await mcpPromise
+  assert.equal(mcpRes.isError, true)
+  assert.equal(mcpRes.nonErrorCancelReason, 'context-injection')
+  assert.deepEqual(
+    events,
+    ['stopTurn:start', 'stopTurn:done', 'mcp:resolved'],
+    'daemon.stopTurn must finish BEFORE the parked MCP tool call resolves so Gemini never generates a phantom reply',
+  )
+  assert.equal(sentPrompts.length, 2)
+  assert.match(sentPrompts[1], /<dsh-tool-results>/)
+  assert.match(sentPrompts[1], /均未展示给用户/, 'follow-up prompt must explicitly tell Gemini that any reply from the interrupted turn was discarded')
+  assert.equal(step2Chunks.at(-1).reason.kind, 'stop')
+})

@@ -177,6 +177,11 @@ pub(super) struct Watch {
     last_attention_preempt: Option<Instant>,
     /// Timestamp of the last stall diagnostic warning emitted for this watch.
     last_stall_warn: Option<Instant>,
+    /// Authoritative full Markdown harvested once via Gemini's response Copy button when a turn
+    /// finished as plain rich text (without a `~~~~dsh-md` envelope).
+    copied_markdown: Option<String>,
+    /// Ensures the Copy-button harvest runs at most once per watched turn.
+    copy_attempted: bool,
 }
 
 impl Watch {
@@ -193,6 +198,8 @@ impl Watch {
             ready_harvested: false,
             last_attention_preempt: None,
             last_stall_warn: None,
+            copied_markdown: None,
+            copy_attempted: false,
         }
     }
 

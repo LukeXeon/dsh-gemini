@@ -531,7 +531,7 @@ impl Worker {
                 break;
             }
         }
-        let (user_seen, row) = match user_idx {
+        let (user_seen, mut row) = match user_idx {
             Some(i) => (
                 true,
                 crate::gemini::ui::merge_assistant_rows(rows[i + 1..].iter().filter_map(
@@ -543,6 +543,34 @@ impl Worker {
             ),
             None => (false, None),
         };
+        if !running {
+            if let Some(ref mut r) = row {
+                if r.finished && !r.has_dsh_md_envelope {
+                    let (already_copied, copy_attempted) = self
+                        .watches
+                        .get(chat_id)
+                        .map(|w| (w.copied_markdown.clone(), w.copy_attempted))
+                        .unwrap_or((None, true));
+                    if let Some(md) = already_copied {
+                        r.markdown = Some(md);
+                        r.markdown_authoritative = true;
+                    } else if !copy_attempted {
+                        if let Some(copy_btn) = r.copy_btn.clone() {
+                            if let Some(wm) = self.watches.get_mut(chat_id) {
+                                wm.copy_attempted = true;
+                            }
+                            if let Some(copied) = self.d.copy_response_markdown(&copy_btn) {
+                                if let Some(wm) = self.watches.get_mut(chat_id) {
+                                    wm.copied_markdown = Some(copied.clone());
+                                }
+                                r.markdown = Some(copied);
+                                r.markdown_authoritative = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if user_seen {
             if let Some(wm) = self.watches.get_mut(chat_id) {
                 wm.last_stall_warn = None;

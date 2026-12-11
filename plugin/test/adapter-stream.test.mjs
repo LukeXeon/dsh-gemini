@@ -912,3 +912,66 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
     await new Promise(resolve => mockDaemon.close(resolve))
   }
 })
+
+test('authoritative done markdown atomically replaces streamed plain text via block-end without duplication', async () => {
+  const richMarkdown = '### 1. 先装入口\n\n- **dsh-market**（包名 `dshmarket`）：[Awesome DSH Plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)'
+  const mockDaemon = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/turns') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = ev => res.write(`data: ${JSON.stringify(ev)}\n\n`)
+      send({ type: 'started', chatId: 'chat_auth_md', turnId: 1 })
+      send({
+        type: 'observation',
+        chatId: 'chat_auth_md',
+        turnId: 1,
+        steps: [],
+        markdown: '1. 先装入口\ndsh-market（包名 dshmarket）：Awesome DSH Plugin',
+      })
+      send({
+        type: 'observation',
+        chatId: 'chat_auth_md',
+        turnId: 1,
+        steps: [],
+        markdown: richMarkdown,
+        authoritative: true,
+        finished: true,
+      })
+      send({
+        type: 'done',
+        chatId: 'chat_auth_md',
+        turnId: 1,
+        reason: 'completed',
+        markdown: richMarkdown,
+        authoritative: true,
+      })
+      res.end()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+
+  await new Promise(resolve => mockDaemon.listen(0, '127.0.0.1', resolve))
+  const port = mockDaemon.address().port
+
+  try {
+    const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
+    const adapter = new GeminiDesktopAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
+    const chunks = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_auth_md',
+      messages: [{ role: 'user', content: '推荐几个 DSH 插件' }],
+    })) {
+      chunks.push(ch)
+    }
+    const deltas = chunks.filter(c => c.type === 'text-delta').map(c => c.text)
+    assert.deepEqual(deltas, ['1. 先装入口\ndsh-market（包名 dshmarket）：Awesome DSH Plugin'])
+    const blockEnd = chunks.find(c => c.type === 'block-end' && c.block?.type === 'text')
+    assert.ok(blockEnd, 'expected text block-end chunk')
+    assert.equal(blockEnd.block.text, richMarkdown)
+  } finally {
+    await new Promise(resolve => mockDaemon.close(resolve))
+  }
+})

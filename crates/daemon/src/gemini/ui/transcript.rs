@@ -30,10 +30,17 @@ pub struct AssistantRow {
     pub heading: Option<String>,
     pub steps: Vec<String>,
     pub markdown: Option<String>,
+    /// True when at least one part of this row was unwrapped from an explicit `~~~~dsh-md`
+    /// (or ```` ```dsh-md ````) plain-text envelope, preserving full original Markdown.
+    pub has_dsh_md_envelope: bool,
+    /// True when `markdown` came from an authoritative full-Markdown source (e.g. Gemini's
+    /// native Copy response action) and should atomically replace streamed plain text.
+    pub markdown_authoritative: bool,
     pub finished: bool,
     pub card: Option<Card>,
     pub waiting_input: bool,
     pub stopped: bool,
+    pub copy_btn: Option<El>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +80,33 @@ fn is_action_bar(t: &Tree) -> bool {
     t.kids
         .iter()
         .any(|k| k.node.role == "AXButton" && k.node.id.starts_with("thumb-"))
+}
+
+fn find_action_bar_copy_button(sel: &Selectors, bar: &Tree) -> Option<El> {
+    bar.find(&|n| {
+        if n.role != "AXButton" && n.role != "AXMenuButton" {
+            return false;
+        }
+        if n.id.starts_with("thumb-")
+            || n.id.starts_with("regenerate")
+            || n.id.starts_with("more-actions")
+        {
+            return false;
+        }
+        let id_lower = n.id.to_ascii_lowercase();
+        if id_lower.contains("copy") {
+            return true;
+        }
+        let desc = n.desc.trim();
+        let title = n.title.trim();
+        let help = n.help.trim();
+        sel.response_copy_labels.iter().any(|l| {
+            (!desc.is_empty() && desc == l)
+                || (!title.is_empty() && title == l)
+                || (!help.is_empty() && help == l)
+        })
+    })
+    .map(|t| t.el.clone())
 }
 
 fn is_ax_internal_placeholder(value: &str) -> bool {
@@ -128,22 +162,100 @@ fn is_partial_opening_dsh_md_fence(line: &str) -> bool {
 /// envelope while preserving nested code fences verbatim and suppressing streaming tail flicker.
 /// Falls back transparently to returning `raw` unchanged when no `dsh-md` envelope is present.
 pub fn unwrap_dsh_markdown_envelope(raw: &str, finished: bool) -> String {
+    unwrap_dsh_markdown_envelope_checked(raw, finished).0
+}
+
+/// Strips Gemini.app's leaked internal grounding citation markers (`span_0`, `span_1`, ...)
+/// from plain AX rich-text nodes while leaving legitimate code identifiers untouched.
+pub fn strip_gemini_ax_span_markers(text: &str, finished: bool) -> String {
+    if !text.contains("span_") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut spans: Vec<(usize, usize, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i + 5 < bytes.len() {
+        if &bytes[i..i + 5] == b"span_" {
+            let prev_blocks_match = i > 0 && {
+                let prev = bytes[i - 1];
+                prev.is_ascii_alphabetic() || prev == b'_'
+            };
+            if !prev_blocks_match {
+                let mut j = i + 5;
+                while j < bytes.len() && bytes[j].is_ascii_digit() && j - (i + 5) < 5 {
+                    j += 1;
+                }
+                let digits_len = j - (i + 5);
+                let more_digits = j < bytes.len() && bytes[j].is_ascii_digit();
+                if digits_len > 0 && !more_digits {
+                    if let Ok(id) = text[i + 5..j].parse::<u32>() {
+                        spans.push((i, j, id));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+
+    let mut counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for &(_, _, id) in &spans {
+        *counts.entry(id).or_insert(0) += 1;
+    }
+    let has_any_paired = counts.values().any(|&c| c >= 2);
+
+    let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, &(start, end, id)) in spans.iter().enumerate() {
+        let paired = counts.get(&id).copied().unwrap_or(0) >= 2;
+        let chained = (idx > 0 && spans[idx - 1].1 == start)
+            || (idx + 1 < spans.len() && spans[idx + 1].0 == end);
+        let streaming_candidate = !finished
+            && (has_any_paired
+                || chained
+                || ((start == 0 || bytes[start - 1] == b'\n')
+                    && end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()));
+        if paired || streaming_candidate {
+            remove_ranges.push((start, end));
+        }
+    }
+    if remove_ranges.is_empty() {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in remove_ranges {
+        if start >= cursor {
+            out.push_str(&text[cursor..start]);
+            cursor = end;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+pub fn unwrap_dsh_markdown_envelope_checked(raw: &str, finished: bool) -> (String, bool) {
     let lines: Vec<&str> = raw.lines().collect();
     let Some(first_idx) = lines.iter().position(|l| !l.trim().is_empty()) else {
-        return raw.to_string();
+        return (raw.to_string(), false);
     };
     let is_streaming_first_line = !finished && first_idx + 1 == lines.len() && !raw.ends_with('\n');
     let Some((outer_ch, outer_len, info)) = parse_fence_line(lines[first_idx]) else {
         if is_streaming_first_line && is_partial_opening_dsh_md_fence(lines[first_idx]) {
-            return String::new();
+            return (String::new(), true);
         }
-        return raw.to_string();
+        return (raw.to_string(), false);
     };
     if !info.eq_ignore_ascii_case("dsh-md") {
         if is_streaming_first_line && is_partial_opening_dsh_md_fence(lines[first_idx]) {
-            return String::new();
+            return (String::new(), true);
         }
-        return raw.to_string();
+        return (raw.to_string(), false);
     }
 
     let body = &lines[first_idx + 1..];
@@ -181,7 +293,7 @@ pub fn unwrap_dsh_markdown_envelope(raw: &str, finished: bool) -> String {
     while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
     }
-    out.join("\n")
+    (out.join("\n"), true)
 }
 pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
     let buttons: Vec<CardButton> = group
@@ -243,7 +355,7 @@ pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
 
 fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
     let mut a = AssistantRow::default();
-    let mut md_parts: Vec<String> = Vec::new();
+    let mut md_parts: Vec<(String, bool)> = Vec::new();
     for k in kids {
         let n = &k.node;
         if n.role == "AXButton" && sel.collapsed_values.contains(&n.value) {
@@ -256,13 +368,14 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
         }
         // Answers that are mostly a code block are exposed as a button carrying the markdown.
         if n.role == "AXButton" && n.id.starts_with("code-widget") && !n.desc.is_empty() {
-            md_parts.push(n.desc.clone());
+            md_parts.push((n.desc.clone(), true));
             continue;
         }
         // The action bar (feedback buttons) only appears once the answer is complete. Tables and
         // code blocks inside the answer have their own copy buttons, so don't key on those.
         if n.desc.is_empty() && is_action_bar(k) {
             a.finished = true;
+            a.copy_btn = find_action_bar_copy_button(sel, k);
             continue;
         }
         if let Some(card) = parse_card(sel, k) {
@@ -279,19 +392,19 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
                 continue;
             }
             if !n.desc.is_empty() {
-                md_parts.push(n.desc.clone());
+                md_parts.push((n.desc.clone(), false));
             } else if !n.value.is_empty()
                 && !is_ax_internal_placeholder(&n.value)
                 && !sel.disclaimers.contains(&n.value)
             {
                 // Plain answer text without a markdown description.
-                md_parts.push(n.value.clone());
+                md_parts.push((n.value.clone(), false));
             }
             continue;
         }
         if n.role == "AXGroup" {
             if !n.desc.is_empty() && !sel.disclaimers.contains(&n.desc) {
-                md_parts.push(n.desc.clone());
+                md_parts.push((n.desc.clone(), false));
                 continue;
             }
             // Progress steps live in nested groups without descriptions.
@@ -310,9 +423,15 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
         let unwrapped: Vec<String> = md_parts
             .into_iter()
             .enumerate()
-            .filter_map(|(idx, part)| {
+            .filter_map(|(idx, (part, is_code_widget))| {
                 let part_finished = a.finished || idx + 1 < part_count;
-                let text = unwrap_dsh_markdown_envelope(&part, part_finished);
+                let (mut text, had_envelope) =
+                    unwrap_dsh_markdown_envelope_checked(&part, part_finished);
+                if had_envelope {
+                    a.has_dsh_md_envelope = true;
+                } else if !is_code_widget {
+                    text = strip_gemini_ax_span_markers(&text, part_finished);
+                }
                 if text.is_empty() {
                     None
                 } else {
@@ -357,11 +476,16 @@ pub fn merge_assistant_rows<'a>(
                 md_parts.push(md.as_str());
             }
         }
+        dst.has_dsh_md_envelope |= r.has_dsh_md_envelope;
+        dst.markdown_authoritative |= r.markdown_authoritative;
         dst.finished |= r.finished;
         dst.waiting_input |= r.waiting_input;
         dst.stopped |= r.stopped;
         if let Some(ref c) = r.card {
             dst.card = Some(c.clone());
+        }
+        if let Some(ref btn) = r.copy_btn {
+            dst.copy_btn = Some(btn.clone());
         }
     }
     if let Some(ref mut dst) = merged {

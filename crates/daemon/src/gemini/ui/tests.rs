@@ -649,3 +649,116 @@ fn usage_digit_extractors_handle_multi_number_and_hyphenated_strings() {
         "重置时间：12月15日 20:02"
     );
 }
+
+#[test]
+fn strip_gemini_ax_span_markers_cleans_search_spans_without_touching_identifiers() {
+    let leaked = concat!(
+        "1. 先装入口（方便后续找插件）\n",
+        "span_0span_1dsh-market（包名 dshmarket）：社区最常用的内置插件市场span_0span_1。\n",
+        "span_4billion-context（ranxianglei/billion-context）：社区下载榜第一span_4。",
+        "span_5它能对当前会话做上下文体检span_5。\n",
+        "span_21span_22装第三方插件前注意两点span_21span_22。"
+    );
+    assert_eq!(
+        transcript::strip_gemini_ax_span_markers(leaked, true),
+        concat!(
+            "1. 先装入口（方便后续找插件）\n",
+            "dsh-market（包名 dshmarket）：社区最常用的内置插件市场。\n",
+            "billion-context（ranxianglei/billion-context）：社区下载榜第一。",
+            "它能对当前会话做上下文体检。\n",
+            "装第三方插件前注意两点。"
+        )
+    );
+
+    // Streaming partial sentence with opening span_12 before closing span_12 arrives.
+    assert_eq!(
+        transcript::strip_gemini_ax_span_markers("span_12dsh-vision-router：内置免费识图", false),
+        "dsh-vision-router：内置免费识图"
+    );
+
+    // Legitimate identifiers containing `span_0` must NOT be stripped.
+    let code = "let my_span_0 = colspan_0 + my_span_0;";
+    assert_eq!(transcript::strip_gemini_ax_span_markers(code, true), code);
+}
+
+#[test]
+fn parse_assistant_cleans_plain_ax_spans_detects_copy_btn_and_preserves_dsh_md_code() {
+    let Some(sel) = sel_lang("zh_CN").or_else(|| sel_lang("en")) else {
+        return;
+    };
+    let el = El::app(std::process::id() as i32);
+    let mk_leaf = |role: &str, id: &str, value: &str, desc: &str| Tree {
+        node: Node {
+            role: role.into(),
+            id: id.into(),
+            value: value.into(),
+            desc: desc.into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![],
+    };
+    let mk_row = |kids: Vec<Tree>| Tree {
+        node: Node {
+            role: "AXRow".into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![Tree {
+            node: Node {
+                role: "AXCell".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![Tree {
+                node: Node {
+                    role: "AXGroup".into(),
+                    subrole: "AXHostingView".into(),
+                    ..Default::default()
+                },
+                el: el.clone(),
+                kids,
+            }],
+        }],
+    };
+
+    // Plain rich-text row with leaked span_0 markers + action bar with Copy response button.
+    let action_bar = Tree {
+        node: Node {
+            role: "AXGroup".into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![
+            mk_leaf("AXButton", "thumb-up-1", "", "Good response"),
+            mk_leaf("AXButton", "thumb-down-1", "", "Bad response"),
+            mk_leaf("AXButton", "", "", "Copy response"),
+        ],
+    };
+    let plain_rows = vec![mk_row(vec![
+        mk_leaf("AXStaticText", "", "", "span_0span_1你好世界span_0span_1。"),
+        action_bar,
+    ])];
+    let parsed = transcript::parse_rows(&sel, &plain_rows);
+    let Row::Assistant(ref a) = parsed[0] else {
+        panic!("expected Assistant row");
+    };
+    assert_eq!(a.markdown.as_deref(), Some("你好世界。"));
+    assert!(!a.has_dsh_md_envelope);
+    assert!(a.finished);
+    assert!(a.copy_btn.is_some());
+
+    // Explicit ~~~~dsh-md code widget sets has_dsh_md_envelope=true and preserves literal span_0.
+    let dsh_md_rows = vec![mk_row(vec![mk_leaf(
+        "AXButton",
+        "code-widget-1",
+        "",
+        "```dsh-md\n示例 `span_0` 和 `span_0`\n```",
+    )])];
+    let parsed_md = transcript::parse_rows(&sel, &dsh_md_rows);
+    let Row::Assistant(ref a_md) = parsed_md[0] else {
+        panic!("expected Assistant row");
+    };
+    assert!(a_md.has_dsh_md_envelope);
+    assert_eq!(a_md.markdown.as_deref(), Some("示例 `span_0` 和 `span_0`"));
+}

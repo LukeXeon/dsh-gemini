@@ -11,8 +11,79 @@ use objc2_foundation::{NSArray, NSData, NSString};
 use super::super::app;
 use super::super::ax::{El, Tree};
 use super::super::skylight;
-use super::super::ui::ids;
+use super::super::ui::{ids, strip_gemini_ax_span_markers, unwrap_dsh_markdown_envelope};
 use super::{image_uti, should_restore_clipboard, sleep_ms, wait_for, Driver};
+
+type PasteboardBackup = Vec<Vec<(String, Vec<u8>)>>;
+
+fn snapshot_pasteboard(pb: &NSPasteboard) -> PasteboardBackup {
+    pb.pasteboardItems()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.types()
+                        .iter()
+                        .filter_map(|ty| {
+                            let data = item.dataForType(&ty)?;
+                            Some((ty.to_string(), data.to_vec()))
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn restore_pasteboard(pb: &NSPasteboard, backup: PasteboardBackup) {
+    pb.clearContents();
+    if backup.is_empty() {
+        return;
+    }
+    let mut restored: Vec<objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+        Vec::with_capacity(backup.len());
+    for entries in backup {
+        if entries.is_empty() {
+            continue;
+        }
+        let item = NSPasteboardItem::new();
+        for (ty, bytes) in entries {
+            let ns_type = NSString::from_str(&ty);
+            let ns_data = NSData::with_bytes(&bytes);
+            let _ = item.setData_forType(&ns_data, &ns_type);
+        }
+        restored.push(ProtocolObject::from_retained(item));
+    }
+    if !restored.is_empty() {
+        let arr = NSArray::from_retained_slice(&restored);
+        let _ = pb.writeObjects(&arr);
+    }
+}
+
+fn find_copy_markdown_menu_item(tree: &Tree, labels: &[String]) -> Option<El> {
+    let mut found: Option<El> = None;
+    tree.walk(
+        &mut |t, _| {
+            if found.is_some() || t.node.role != "AXMenu" {
+                return;
+            }
+            for kid in &t.kids {
+                if kid.node.role == "AXMenuItem" && kid.node.enabled {
+                    let title = kid.node.title.trim();
+                    let desc = kid.node.desc.trim();
+                    if labels.iter().any(|l| {
+                        (!title.is_empty() && title == l) || (!desc.is_empty() && desc == l)
+                    }) {
+                        found = Some(kid.el.clone());
+                        return;
+                    }
+                }
+            }
+        },
+        0,
+    );
+    found
+}
 
 fn is_paste_menu_title(title: &str) -> bool {
     matches!(title.trim(), "Paste" | "粘贴" | "貼上")
@@ -286,23 +357,7 @@ impl Driver {
         let focus = app::FocusPreserver::capture_guarded();
         let pb = NSPasteboard::generalPasteboard();
         // Snapshot current pasteboard items so we can restore them afterwards if untouched by user.
-        let backup: Vec<Vec<(String, Vec<u8>)>> = pb
-            .pasteboardItems()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| {
-                        item.types()
-                            .iter()
-                            .filter_map(|ty| {
-                                let data = item.dataForType(&ty)?;
-                                Some((ty.to_string(), data.to_vec()))
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let backup = snapshot_pasteboard(&pb);
 
         let gpid = self.pid.or_else(app::pid);
         let main_win = self.main_window();
@@ -451,33 +506,112 @@ impl Driver {
             pb.changeCount(),
             expected_change_count,
         ) {
-            pb.clearContents();
-            if !backup.is_empty() {
-                let mut restored: Vec<
-                    objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>,
-                > = Vec::with_capacity(backup.len());
-                for entries in backup {
-                    if entries.is_empty() {
-                        continue;
-                    }
-                    let item = NSPasteboardItem::new();
-                    for (ty, bytes) in entries {
-                        let ns_type = NSString::from_str(&ty);
-                        let ns_data = NSData::with_bytes(&bytes);
-                        let _ = item.setData_forType(&ns_data, &ns_type);
-                    }
-                    restored.push(ProtocolObject::from_retained(item));
-                }
-                if !restored.is_empty() {
-                    let arr = NSArray::from_retained_slice(&restored);
-                    let _ = pb.writeObjects(&arr);
-                }
-            }
+            restore_pasteboard(&pb, backup);
         }
 
         if let Some(err) = paste_err {
             return Err(err);
         }
         Ok(pasted)
+    }
+
+    /// Silently triggers Gemini's response action-bar Copy button to harvest the original
+    /// lossless Markdown when a turn was rendered as rich text (without a `~~~~dsh-md` envelope),
+    /// restoring the user's previous clipboard contents immediately afterwards.
+    pub fn copy_response_markdown(&self, copy_btn: &El) -> Option<String> {
+        objc2::rc::autoreleasepool(|_| self.copy_response_markdown_inner(copy_btn))
+    }
+
+    fn copy_response_markdown_inner(&self, copy_btn: &El) -> Option<String> {
+        let focus = app::FocusPreserver::capture_guarded();
+        let pb = NSPasteboard::generalPasteboard();
+        let backup = snapshot_pasteboard(&pb);
+        let before_count = pb.changeCount();
+        let gpid = self.pid.or_else(app::pid);
+        let main_win = self.main_window();
+        let menu_guard = app::begin_menu_interaction();
+
+        let _ = copy_btn.press();
+        let mut changed = wait_for(
+            Duration::from_millis(240),
+            Duration::from_millis(25),
+            || {
+                let c = pb.changeCount();
+                (c != before_count).then_some(c)
+            },
+        );
+
+        // If pressing the Copy button opened a format menu (e.g. "Copy as Markdown" / "Copy"),
+        // select the Markdown option and dismiss the menu if nothing matched.
+        if changed.is_none() {
+            let labels: Vec<String> = self
+                .sel
+                .as_ref()
+                .map(|s| s.response_copy_markdown_labels.clone())
+                .unwrap_or_else(|| vec!["Copy as Markdown".into(), "Copy response".into()]);
+            let menu_item = wait_for(
+                Duration::from_millis(200),
+                Duration::from_millis(35),
+                || {
+                    if let Some(ref w) = main_win {
+                        let mut budget = 350;
+                        let tree = w.tree(12, &mut budget, &|n| {
+                            n.role == "AXRow"
+                                || n.role == "AXOutline"
+                                || n.role == "AXTable"
+                                || n.id == ids::SHARED_SIDEBAR_LIST
+                        });
+                        if let Some(item) = find_copy_markdown_menu_item(&tree, &labels) {
+                            return Some(item);
+                        }
+                    }
+                    if let Some(app_el) = self.app_el.as_ref() {
+                        for child in app_el.children() {
+                            if child.str_attr("AXRole").as_deref() == Some("AXMenu") {
+                                let mut budget = 80;
+                                let tree = child.tree(3, &mut budget, &|_| false);
+                                if let Some(item) = find_copy_markdown_menu_item(&tree, &labels) {
+                                    return Some(item);
+                                }
+                            }
+                        }
+                    }
+                    None
+                },
+            );
+            if let Some(item) = menu_item {
+                let _ = item.press();
+                changed = wait_for(
+                    Duration::from_millis(240),
+                    Duration::from_millis(25),
+                    || {
+                        let c = pb.changeCount();
+                        (c != before_count).then_some(c)
+                    },
+                );
+            } else if let Some(p) = gpid {
+                let _ = skylight::post_escape_to_pid(p);
+            }
+        }
+
+        let mut result: Option<String> = None;
+        if let Some(after_count) = changed {
+            let utf8_type = NSString::from_str("public.utf8-plain-text");
+            if let Some(ns_text) = pb.stringForType(&utf8_type) {
+                let raw = ns_text.to_string();
+                let unwrapped = unwrap_dsh_markdown_envelope(&raw, true);
+                let cleaned = strip_gemini_ax_span_markers(&unwrapped, true);
+                if !cleaned.trim().is_empty() {
+                    result = Some(cleaned);
+                }
+            }
+            if should_restore_clipboard(true, false, pb.changeCount(), after_count) {
+                restore_pasteboard(&pb, backup);
+            }
+        }
+
+        drop(menu_guard);
+        focus.restore_if_stolen();
+        result
     }
 }

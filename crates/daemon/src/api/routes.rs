@@ -282,6 +282,7 @@ fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStr
                         chat_id: req.chat_id.clone().unwrap_or_default(),
                         last_chat_title: None,
                         last_markdown: String::new(),
+                        last_markdown_authoritative: false,
                         last_obs_fingerprint: 0,
                         idle_since: None,
                         finished_since: None,
@@ -301,6 +302,7 @@ fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStr
             chat_title: old_active.last_chat_title,
             reason: "stopped".into(),
             markdown: old_active.last_markdown,
+            authoritative: old_active.last_markdown_authoritative,
         });
     }
     if let Some(message) = reject_msg {
@@ -397,15 +399,22 @@ fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStr
                     }
                     st_clone.mark_turn_finished(turn_id, true);
                     outcome.stopped = true;
-                    let (chat_title, markdown) = removed_active
-                        .map(|a| (a.last_chat_title, a.last_markdown))
-                        .unwrap_or((None, String::new()));
+                    let (chat_title, markdown, authoritative) = removed_active
+                        .map(|a| {
+                            (
+                                a.last_chat_title,
+                                a.last_markdown,
+                                a.last_markdown_authoritative,
+                            )
+                        })
+                        .unwrap_or((None, String::new(), false));
                     let _ = tx.send(StreamEvent::Done {
                         chat_id: outcome.chat_id.clone().unwrap_or_default(),
                         turn_id,
                         chat_title,
                         reason: "stopped".into(),
                         markdown,
+                        authoritative,
                     });
                     let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
                     return;
@@ -415,15 +424,22 @@ fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStr
                     let removed_active = st_clone.active_turns.lock().remove(&turn_id);
                     st_clone.mark_turn_finished(turn_id, true);
                     if !tx.is_closed() {
-                        let (chat_title, markdown) = removed_active
-                            .map(|a| (a.last_chat_title, a.last_markdown))
-                            .unwrap_or((None, String::new()));
+                        let (chat_title, markdown, authoritative) = removed_active
+                            .map(|a| {
+                                (
+                                    a.last_chat_title,
+                                    a.last_markdown,
+                                    a.last_markdown_authoritative,
+                                )
+                            })
+                            .unwrap_or((None, String::new(), false));
                         let _ = tx.send(StreamEvent::Done {
                             chat_id: outcome.chat_id.clone().unwrap_or_default(),
                             turn_id,
                             chat_title,
                             reason: "stopped".to_string(),
                             markdown,
+                            authoritative,
                         });
                     }
                     let _ = ctrl.settled_tx.send(Some(Ok(outcome)));

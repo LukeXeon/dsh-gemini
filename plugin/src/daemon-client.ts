@@ -129,12 +129,13 @@ export type DaemonStreamEvent =
     heading: string | null
     steps: string[]
     markdown: string
+    authoritative?: boolean
     finished: boolean
     waitingInput: boolean
     stopped: boolean
     card: ConfirmCardEvent | null
   }
-  | { type: 'done'; chatId: string; turnId: number; chatTitle?: string | null; reason: string; markdown: string }
+  | { type: 'done'; chatId: string; turnId: number; chatTitle?: string | null; reason: string; markdown: string; authoritative?: boolean }
   | { type: 'error'; message: string }
 
 function createAbortError(signal: AbortSignal): Error {

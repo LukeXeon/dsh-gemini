@@ -5,12 +5,30 @@ impl Driver {
         let _focus = app::FocusPreserver::capture_guarded();
         self.open_chat(chat_id)?;
         let pane = self.pane()?;
-        match pane.stop {
-            Some(b) => b
-                .press()
-                .map_err(|e| anyhow!("点击停止失败（AX 错误 {e}）")),
-            None => Ok(()),
+        let Some(stop_btn) = pane.stop else {
+            return Ok(());
+        };
+        stop_btn
+            .press()
+            .map_err(|e| anyhow!("点击停止失败（AX 错误 {e}）"))?;
+        if wait_for(
+            Duration::from_millis(500),
+            Duration::from_millis(75),
+            || self.pane().ok().filter(|p| p.stop.is_none()).map(|_| ()),
+        )
+        .is_some()
+        {
+            return Ok(());
         }
+        if let Ok(Some(retry_btn)) = self.pane().map(|p| p.stop) {
+            let _ = retry_btn.press();
+            let _ = wait_for(
+                Duration::from_millis(700),
+                Duration::from_millis(75),
+                || self.pane().ok().filter(|p| p.stop.is_none()).map(|_| ()),
+            );
+        }
+        Ok(())
     }
 
     /// Press a button on the confirmation card whose key matches `card_key` (or the only card).

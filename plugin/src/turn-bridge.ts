@@ -260,6 +260,8 @@ export class ActiveTurnController {
   private concurrencyLease: { release: () => void } | undefined
   private onDispose: (() => void) | undefined
   private warnedNonceMismatch = false
+  private readonly deferredToolCalls: PendingToolCall[] = []
+  private deferredCancelReason: NonErrorCancelReason | undefined
 
   readonly awaitingResults = new Map<string, PendingToolCall>()
   readonly pressedCards = new Set<string>()
@@ -635,9 +637,35 @@ export class ActiveTurnController {
     })
   }
 
-  private teardownLocalState(cancelReason?: NonErrorCancelReason): void {
+  private settlePendingToolCalls(cancelReason?: NonErrorCancelReason): void {
+    if (this.awaitingResults.size === 0 && this.deferredToolCalls.length === 0) return
+    const reason = cancelReason ?? this.deferredCancelReason
+    const cancelText = reason === 'user-steer'
+      ? 'Tool call cancelled because a new user message interrupted the turn'
+      : reason === 'context-injection'
+        ? 'Tool call cancelled because updated session context interrupted the turn'
+        : reason === 'compaction'
+          ? 'Tool call cancelled because context compaction interrupted the turn'
+          : 'Tool call cancelled because the DSH turn ended'
+    const cancelResult: McpToolResult = {
+      content: [{ type: 'text', text: cancelText }],
+      isError: true,
+      ...(reason ? { nonErrorCancelReason: reason } : {}),
+    }
+    for (const pending of this.awaitingResults.values()) {
+      pending.resolve(cancelResult)
+    }
+    this.awaitingResults.clear()
+    for (const call of this.deferredToolCalls) {
+      call.resolve(cancelResult)
+    }
+    this.deferredToolCalls.length = 0
+  }
+
+  private teardownLocalState(cancelReason?: NonErrorCancelReason, deferPendingToolCalls = false): void {
     if (this.disposed) return
     this.disposed = true
+    this.deferredCancelReason = cancelReason
     this.parked = false
     this.parkedAt = null
     this.unpark?.()
@@ -648,29 +676,16 @@ export class ActiveTurnController {
     this.onDispose = undefined
     disposeHook?.()
     this.sseAbort.abort()
-    const cancelText = cancelReason === 'user-steer'
-      ? 'Tool call cancelled because a new user message interrupted the turn'
-      : cancelReason === 'context-injection'
-        ? 'Tool call cancelled because updated session context interrupted the turn'
-        : cancelReason === 'compaction'
-          ? 'Tool call cancelled because context compaction interrupted the turn'
-          : 'Tool call cancelled because the DSH turn ended'
-    const cancelResult: McpToolResult = {
-      content: [{ type: 'text', text: cancelText }],
-      isError: true,
-      ...(cancelReason ? { nonErrorCancelReason: cancelReason } : {}),
-    }
-    for (const pending of this.awaitingResults.values()) {
-      pending.resolve(cancelResult)
-    }
-    this.awaitingResults.clear()
     for (const item of this.queue) {
       if (item.kind === 'tool-call') {
-        item.call.resolve(cancelResult)
+        this.deferredToolCalls.push(item.call)
       }
     }
     this.queue.length = 0
     this.queue.push({ kind: 'turn-teardown' })
+    if (!deferPendingToolCalls) {
+      this.settlePendingToolCalls(cancelReason)
+    }
     const w = this.waiter
     this.waiter = null
     w?.()
@@ -682,14 +697,15 @@ export class ActiveTurnController {
   /**
    * Disposes the turn and, when `abortGemini` is true, awaits daemon turn-stop settlement
    * (including active-pane Stop + first-message sidebar `chatId` harvest) BEFORE releasing
-   * the per-session mutex so a follow-up turn or archive cleanup never races an unsettled first message.
+   * in-flight MCP tool calls and the per-session mutex. Stopping Gemini first prevents Gemini
+   * Desktop from reacting to a cancelled MCP tool response with a phantom reply in the same chat.
    */
   async disposeAndSettle(
     abortGemini: boolean,
     releaseWindow = true,
     cancelReason?: NonErrorCancelReason,
   ): Promise<void> {
-    this.teardownLocalState(cancelReason)
+    this.teardownLocalState(cancelReason, abortGemini)
     const releaseLocks = () => {
       if (releaseWindow) {
         const lease = this.concurrencyLease
@@ -704,6 +720,7 @@ export class ActiveTurnController {
       if (this.settlePromise) {
         await this.settlePromise
       }
+      this.settlePendingToolCalls(cancelReason)
       releaseLocks()
       return
     }
@@ -728,6 +745,7 @@ export class ActiveTurnController {
     try {
       await this.settlePromise
     } finally {
+      this.settlePendingToolCalls(cancelReason)
       releaseLocks()
     }
   }

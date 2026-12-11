@@ -375,6 +375,8 @@ pub enum StreamEvent {
         heading: Option<String>,
         steps: Vec<String>,
         markdown: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        authoritative: bool,
         finished: bool,
         waiting_input: bool,
         stopped: bool,
@@ -387,6 +389,8 @@ pub enum StreamEvent {
         chat_title: Option<String>,
         reason: String,
         markdown: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        authoritative: bool,
     },
     Error {
         message: String,
@@ -455,6 +459,7 @@ mod tests {
             heading: None,
             steps: vec![],
             markdown: "hi".into(),
+            authoritative: false,
             finished: false,
             waiting_input: false,
             stopped: false,
@@ -476,6 +481,7 @@ mod tests {
             chat_title: None,
             reason: "completed".into(),
             markdown: "ok".into(),
+            authoritative: false,
         })
         .unwrap();
         assert_eq!(d["type"], "done");

@@ -36,6 +36,7 @@ export interface StructuredPromptParts {
   userTexts: readonly string[]
   hasImages: boolean
   hasTurnTrigger: boolean
+  interruptedPreviousTurn?: boolean
 }
 
 /**
@@ -89,13 +90,26 @@ export function formatStructuredPrompt(parts: StructuredPromptParts): string {
   if (parts.systemBlock?.trim()) sections.push(parts.systemBlock.trim())
   if (parts.historyBlock?.trim()) sections.push(parts.historyBlock.trim())
   if (parts.toolResultsBlock?.trim()) sections.push(parts.toolResultsBlock.trim())
-  if (parts.reminders.length > 0) {
-    sections.push(`<dsh-runtime-reminders>\n${parts.reminders.join('\n\n')}\n</dsh-runtime-reminders>`)
-  }
   const userBody = parts.userTexts.join('\n\n').trim()
+  const needInterruptReminder = Boolean(parts.interruptedPreviousTurn && !parts.toolResultsBlock?.trim())
+  const effectiveReminders = [...parts.reminders]
+  if (needInterruptReminder && (userBody || parts.hasImages)) {
+    effectiveReminders.push(
+      '注意：上一轮因新上下文或新指令插入已被 DSH 中断并丢弃，你在上一轮被打断前或打断期间生成的任何正文回复均未展示给用户；请勿假设用户已看过上一轮正文，如需向用户呈现结论、方案或答复，请在本轮完整输出。',
+    )
+  }
+  if (effectiveReminders.length > 0) {
+    sections.push(`<dsh-runtime-reminders>\n${effectiveReminders.join('\n\n')}\n</dsh-runtime-reminders>`)
+  }
   if (!userBody) {
     if (parts.hasImages) {
       sections.push('<dsh-user-message>\n请查看附带的图片并按要求处理。\n</dsh-user-message>')
+    } else if (needInterruptReminder) {
+      sections.push(
+        '<dsh-user-message kind="continue">\n'
+        + '上一轮因新上下文或新指令插入已被 DSH 中断并丢弃，你在上一轮生成的任何正文回复均未展示给用户。请结合最新上下文继续执行当前任务，并在需要向用户呈现结论、方案或答复时在本轮完整输出。\n'
+        + '</dsh-user-message>',
+      )
     } else {
       sections.push('<dsh-user-message kind="continue">\n继续执行当前任务。\n</dsh-user-message>')
     }

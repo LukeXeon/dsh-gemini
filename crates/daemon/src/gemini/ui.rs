@@ -105,6 +105,8 @@ pub struct Selectors {
     pub preview_attachment_labels: Vec<String>,
     pub remove_attachment_labels: Vec<String>,
     pub remove_attachment_format: Regex,
+    pub response_copy_labels: Vec<String>,
+    pub response_copy_markdown_labels: Vec<String>,
 }
 
 impl Selectors {
@@ -325,6 +327,44 @@ impl Selectors {
             ]),
             remove_attachment_format: s
                 .pattern("ATTACHMENT_STRIP_REMOVE_ATTACHMENT_FORMAT", "Remove %@"),
+            response_copy_labels: {
+                let mut v = all(&[
+                    ("RESPONSE_ACTIONS_COPY", "Copy response"),
+                    ("RESPONSE_ACTIONS_COPY_AS_MARKDOWN", "Copy as Markdown"),
+                    ("RESPONSE_ACTIONS_COPY_PLAIN", "Copy"),
+                ]);
+                for extra in [
+                    "Copy response",
+                    "Copy as Markdown",
+                    "Copy",
+                    "拷贝回复",
+                    "复制回复",
+                    "拷贝",
+                    "复制",
+                ] {
+                    v.push(extra.to_string());
+                }
+                v.sort();
+                v.dedup();
+                v
+            },
+            response_copy_markdown_labels: {
+                let mut v = all(&[
+                    ("RESPONSE_ACTIONS_COPY_AS_MARKDOWN", "Copy as Markdown"),
+                    ("RESPONSE_ACTIONS_COPY", "Copy response"),
+                ]);
+                for extra in [
+                    "Copy as Markdown",
+                    "拷贝为 Markdown",
+                    "复制为 Markdown",
+                    "Copy response",
+                ] {
+                    v.push(extra.to_string());
+                }
+                v.sort();
+                v.dedup();
+                v
+            },
             strings: s,
         }
     }

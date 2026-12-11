@@ -360,6 +360,7 @@ export class GeminiDesktopAdapter {
     let currentSystemHash = currentSysInfo.hash
     const turnToolsKey = sid ?? 'default'
     const hasExplicitTools = Array.isArray(options.tools)
+    let interruptedPreviousTurn = false
     const bindTurnTools = (targetTurn: ActiveTurnController) => {
       if (!hasExplicitTools) return
       const token = Symbol('turn-tools')
@@ -413,6 +414,7 @@ export class GeminiDesktopAdapter {
             await existing.disposeAndSettle(true, true)
           }
         } else {
+          interruptedPreviousTurn = true
           this.activeRegistry.markAborted?.(sid, stepInterruptReason)
           this.activeRegistry.deleteTurn?.(sid, existing)
           await existing.disposeAndSettle(true, true, stepInterruptReason)
@@ -461,6 +463,7 @@ export class GeminiDesktopAdapter {
           deliveredCount,
           attachments,
           prevSystemParagraphs,
+          interruptedPreviousTurn,
         )
         currentSystemHash = built.systemHash
         reusedChatId = built.chatId
@@ -788,60 +791,51 @@ export class GeminiDesktopAdapter {
             }
           }
 
-          const { delta: textDelta, nextBaseline } = computeMarkdownDelta(
-            turn.emittedText,
-            ev.markdown,
-            allowPostToolReplacement,
-          )
-          turn.emittedText = nextBaseline
-          if (textDelta) {
-            allowPostToolReplacement = false
-            stepText += textDelta
-            stepEmittedText += textDelta
-            if (reasoningBlockIndex !== null && !reasoningClosed) {
-              reasoningClosed = true
-              yield {
-                type: 'block-end',
-                index: reasoningBlockIndex,
-                block: { type: 'reasoning', text: stepReasoning },
+          if (!(ev.authoritative && textBlockIndex !== null)) {
+            const { delta, nextBaseline } = computeMarkdownDelta(turn.emittedText, ev.markdown, allowPostToolReplacement)
+            turn.emittedText = nextBaseline
+            if (delta) {
+              allowPostToolReplacement = false
+              stepText += delta
+              stepEmittedText += delta
+              if (reasoningBlockIndex !== null && !reasoningClosed) {
+                reasoningClosed = true
+                yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepReasoning } }
               }
+              if (textBlockIndex === null) {
+                textBlockIndex = nextBlockIndex++
+                yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
+              }
+              yield { type: 'text-delta', index: textBlockIndex, text: delta }
             }
-            if (textBlockIndex === null) {
-              textBlockIndex = nextBlockIndex++
-              yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
-            }
-            yield { type: 'text-delta', index: textBlockIndex, text: textDelta }
           }
           continue
         }
         if (ev.type === 'done') {
           turn.activeChatId = ev.chatId
-          if (ev.chatTitle) {
-            this.titleTracker.recordNativeTitle(sid, ev.chatTitle, options.model)
-          }
-          const { delta: finalDelta, nextBaseline } = computeMarkdownDelta(
-            turn.emittedText,
-            ev.markdown,
-            allowPostToolReplacement,
-          )
-          turn.emittedText = nextBaseline
-          if (finalDelta) {
+          if (ev.chatTitle) this.titleTracker.recordNativeTitle(sid, ev.chatTitle, options.model)
+          if (ev.authoritative && ev.markdown.trim() && textBlockIndex !== null) {
             allowPostToolReplacement = false
-            stepText += finalDelta
-            stepEmittedText += finalDelta
-            if (reasoningBlockIndex !== null && !reasoningClosed) {
-              reasoningClosed = true
-              yield {
-                type: 'block-end',
-                index: reasoningBlockIndex,
-                block: { type: 'reasoning', text: stepReasoning },
+            stepText = ev.markdown
+            stepEmittedText = ev.markdown
+            turn.emittedText = ev.markdown
+          } else {
+            const { delta, nextBaseline } = computeMarkdownDelta(turn.emittedText, ev.markdown, allowPostToolReplacement)
+            turn.emittedText = nextBaseline
+            if (delta) {
+              allowPostToolReplacement = false
+              stepText += delta
+              stepEmittedText += delta
+              if (reasoningBlockIndex !== null && !reasoningClosed) {
+                reasoningClosed = true
+                yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepReasoning } }
               }
+              if (textBlockIndex === null) {
+                textBlockIndex = nextBlockIndex++
+                yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
+              }
+              yield { type: 'text-delta', index: textBlockIndex, text: delta }
             }
-            if (textBlockIndex === null) {
-              textBlockIndex = nextBlockIndex++
-              yield { type: 'block-start', index: textBlockIndex, blockType: 'text' }
-            }
-            yield { type: 'text-delta', index: textBlockIndex, text: finalDelta }
           }
           if (ev.reason === 'stopped') {
             finishedReason = 'aborted'

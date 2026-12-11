@@ -812,7 +812,8 @@ function formatUnsyncedToolResults(
   return {
     prefix:
       `<dsh-tool-results>\n`
-      + `以下是上一轮被新输入打断前已在 DSH 执行完毕的工具结果（请直接基于这些结果继续，无需重复执行已生效的修改或命令）：\n`
+      + `以下是上一轮被新输入打断前已在 DSH 执行完毕的工具结果（请直接基于这些结果继续，无需重复执行已生效的修改或命令）。\n`
+      + `注意：上一轮已被 DSH 中断并丢弃，你在上一轮被打断前或打断期间生成的任何正文回复均未展示给用户；请勿假设用户已看过上一轮正文，如需向用户呈现结论、方案或答复，请在本轮完整输出：\n`
       + `${rendered.join('\n\n')}\n`
       + `</dsh-tool-results>\n\n`,
     toolImageRefs: extractImageRefs(toolMessages),
@@ -863,6 +864,7 @@ export function buildDeltaPrompt(
   deliveredCount = 0,
   attachments?: AttachmentStoreLike,
   prevSystemParagraphs?: ReadonlySet<string>,
+  interruptedPreviousTurn = false,
 ): { text: string; imageRefs: ImageAttachmentRef[]; chatId?: string; systemHash: string; turnNonce: string } {
   const messages = options.messages
   const sysInfo = extractSystemAndDeveloperInstructions(options)
@@ -974,6 +976,7 @@ export function buildDeltaPrompt(
     userTexts,
     hasImages: imageRefs.length > 0,
     hasTurnTrigger: activeUsers.some(isTurnTriggerUserPrompt),
+    interruptedPreviousTurn,
   })
 
   return {

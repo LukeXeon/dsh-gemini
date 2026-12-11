@@ -336,26 +336,35 @@ async fn stop_turn_settles_first_message_blind_spot_and_pre_send_cancellation() 
     let _ = worker_thread.join();
 }
 
+fn test_active_turn(
+    tx: mpsc::UnboundedSender<StreamEvent>,
+    chat_id: &str,
+    user_seen: bool,
+) -> ActiveTurn {
+    ActiveTurn {
+        tx,
+        chat_id: chat_id.into(),
+        last_chat_title: None,
+        last_markdown: String::new(),
+        last_markdown_authoritative: false,
+        last_obs_fingerprint: 0,
+        idle_since: None,
+        finished_since: None,
+        user_seen,
+        started_at: Instant::now(),
+    }
+}
+
 #[test]
 fn quota_banner_without_answer_fails_turn_but_answered_turn_completes() {
     let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
     let state = AppState::new(gemini);
     let observe = |turn_id: i64, quota_exhausted: bool, markdown: Option<&str>| {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        state.active_turns.lock().insert(
-            turn_id,
-            ActiveTurn {
-                tx,
-                chat_id: "c_1".into(),
-                last_chat_title: None,
-                last_markdown: String::new(),
-                last_obs_fingerprint: 0,
-                idle_since: None,
-                finished_since: None,
-                user_seen: true,
-                started_at: Instant::now(),
-            },
-        );
+        state
+            .active_turns
+            .lock()
+            .insert(turn_id, test_active_turn(tx, "c_1", true));
         let row = markdown.map(|md| {
             Box::new(crate::gemini::ui::AssistantRow {
                 markdown: Some(md.into()),
@@ -422,6 +431,7 @@ fn quota_banner_without_answer_fails_turn_but_answered_turn_completes() {
             chat_id: "c_1".into(),
             last_chat_title: None,
             last_markdown: String::new(),
+            last_markdown_authoritative: false,
             last_obs_fingerprint: 0,
             idle_since: None,
             finished_since: None,
@@ -469,20 +479,10 @@ fn finished_stabilization_window_captures_late_markdown_tail() {
     let (gemini, _rx) = GeminiHandle::with_receiver_for_test();
     let state = AppState::new(gemini);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    state.active_turns.lock().insert(
-        77,
-        ActiveTurn {
-            tx,
-            chat_id: "c_stab".into(),
-            last_chat_title: None,
-            last_markdown: String::new(),
-            last_obs_fingerprint: 0,
-            idle_since: None,
-            finished_since: None,
-            user_seen: true,
-            started_at: Instant::now(),
-        },
-    );
+    state
+        .active_turns
+        .lock()
+        .insert(77, test_active_turn(tx, "c_stab", true));
     let send_obs = |md: &str, running: bool, finished: bool| {
         state.on_driver_event(DriverEvent::Observation {
             chat_id: "c_stab".into(),
@@ -550,20 +550,10 @@ async fn duplicate_turn_id_and_concurrency_cap_are_rejected() {
 
     // Pre-populate active turn 500 to test duplicate turn_id rejection.
     let (tx_existing, _rx_existing) = mpsc::unbounded_channel();
-    state.active_turns.lock().insert(
-        500,
-        ActiveTurn {
-            tx: tx_existing,
-            chat_id: "c_existing".into(),
-            last_chat_title: None,
-            last_markdown: String::new(),
-            last_obs_fingerprint: 0,
-            idle_since: None,
-            finished_since: None,
-            user_seen: false,
-            started_at: Instant::now(),
-        },
-    );
+    state
+        .active_turns
+        .lock()
+        .insert(500, test_active_turn(tx_existing, "c_existing", false));
 
     let mut dup_stream = client
         .open_stream(
@@ -582,17 +572,7 @@ async fn duplicate_turn_id_and_concurrency_cap_are_rejected() {
         let (tx, _rx) = mpsc::unbounded_channel();
         state.active_turns.lock().insert(
             600 + i as i64,
-            ActiveTurn {
-                tx,
-                chat_id: format!("c_{i}"),
-                last_chat_title: None,
-                last_markdown: String::new(),
-                last_obs_fingerprint: 0,
-                idle_since: None,
-                finished_since: None,
-                user_seen: false,
-                started_at: Instant::now(),
-            },
+            test_active_turn(tx, &format!("c_{i}"), false),
         );
     }
     let mut cap_stream = client
@@ -716,6 +696,7 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
             chat_id: "c_del".into(),
             last_chat_title: None,
             last_markdown: "partial".into(),
+            last_markdown_authoritative: false,
             last_obs_fingerprint: 0,
             idle_since: None,
             finished_since: None,
@@ -739,6 +720,7 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
             chat_id: "c_fp".into(),
             last_chat_title: None,
             last_markdown: "过渡文本".into(),
+            last_markdown_authoritative: false,
             last_obs_fingerprint: compute_obs_fingerprint(
                 "过渡文本",
                 None,
@@ -854,6 +836,7 @@ async fn blank_chat_id_cannot_bypass_concurrency_cap_and_max_turn_id_does_not_wr
                 chat_id: String::new(),
                 last_chat_title: None,
                 last_markdown: String::new(),
+                last_markdown_authoritative: false,
                 last_obs_fingerprint: 0,
                 idle_since: None,
                 finished_since: None,

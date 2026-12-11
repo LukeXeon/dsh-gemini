@@ -37,6 +37,7 @@ pub(super) struct ActiveTurn {
     pub(super) chat_id: String,
     pub(super) last_chat_title: Option<String>,
     pub(super) last_markdown: String,
+    pub(super) last_markdown_authoritative: bool,
     pub(super) last_obs_fingerprint: u64,
     pub(super) idle_since: Option<Instant>,
     pub(super) finished_since: Option<Instant>,
@@ -377,6 +378,7 @@ impl AppState {
                         chat_title: a.last_chat_title,
                         reason: "stopped".into(),
                         markdown: a.last_markdown,
+                        authoritative: a.last_markdown_authoritative,
                     });
                 }
             }
@@ -406,6 +408,7 @@ impl AppState {
                         chat_title: a.last_chat_title,
                         reason: "stopped".into(),
                         markdown: a.last_markdown,
+                        authoritative: a.last_markdown_authoritative,
                     });
                 }
             }
@@ -472,6 +475,7 @@ impl AppState {
                         chat_title: a.last_chat_title,
                         reason: "stopped".into(),
                         markdown: a.last_markdown,
+                        authoritative: a.last_markdown_authoritative,
                     });
                     self.mark_turn_finished(turn_id, true);
                     self.gemini.unwatch(cid, Some(turn_id));
@@ -615,6 +619,7 @@ impl AppState {
                         chat_title: active.last_chat_title,
                         reason: "stopped".into(),
                         markdown: active.last_markdown,
+                        authoritative: active.last_markdown_authoritative,
                     });
                 }
             }
@@ -679,6 +684,7 @@ impl AppState {
                             let md_changed = !md.is_empty() && md != active.last_markdown;
                             if !md.is_empty() {
                                 active.last_markdown = md.clone();
+                                active.last_markdown_authoritative = r.markdown_authoritative;
                             }
                             let fp = compute_obs_fingerprint(
                                 &md,
@@ -719,6 +725,7 @@ impl AppState {
                                     heading: r.heading,
                                     steps: r.steps,
                                     markdown: md,
+                                    authoritative: r.markdown_authoritative,
                                     finished: r.finished,
                                     waiting_input,
                                     stopped: r.stopped,
@@ -734,6 +741,7 @@ impl AppState {
                                     chat_title: active.last_chat_title.clone(),
                                     reason: "stopped".into(),
                                     markdown: active.last_markdown.clone(),
+                                    authoritative: active.last_markdown_authoritative,
                                 });
                                 done_chat = Some(chat_id.clone());
                                 done_was_stopped = true;
@@ -756,6 +764,7 @@ impl AppState {
                                                 chat_title: active.last_chat_title.clone(),
                                                 reason: "completed".into(),
                                                 markdown: active.last_markdown.clone(),
+                                                authoritative: active.last_markdown_authoritative,
                                             });
                                         }
                                         done_chat = Some(chat_id.clone());
@@ -792,6 +801,7 @@ impl AppState {
                                             chat_title: active.last_chat_title.clone(),
                                             reason: "completed".into(),
                                             markdown: active.last_markdown.clone(),
+                                            authoritative: active.last_markdown_authoritative,
                                         });
                                     }
                                     done_chat = Some(chat_id.clone());
@@ -828,6 +838,7 @@ impl AppState {
                                         chat_title: active.last_chat_title.clone(),
                                         reason: "completed".into(),
                                         markdown: active.last_markdown.clone(),
+                                        authoritative: active.last_markdown_authoritative,
                                     });
                                 }
                                 done_chat = Some(chat_id.clone());
