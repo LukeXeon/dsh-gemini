@@ -54,7 +54,7 @@ import {
   deriveFallbackSessionTitle,
   extractCleanGeminiSidebarTitle,
   extractSystemAndDeveloperInstructions,
-  hasStepInterruptingInput,
+  classifyStepInterruptingInput,
   isGeminiReplayState,
   isMissingChatError,
   isOwnMcpConfirmationCard,
@@ -381,13 +381,14 @@ export class GeminiDesktopAdapter {
             `dsh-gemini model changed mid-turn (${existing.requestedModel} -> ${options.model}); switching Gemini turn`,
           )
         }
+        const stepInterruptReason = classifyStepInterruptingInput(
+          existingSync?.systemHash,
+          currentSysInfo.hash,
+          options.messages,
+        )
         const mustInterruptExisting = modelChanged
           || !existing.hasAwaitingResults()
-          || hasStepInterruptingInput(
-            existingSync?.systemHash,
-            currentSysInfo.hash,
-            options.messages,
-          )
+          || stepInterruptReason !== undefined
         if (!mustInterruptExisting) {
           existing.resumeStep()
           const delivered = await existing.deliverToolResults(
@@ -415,9 +416,9 @@ export class GeminiDesktopAdapter {
             await existing.disposeAndSettle(true, true)
           }
         } else {
-          this.activeRegistry.markAborted?.(sid)
+          this.activeRegistry.markAborted?.(sid, stepInterruptReason)
           this.activeRegistry.deleteTurn?.(sid, existing)
-          await existing.disposeAndSettle(true, true)
+          await existing.disposeAndSettle(true, true, stepInterruptReason)
         }
       }
     }

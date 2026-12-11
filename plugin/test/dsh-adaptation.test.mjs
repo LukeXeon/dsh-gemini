@@ -8,6 +8,8 @@ import { apply } from '../dist/index.js'
 import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
 import {
   appendNewInput,
+  classifyMidTurnInterruptingUserMessage,
+  classifyStepInterruptingInput,
   convertToolContentToMcpBlocks,
   hasMidTurnInterruptingUserMessage,
   hasStepInterruptingInput,
@@ -595,4 +597,30 @@ test('hasStepInterruptingInput interrupts on mid-turn user steers & context inje
     ...base,
     { role: 'user', content: 'custom injected context', source: { kind: 'context-injection' } },
   ]), true)
+
+  // Exact classification distinguishes user-steer from context-injection
+  assert.equal(classifyMidTurnInterruptingUserMessage(base), undefined)
+  assert.equal(classifyMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: '做完push reload', source: { kind: 'user', rpcId: 'r2' } },
+  ]), 'user-steer')
+  assert.equal(classifyMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: 'steer without source' },
+  ]), 'user-steer')
+  assert.equal(classifyMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: '<system-reminder>\nCurrent approval policy: never ask.\n</system-reminder>', source: { kind: 'runtime-context' } },
+  ]), 'context-injection')
+  assert.equal(classifyMidTurnInterruptingUserMessage([
+    ...base,
+    { role: 'user', content: 'The user changed the approval policy to never ask.', source: { kind: 'user-approval' } },
+  ]), 'context-injection')
+  assert.equal(classifyStepInterruptingInput('hash-a', 'hash-b', base), 'context-injection')
+  // When both context injection and human steer arrive together, user-steer takes precedence.
+  assert.equal(classifyStepInterruptingInput('hash-a', 'hash-b', [
+    ...base,
+    { role: 'user', content: '<system-reminder>\nInstructions from AGENTS.md\n</system-reminder>', source: { kind: 'agent-instructions' } },
+    { role: 'user', content: '先停一下改这个', source: { kind: 'user', rpcId: 'r3' } },
+  ]), 'user-steer')
 })

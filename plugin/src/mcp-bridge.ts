@@ -19,6 +19,14 @@ export type McpToolContentBlock =
   | { type: 'text'; text: string }
   | { type: 'image'; data: string; mimeType: string }
 
+export type McpInterruptReason = 'user-steer' | 'context-injection'
+
+export interface McpExecuteToolResult {
+  content: McpToolContentBlock[]
+  isError?: boolean
+  nonErrorCancelReason?: McpInterruptReason
+}
+
 export interface McpBridgeHooks {
   listTools: () => McpToolSchema[]
   executeTool: (
@@ -27,7 +35,7 @@ export interface McpBridgeHooks {
     args: Record<string, unknown>,
     signal?: AbortSignal,
     turnNonce?: string,
-  ) => Promise<{ content: McpToolContentBlock[]; isError?: boolean }>
+  ) => Promise<McpExecuteToolResult>
   getSessionContext?: (sessionId: string | undefined) => string | undefined
 }
 
@@ -50,6 +58,7 @@ export interface McpToolCallRecord {
   ok: boolean
   durationMs: number
   error?: string
+  interruptReason?: McpInterruptReason
   timestamp: number
 }
 
@@ -451,14 +460,16 @@ export class McpBridgeServer {
         ? AbortSignal.any([requestSignal, extra.signal])
         : requestSignal
       this._inFlightCalls++
-      let res: { content: McpToolContentBlock[]; isError?: boolean }
+      let res: McpExecuteToolResult
       try {
         res = await this.hooks.executeTool(sid, name, rawArgs, signal, turnNonce)
       } finally {
         this._inFlightCalls = Math.max(0, this._inFlightCalls - 1)
       }
       const durationMs = Date.now() - started
-      const ok = !res.isError
+      const interruptReason = res.nonErrorCancelReason
+      const isExpectedInterrupt = interruptReason === 'user-steer' || interruptReason === 'context-injection'
+      const ok = !res.isError || isExpectedInterrupt
       if (!ok) this._failedCalls++
       const errText = !ok
         ? res.content.map(c => (c.type === 'text' ? c.text : `[image:${c.mimeType}]`)).join(' ').slice(0, 120)
@@ -469,12 +480,16 @@ export class McpBridgeServer {
         ok,
         durationMs,
         ...(errText ? { error: errText } : {}),
+        ...(interruptReason ? { interruptReason } : {}),
         timestamp: Date.now(),
       })
       if (name === 'job_output') {
         res = this.annotateRepeatedJobPoll(sid, rawArgs, res)
       }
-      return res
+      return {
+        content: res.content,
+        ...(res.isError !== undefined ? { isError: res.isError } : {}),
+      }
     })
 
     return mcp

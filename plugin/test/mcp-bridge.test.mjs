@@ -669,3 +669,84 @@ test('tools/change broadcasts MCP notifications/tools/list_changed over GET /mcp
     for (const c of cleanups) c()
   }
 })
+
+test('McpBridgeServer does not count user-steer or context-injection cancellations as failed calls', async () => {
+  let mode = 'user-steer'
+  const bridge = new McpBridgeServer('interrupt-test-token', {
+    listTools: () => [
+      { name: 'read', description: 'Read file', inputSchema: { type: 'object', properties: {} } },
+    ],
+    executeTool: async () => {
+      if (mode === 'user-steer') {
+        return {
+          content: [{ type: 'text', text: 'Tool call cancelled because a new user message interrupted the turn' }],
+          isError: true,
+          nonErrorCancelReason: 'user-steer',
+        }
+      }
+      if (mode === 'context-injection') {
+        return {
+          content: [{ type: 'text', text: 'Tool call cancelled because updated session context interrupted the turn' }],
+          isError: true,
+          nonErrorCancelReason: 'context-injection',
+        }
+      }
+      return {
+        content: [{ type: 'text', text: 'Tool failed genuinely' }],
+        isError: true,
+      }
+    },
+  }, 0)
+  await bridge.start()
+  try {
+    const callTool = async (id) => {
+      const res = await fetch(bridge.serverUrl, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer interrupt-test-token',
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name: 'read', arguments: {} },
+        }),
+      })
+      return await res.json()
+    }
+
+    mode = 'user-steer'
+    const steerJson = await callTool(1)
+    assert.equal(steerJson.result.isError, true, 'wire MCP response keeps isError=true')
+    assert.equal(steerJson.result.nonErrorCancelReason, undefined, 'internal hint is stripped from wire response')
+
+    mode = 'context-injection'
+    const ctxJson = await callTool(2)
+    assert.equal(ctxJson.result.isError, true, 'wire MCP response keeps isError=true')
+    assert.equal(ctxJson.result.nonErrorCancelReason, undefined, 'internal hint is stripped from wire response')
+
+    let stats = bridge.getStats()
+    assert.equal(stats.totalCalls, 2)
+    assert.equal(stats.failedCalls, 0, 'steer and context-injection cancellations must not increment failedCalls')
+    assert.equal(stats.minuteBuckets[0].failed, 0)
+    assert.equal(stats.minuteBuckets[0].ok, 2)
+    assert.equal(stats.toolMetrics[0].failed, 0)
+    assert.equal(stats.recentCalls[0].ok, true)
+    assert.equal(stats.recentCalls[0].interruptReason, 'context-injection')
+    assert.equal(stats.recentCalls[1].ok, true)
+    assert.equal(stats.recentCalls[1].interruptReason, 'user-steer')
+
+    mode = 'real-error'
+    const errJson = await callTool(3)
+    assert.equal(errJson.result.isError, true)
+    stats = bridge.getStats()
+    assert.equal(stats.totalCalls, 3)
+    assert.equal(stats.failedCalls, 1, 'genuine tool errors still increment failedCalls')
+    assert.equal(stats.recentCalls[0].ok, false)
+    assert.equal(stats.recentCalls[0].interruptReason, undefined)
+  } finally {
+    await bridge.stop()
+  }
+})

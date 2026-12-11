@@ -219,6 +219,10 @@
   color: var(--dsw-alias-state-error-primary);
 }
 
+.mon-trace-status.is-interrupted {
+  color: var(--dsw-alias-label-secondary);
+}
+
 .mon-trace-dot {
   width: 6px;
   height: 6px;

@@ -918,6 +918,8 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
     })
     const cancelledMcp2Json = await mcpCall2Promise
     assert.equal(cancelledMcp2Json.result.isError, true, 'parked MCP call is cleanly settled when human steer interrupts')
+    assert.equal(cancelledMcp2Json.result.nonErrorCancelReason, undefined)
+    assert.match(cancelledMcp2Json.result.content[0].text, /new user message interrupted/i)
     for (let i = 0; i < 40 && turnPayloads.length < 2; i++) await new Promise(r => setTimeout(r, 15))
     assert.equal(stopCalls.length, 1, 'parked Gemini turn must be stopped on direct user steer')
     assert.equal(turnPayloads.length, 2)
@@ -959,6 +961,8 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
     })
     const cancelledMcp3Json = await mcpCall3Promise
     assert.equal(cancelledMcp3Json.result.isError, true, 'parked MCP call is cleanly settled when systemHash changes')
+    assert.equal(cancelledMcp3Json.result.nonErrorCancelReason, undefined)
+    assert.match(cancelledMcp3Json.result.content[0].text, /updated session context interrupted/i)
     assert.equal(stopCalls.length, 2, 'parked Gemini turn must be stopped when system prompt mode changes')
     assert.equal(turnPayloads.length, 3)
     assert.equal(turnPayloads[2].chatId, 'chat_steer_live')

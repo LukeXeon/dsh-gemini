@@ -561,10 +561,17 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         }
 
         if (sid && turnBridge.wasRecentlyAborted(sid)) {
+          const cancelReason = turnBridge.getRecentAbortReason(sid)
           setTimeout(pushTelemetry, 0)
+          const text = cancelReason === 'user-steer'
+            ? 'Tool call cancelled because a new user message interrupted the turn'
+            : cancelReason === 'context-injection'
+              ? 'Tool call cancelled because updated session context interrupted the turn'
+              : 'Tool call cancelled because the DSH turn was already stopped'
           return {
-            content: [{ type: 'text', text: 'Tool call cancelled because the DSH turn was already stopped' }],
+            content: [{ type: 'text', text }],
             isError: true,
+            ...(cancelReason ? { nonErrorCancelReason: cancelReason } : {}),
           }
         }
 

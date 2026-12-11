@@ -69,9 +69,17 @@ export class TurnConcurrencyGate {
   }
 }
 
+export type NonErrorCancelReason = 'user-steer' | 'context-injection'
+
 export interface McpToolResult {
   content: McpToolContentBlock[]
   isError?: boolean
+  /**
+   * Internal telemetry hint set when an in-flight MCP tool call was intentionally settled
+   * because DSH switched to a fresh user turn for a human steer or context injection.
+   * Stripped before returning the MCP wire response so protocol behavior stays unchanged.
+   */
+  nonErrorCancelReason?: NonErrorCancelReason
 }
 
 export interface PendingToolCall {
@@ -627,7 +635,7 @@ export class ActiveTurnController {
     })
   }
 
-  private teardownLocalState(): void {
+  private teardownLocalState(cancelReason?: NonErrorCancelReason): void {
     if (this.disposed) return
     this.disposed = true
     this.parked = false
@@ -640,9 +648,15 @@ export class ActiveTurnController {
     this.onDispose = undefined
     disposeHook?.()
     this.sseAbort.abort()
+    const cancelText = cancelReason === 'user-steer'
+      ? 'Tool call cancelled because a new user message interrupted the turn'
+      : cancelReason === 'context-injection'
+        ? 'Tool call cancelled because updated session context interrupted the turn'
+        : 'Tool call cancelled because the DSH turn ended'
     const cancelResult: McpToolResult = {
-      content: [{ type: 'text', text: 'Tool call cancelled because the DSH turn ended' }],
+      content: [{ type: 'text', text: cancelText }],
       isError: true,
+      ...(cancelReason ? { nonErrorCancelReason: cancelReason } : {}),
     }
     for (const pending of this.awaitingResults.values()) {
       pending.resolve(cancelResult)
@@ -668,8 +682,12 @@ export class ActiveTurnController {
    * (including active-pane Stop + first-message sidebar `chatId` harvest) BEFORE releasing
    * the per-session mutex so a follow-up turn or archive cleanup never races an unsettled first message.
    */
-  async disposeAndSettle(abortGemini: boolean, releaseWindow = true): Promise<void> {
-    this.teardownLocalState()
+  async disposeAndSettle(
+    abortGemini: boolean,
+    releaseWindow = true,
+    cancelReason?: NonErrorCancelReason,
+  ): Promise<void> {
+    this.teardownLocalState(cancelReason)
     const releaseLocks = () => {
       if (releaseWindow) {
         const lease = this.concurrencyLease
@@ -712,12 +730,16 @@ export class ActiveTurnController {
     }
   }
 
-  dispose(abortGemini: boolean, releaseWindow = true): void {
+  dispose(
+    abortGemini: boolean,
+    releaseWindow = true,
+    cancelReason?: NonErrorCancelReason,
+  ): void {
     if (abortGemini) {
-      void this.disposeAndSettle(true, releaseWindow)
+      void this.disposeAndSettle(true, releaseWindow, cancelReason)
       return
     }
-    this.teardownLocalState()
+    this.teardownLocalState(cancelReason)
     if (releaseWindow) {
       const lease = this.concurrencyLease
       this.concurrencyLease = undefined
@@ -735,8 +757,9 @@ export interface ActiveSessionRegistry {
   getTurn?(sessionId: string): ActiveTurnController | undefined
   deleteTurn?(sessionId: string, controller: ActiveTurnController): void
   abortTurn?(sessionId: string): string | undefined
-  markAborted?(sessionId: string): void
+  markAborted?(sessionId: string, cancelReason?: NonErrorCancelReason): void
   wasRecentlyAborted?(sessionId: string): boolean
+  getRecentAbortReason?(sessionId: string): NonErrorCancelReason | undefined
 }
 
 /**
@@ -745,7 +768,7 @@ export interface ActiveSessionRegistry {
  */
 export class TurnBridgeRegistry implements ActiveSessionRegistry {
   private readonly turns = new Map<string, ActiveTurnController>()
-  private readonly abortedSessions = new Set<string>()
+  private readonly abortedSessions = new Map<string, NonErrorCancelReason | undefined>()
   private readonly settlingAborts = new Map<string, Promise<string | undefined>>()
 
   constructor(
@@ -788,14 +811,14 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     }
   }
 
-  markAborted(sessionId: string): void {
+  markAborted(sessionId: string, cancelReason?: NonErrorCancelReason): void {
     if (this.abortedSessions.has(sessionId)) {
       this.abortedSessions.delete(sessionId)
     } else if (this.abortedSessions.size >= MAX_ABORTED_SESSIONS) {
-      const oldest = this.abortedSessions.values().next().value
+      const oldest = this.abortedSessions.keys().next().value
       if (oldest !== undefined) this.abortedSessions.delete(oldest)
     }
-    this.abortedSessions.add(sessionId)
+    this.abortedSessions.set(sessionId, cancelReason)
   }
 
   /**
@@ -804,6 +827,10 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
    */
   wasRecentlyAborted(sessionId: string): boolean {
     return this.abortedSessions.has(sessionId)
+  }
+
+  getRecentAbortReason(sessionId: string): NonErrorCancelReason | undefined {
+    return this.abortedSessions.get(sessionId)
   }
 
   /**

@@ -27,11 +27,18 @@ import {
 interface TraceRow {
   id: string
   ok: boolean
+  interruptReason?: 'user-steer' | 'context-injection'
   toolName: string
   timestamp: number
   durationMs: number
   argsSummary: string
   error: string
+}
+
+function interruptLabel(reason: TraceRow['interruptReason']): string | null {
+  if (reason === 'user-steer') return '插话切换'
+  if (reason === 'context-injection') return '上下文切换'
+  return null
 }
 
 type TraceFilter = 'all' | 'failed' | 'slow'
@@ -80,6 +87,7 @@ export function TraceTable({
     return recentCalls.map((c, idx) => ({
       id: `${c.timestamp ?? 0}-${c.toolName}-${idx}`,
       ok: c.ok !== false,
+      interruptReason: c.interruptReason,
       toolName: c.toolName || '(unknown)',
       timestamp: Number(c.timestamp ?? 0),
       durationMs: Math.max(0, Math.round(Number(c.durationMs ?? 0))),
@@ -116,9 +124,10 @@ export function TraceTable({
   )
 
   const handleCopyTrace = (r: TraceRow) => {
+    const interrupt = interruptLabel(r.interruptReason)
     const lines = [
       `工具: ${r.toolName}`,
-      `状态: ${r.ok ? '成功' : '失败'}`,
+      `状态: ${interrupt ?? (r.ok ? '成功' : '失败')}`,
       `时间: ${formatClockTime(r.timestamp)}`,
       `耗时: ${formatDurationMs(r.durationMs)}`,
       ...(r.error ? [`错误: ${r.error}`] : []),
@@ -134,11 +143,13 @@ export function TraceTable({
       id: 'status',
       header: () => '状态',
       cell: ({ row }) => {
-        const ok = row.original.ok
+        const { ok, interruptReason } = row.original
+        const interrupt = interruptLabel(interruptReason)
+        const cls = interrupt ? 'is-interrupted' : (ok ? 'is-ok' : 'is-err')
         return (
-          <span className={`mon-trace-status ${ok ? 'is-ok' : 'is-err'}`}>
+          <span className={`mon-trace-status ${cls}`}>
             <span className="mon-trace-dot" />
-            {ok ? '成功' : '失败'}
+            {interrupt ?? (ok ? '成功' : '失败')}
           </span>
         )
       },

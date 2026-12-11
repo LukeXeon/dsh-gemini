@@ -346,6 +346,8 @@ function isSafeMcpPiggybackNotice(msg: RequestMessage): boolean {
   return kind !== undefined && SAFE_MCP_NOTICE_KINDS.has(kind)
 }
 
+export type StepInterruptReason = 'user-steer' | 'context-injection'
+
 /**
  * Returns true when DSH spliced a direct human steer or a context/policy injection
  * (e.g. `user`, `runtime-context`, `user-approval`, `<system-reminder>`, `agent-instructions`,
@@ -360,10 +362,13 @@ function isSafeMcpPiggybackNotice(msg: RequestMessage): boolean {
  * Lightweight background event notices (`tool-jobs`, `agent-message`) and ephemeral time/retry/
  * compaction markers do NOT interrupt the parked turn.
  */
-export function hasMidTurnInterruptingUserMessage(messages: readonly RequestMessage[]): boolean {
+export function classifyMidTurnInterruptingUserMessage(
+  messages: readonly RequestMessage[],
+): StepInterruptReason | undefined {
   let start = messages.length
   while (start > 0 && messages[start - 1]?.role !== 'assistant') start--
-  if (start === 0) return false
+  if (start === 0) return undefined
+  let sawContextInjection = false
   for (let i = start; i < messages.length; i++) {
     const m = messages[i]
     if (!m || m.role !== 'user') continue
@@ -374,10 +379,35 @@ export function hasMidTurnInterruptingUserMessage(messages: readonly RequestMess
       continue
     }
     if (extractTextFromMessage(m).trim().length > 0 || extractImageRefs([m]).length > 0) {
-      return true
+      if (!isAmbientRuntimeReminder(m) && isDirectUserSteer(m)) {
+        return 'user-steer'
+      }
+      sawContextInjection = true
     }
   }
-  return false
+  return sawContextInjection ? 'context-injection' : undefined
+}
+
+export function hasMidTurnInterruptingUserMessage(messages: readonly RequestMessage[]): boolean {
+  return classifyMidTurnInterruptingUserMessage(messages) !== undefined
+}
+
+/**
+ * Classifies why a parked Gemini turn must be interrupted and continued via a real user turn:
+ * - `'user-steer'` when a direct human message arrived after the last assistant message
+ * - `'context-injection'` when a context/policy reminder arrived or system instructions changed
+ */
+export function classifyStepInterruptingInput(
+  prevSystemHash: string | undefined,
+  currentSystemHash: string | undefined,
+  messages?: readonly RequestMessage[],
+): StepInterruptReason | undefined {
+  const messageReason = messages ? classifyMidTurnInterruptingUserMessage(messages) : undefined
+  if (messageReason) return messageReason
+  if (prevSystemHash && currentSystemHash && prevSystemHash !== currentSystemHash) {
+    return 'context-injection'
+  }
+  return undefined
 }
 
 /**
@@ -390,10 +420,7 @@ export function hasStepInterruptingInput(
   currentSystemHash: string | undefined,
   messages?: readonly RequestMessage[],
 ): boolean {
-  if (prevSystemHash && currentSystemHash && prevSystemHash !== currentSystemHash) {
-    return true
-  }
-  return messages ? hasMidTurnInterruptingUserMessage(messages) : false
+  return classifyStepInterruptingInput(prevSystemHash, currentSystemHash, messages) !== undefined
 }
 
 /**
