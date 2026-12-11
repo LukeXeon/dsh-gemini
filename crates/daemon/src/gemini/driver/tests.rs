@@ -1,4 +1,6 @@
 use super::*;
+use objc2_app_kit::NSPasteboard;
+use objc2_foundation::NSString;
 
 #[test]
 pub(super) fn composer_text_matches_tolerates_minor_normalization_on_large_dsh_prompts() {

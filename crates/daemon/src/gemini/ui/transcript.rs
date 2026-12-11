@@ -388,6 +388,8 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
         exit_temporary_chat_btn: None,
         composer_attachments: 0,
     };
+    let mut remove_attachments = 0usize;
+    let mut preview_attachments = 0usize;
     window.walk(
         &mut |t, _| {
             let n = &t.node;
@@ -424,7 +426,10 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
                 p.input_value = n.value.clone();
             }
             if sel.is_composer_attachment_remove(n) {
-                p.composer_attachments += 1;
+                remove_attachments += 1;
+            }
+            if sel.is_composer_attachment_preview(n) {
+                preview_attachments += 1;
             }
             if p.transcript_table.is_none()
                 && n.role == "AXTable"
@@ -499,6 +504,7 @@ pub fn parse_pane(sel: &Selectors, window: &Tree) -> ChatPane {
         },
         0,
     );
+    p.composer_attachments = remove_attachments.max(preview_attachments);
     p
 }
 

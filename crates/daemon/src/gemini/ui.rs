@@ -102,6 +102,7 @@ pub struct Selectors {
     pub auto_model_label: String,
     pub model_with_thinking_fmt: String,
     pub sidebar_badge: Regex,
+    pub preview_attachment_labels: Vec<String>,
     pub remove_attachment_labels: Vec<String>,
     pub remove_attachment_format: Regex,
 }
@@ -313,8 +314,10 @@ impl Selectors {
             auto_model_label: t("PERIODIC_TABLE_AUTO_MODE_LABEL", "Auto"),
             model_with_thinking_fmt: t("MODEL_SELECTOR_MODEL_WITH_THINKING_LEVEL", "%1$@ %2$@"),
             sidebar_badge: s.pattern("SIDEBAR_ROW_TASK_BADGE_ACCESSIBILITY_LABEL", "%1$@, %2$@"),
+            preview_attachment_labels: all(&[("ATTACHMENT_PREVIEW_OPEN", "Preview attachment")]),
             remove_attachment_labels: all(&[
                 ("CHAT_INPUT_REMOVE_ATTACHMENT", "Remove attachment"),
+                ("ATTACHMENT_CHIP_REMOVE", "Remove attachment"),
                 (
                     "IMAGE_EDITOR_ATTACHMENT_REMOVE_BUTTON_A11Y_LABEL",
                     "Remove reference image",
@@ -338,6 +341,19 @@ impl Selectors {
                 .any(|h| n.help.starts_with(h.as_str()))
     }
 
+    fn matches_remove_attachment_label(&self, cand: &str) -> bool {
+        let cand = cand.trim();
+        if cand.is_empty() {
+            return false;
+        }
+        self.remove_attachment_labels.iter().any(|l| l == cand)
+            || self.remove_attachment_format.is_match(cand)
+            || cand.eq_ignore_ascii_case("remove attachment")
+            || cand == "移除附件"
+            || cand == "移除附件項目"
+            || (cand.starts_with("移除“") && cand.ends_with('”'))
+    }
+
     pub fn is_composer_attachment_remove(&self, n: &Node) -> bool {
         if n.id == ids::ATTACHMENT_STRIP_REMOVE_BTN {
             return true;
@@ -346,19 +362,41 @@ impl Selectors {
             return false;
         }
         for cand in [n.desc.trim(), n.title.trim(), n.help.trim()] {
+            if self.matches_remove_attachment_label(cand) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Matches the unhovered attachment chip button in Gemini's composer (`Preview attachment`),
+    /// which exposes removal via a SwiftUI custom AX action rather than a visible child button.
+    pub fn is_composer_attachment_preview(&self, n: &Node) -> bool {
+        if n.role != "AXButton" {
+            return false;
+        }
+        for cand in [n.desc.trim(), n.title.trim()] {
             if cand.is_empty() {
                 continue;
             }
-            if self.remove_attachment_labels.iter().any(|l| l == cand)
-                || self.remove_attachment_format.is_match(cand)
-                || cand.eq_ignore_ascii_case("remove attachment")
-                || cand == "移除附件"
-                || (cand.starts_with("移除“") && cand.ends_with('”'))
+            if self.preview_attachment_labels.iter().any(|l| l == cand)
+                || cand.eq_ignore_ascii_case("preview attachment")
             {
                 return true;
             }
         }
         false
+    }
+
+    /// Matches SwiftUI custom AX action descriptors such as
+    /// `"Name:移除附件\nTarget:0x0\nSelector:(null)"` or `"Name:Remove attachment\n..."`.
+    pub fn is_remove_attachment_action_name(&self, action: &str) -> bool {
+        let first_line = action.lines().next().unwrap_or(action).trim();
+        let label = first_line
+            .strip_prefix("Name:")
+            .unwrap_or(first_line)
+            .trim();
+        self.matches_remove_attachment_label(label)
     }
 
     pub fn model_name(&self, desc: &str) -> Option<String> {

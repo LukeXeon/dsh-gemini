@@ -39,6 +39,23 @@ fn selectors_resolve() {
         desc: "移除附件".into(),
         ..Default::default()
     }));
+    assert!(s.is_composer_attachment_preview(&Node {
+        role: "AXButton".into(),
+        desc: "Preview attachment".into(),
+        help: "7BEEB633-808D-4B72-8344-566B577E550E.png".into(),
+        ..Default::default()
+    }));
+    assert!(!s.is_composer_attachment_preview(&Node {
+        role: "AXButton".into(),
+        desc: "提交".into(),
+        ..Default::default()
+    }));
+    assert!(s.is_remove_attachment_action_name("Name:移除附件\nTarget:0x0\nSelector:(null)"));
+    assert!(
+        s.is_remove_attachment_action_name("Name:Remove attachment\nTarget:0x0\nSelector:(null)")
+    );
+    assert!(!s.is_remove_attachment_action_name("AXPress"));
+    assert!(!s.is_remove_attachment_action_name("Name:拷贝\nTarget:0x0\nSelector:(null)"));
 }
 
 #[test]
