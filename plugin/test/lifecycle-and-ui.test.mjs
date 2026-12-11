@@ -278,8 +278,10 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
     agentDefaultModel: { currentSelection: () => ({ provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' }) },
     webServer: {
       register(route) {
-        registeredRoute = route
-        return () => { registeredRoute = null }
+        if (route.path === '/dsh-gemini/status') registeredRoute = route
+        return () => {
+          if (registeredRoute === route) registeredRoute = null
+        }
       },
     },
     tools: {
@@ -472,6 +474,10 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
         currentHooks.push('useRef')
         return { current: initial }
       },
+      useCallback(fn) {
+        currentHooks.push('useCallback')
+        return fn
+      },
       useEffect() {
         currentHooks.push('useEffect')
       },
@@ -553,7 +559,7 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
     )
     assert.ok(first.hooks.includes('useDocumentPortal'))
 
-    // Render 3: open popover and verify native DSH styling, CSS anchor positioning, and clean user-facing copy
+    // Render 3: open popover and verify native DSH styling, CSS anchor positioning, expand button, and clean copy
     stateValues[0] = {
       provider: 'gemini-desktop',
       defaultProvider: 'gemini-desktop',
@@ -567,13 +573,25 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
       activeSessions: 2,
       quotaPools: [{ kind: 'fiveHour', percentRemaining: 85, resetText: 'Resets in 3h' }],
     }
-    stateValues[1] = true
+    stateValues[1] = 'popover'
     const opened = renderWithProps()
     const serialize = (node) => {
       if (node == null || typeof node === 'boolean') return ''
       if (typeof node === 'string' || typeof node === 'number') return String(node)
       if (Array.isArray(node)) return node.map(serialize).join(' ')
       return serialize(node.children)
+    }
+    const findNode = (node, pred) => {
+      if (!node || typeof node !== 'object') return null
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findNode(item, pred)
+          if (hit) return hit
+        }
+        return null
+      }
+      if (pred(node)) return node
+      return findNode(node.children, pred)
     }
     const styleNode = opened.tree.children.find(c => c && c.type === 'style')
     const cssText = styleNode ? serialize(styleNode) : ''
@@ -586,12 +604,34 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
     const dialogNode = portalNode && portalNode.children ? portalNode.children[0] : portalNode
     assert.equal(dialogNode.props.role, 'dialog')
     assert.equal(dialogNode.props.style, undefined, 'Should not set stale left:16px inline coordinates before measurement')
+    const expandBtn = findNode(dialogNode, n => n.type === 'button' && n.props?.['data-dsh-gemini-expand'] === 'true')
+    assert.ok(expandBtn, 'Popover header should render an expand button next to Gemini title')
     const dialogText = serialize(dialogNode)
     assert.ok(dialogText.includes('85%'), 'Popover should display quota percentage')
     assert.ok(dialogText.includes('Gemini 3.1 Pro'), 'Popover should display active model')
     assert.ok(!dialogText.includes('MCP'), 'Popover should not expose confusing internal MCP bridge jargon')
     assert.ok(!dialogText.includes('驱动状态'), 'Popover should not expose internal driver phase jargon')
     assert.ok(!dialogText.includes('并发活跃会话'), 'Popover should not expose internal AX slice jargon')
+
+    // Render 4: expand into in-tab framed iframe modal and verify collapse/close controls
+    stateValues[1] = 'expanded'
+    stateValues[2] = 'open'
+    stateValues[4] = '/dsh-gemini/ui/?embed=1&theme=dark'
+    const expandedRender = renderWithProps()
+    const modalPortal = expandedRender.tree.children[expandedRender.tree.children.length - 1]
+    const modalRoot = modalPortal && modalPortal.children ? modalPortal.children[0] : modalPortal
+    assert.equal(modalRoot.props['data-dsh-gemini-modal'], 'true')
+    const iframeNode = findNode(modalRoot, n => n.type === 'iframe')
+    assert.ok(iframeNode, 'Expanded modal should render an iframe')
+    assert.equal(iframeNode.props.src, '/dsh-gemini/ui/?embed=1&theme=dark')
+    assert.ok(
+      findNode(modalRoot, n => n.type === 'button' && n.props?.['data-dsh-gemini-collapse'] === 'true'),
+      'Expanded modal outer frame should provide a collapse button',
+    )
+    assert.ok(
+      findNode(modalRoot, n => n.type === 'button' && n.props?.['data-dsh-gemini-close'] === 'true'),
+      'Expanded modal outer frame should provide a close button',
+    )
   } finally {
     if (prevWindow === undefined) delete globalThis.window
     else globalThis.window = prevWindow
@@ -641,10 +681,10 @@ test('apply() registers /dsh-gemini/status inside webServer inject scope effect 
   )
 
   try {
-    assert.equal(registered, 1, 'Route should be registered exactly once via webCtx.effect')
+    assert.equal(registered, 4, 'Status + Web UI routes should be registered via webCtx.effect')
     assert.equal(disposed, 0)
     webScopeEffectCleanup?.()
-    assert.equal(disposed, 1, 'Disposing webServer inject scope must dispose the route')
+    assert.equal(disposed, 4, 'Disposing webServer inject scope must dispose all registered routes')
   } finally {
     rootEffectCleanup?.()
   }

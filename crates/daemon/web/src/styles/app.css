@@ -43,6 +43,10 @@ body,
   min-width: 0;
 }
 
+:root[data-embed='true'] .sidebar {
+  padding-top: 14px;
+}
+
 .brand {
   display: flex;
   align-items: center;

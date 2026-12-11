@@ -29,6 +29,7 @@ import {
 import { extractChatIdFromSessionEvents, syncNativeTitleToSession } from './title-backfill.js'
 import { backfillFromSessionPersistence } from './token-activity.js'
 import { TokenUsageTracker } from './tokenizer.js'
+import { registerWebUiRoutes } from './web-ui.js'
 
 export const name = 'dsh-gemini'
 export const inject = ['llm', 'agents', 'tools'] as const
@@ -344,11 +345,27 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           res.end(JSON.stringify(payload))
         },
       })
+      const disposeWebUi = registerWebUiRoutes(srv, {
+        daemon,
+        getFallbackTokenUsage: () => tokenTracker.getStats(),
+        onResetTokenUsage: (epoch) => {
+          if (epoch > ackResetEpoch) {
+            ackResetEpoch = epoch
+            tokenTracker.reset(ackResetEpoch)
+            pushTelemetry()
+          }
+        },
+        onMutate: () => {
+          cachedHealth = { at: 0, status: cachedHealth.status }
+          broadcastStatusToSseClients()
+        },
+      })
       return () => {
         for (const client of sseClients) {
           try { client.end() } catch {}
         }
         sseClients.clear()
+        disposeWebUi()
         disposeRoute()
       }
     } catch (err: unknown) {

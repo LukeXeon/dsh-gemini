@@ -6,14 +6,29 @@ import { SettingsView } from './components/SettingsView'
 import { Sidebar } from './components/Sidebar'
 import { TokenActivityCard } from './components/TokenActivityCard'
 import { Topbar } from './components/Topbar'
-import { invokeCommand, startWindowDragIfEligible } from './tauri'
+import { invokeCommand, isTauriRuntime, startWindowDragIfEligible } from './tauri'
 import type { DashboardPayload, GeminiStatus, TelemetryPayload, TopicId } from './types'
 import { resolvePhaseMeta } from './utils/format'
 
 const POLL_INTERVAL_MS = 1500
 
+function parseTopicParam(raw: string | null): TopicId | null {
+  if (raw === 'quota' || raw === 'sessions' || raw === 'settings') return raw
+  return null
+}
+
+function readInitialTopic(): TopicId {
+  if (typeof window === 'undefined') return 'quota'
+  try {
+    const params = new URLSearchParams(window.location.search)
+    return parseTopicParam(params.get('topic')) ?? 'quota'
+  } catch {
+    return 'quota'
+  }
+}
+
 export function App() {
-  const [currentTopic, setCurrentTopic] = useState<TopicId>('quota')
+  const [currentTopic, setCurrentTopic] = useState<TopicId>(readInitialTopic)
   const [status, setStatus] = useState<GeminiStatus>({})
   const [telemetry, setTelemetry] = useState<TelemetryPayload>({})
   const [nowMs, setNowMs] = useState<number>(() => Date.now())
@@ -92,6 +107,44 @@ export function App() {
       return topic
     })
   }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return undefined
+    const root = document.documentElement
+    const params = new URLSearchParams(window.location.search)
+    const embedded = params.get('embed') === '1' || !isTauriRuntime()
+    if (embedded) {
+      root.dataset.embed = 'true'
+    }
+    const initialTheme = params.get('theme')
+    if (initialTheme === 'dark' || initialTheme === 'light') {
+      root.dataset.theme = initialTheme
+    }
+
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return
+      const data = ev.data as { type?: string; theme?: string; topic?: string } | null
+      if (!data || typeof data !== 'object') return
+      if (data.type === 'dsh-gemini:theme' && (data.theme === 'dark' || data.theme === 'light')) {
+        root.dataset.theme = data.theme
+      } else if (data.type === 'dsh-gemini:topic') {
+        const nextTopic = parseTopicParam(data.topic ?? null)
+        if (nextTopic) handleSelectTopic(nextTopic)
+      }
+    }
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!embedded || ev.key !== 'Escape' || ev.defaultPrevented) return
+      window.parent?.postMessage({ type: 'dsh-gemini:close' }, window.location.origin)
+    }
+
+    window.addEventListener('message', onMessage)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('message', onMessage)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [handleSelectTopic])
 
   const runAction = useCallback(
     async <T,>(

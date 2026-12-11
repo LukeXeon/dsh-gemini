@@ -223,6 +223,29 @@ export class DaemonClient {
     return await this.callJson<GeminiStatus>('health', {}, signal, timeoutMs)
   }
 
+  async dashboard(signal?: AbortSignal, timeoutMs = 5_000): Promise<{
+    status: GeminiStatus
+    telemetry: Record<string, unknown>
+    resetEpoch?: number
+    xpcService?: string
+  }> {
+    const data = await this.callJson<{
+      status?: GeminiStatus
+      telemetry?: Record<string, unknown>
+      resetEpoch?: number
+    }>('dashboard', {}, signal, timeoutMs)
+    return {
+      status: data.status ?? ({} as GeminiStatus),
+      telemetry: data.telemetry ?? {},
+      resetEpoch: data.resetEpoch,
+      xpcService: this.serviceName,
+    }
+  }
+
+  async repairMcpConfig(signal?: AbortSignal, timeoutMs = 15_000): Promise<{ changed: boolean; restarted: boolean }> {
+    return await this.callJson<{ changed: boolean; restarted: boolean }>('mcp_repair', {}, signal, timeoutMs)
+  }
+
   async listModels(signal?: AbortSignal): Promise<ModelsResponse> {
     return await this.callJson<ModelsResponse>('models', {}, signal, 5_000)
   }

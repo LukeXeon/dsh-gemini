@@ -47,9 +47,10 @@
     }
   },
   "scripts": {
-    "prepare": "node scripts/build-native.mjs && tsc -p tsconfig.json",
-    "build": "node scripts/build-native.mjs && tsc -p tsconfig.json",
+    "prepare": "node scripts/build-native.mjs && tsc -p tsconfig.json && node scripts/sync-web-ui.mjs",
+    "build": "node scripts/build-native.mjs && tsc -p tsconfig.json && node scripts/sync-web-ui.mjs",
     "build:native": "node scripts/build-native.mjs",
+    "build:web-ui": "node scripts/sync-web-ui.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "oxlint --deny-warnings src test client.js scripts && tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.mjs"
