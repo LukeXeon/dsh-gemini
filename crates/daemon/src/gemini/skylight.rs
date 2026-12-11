@@ -392,8 +392,12 @@ unsafe extern "C" fn sls_notify_trampoline(
     _context: *mut c_void,
     _cid: i32,
 ) {
-    if let Some(cb) = WS_NOTIFY_CALLBACK.get() {
-        cb(event);
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(cb) = WS_NOTIFY_CALLBACK.get() {
+            cb(event);
+        }
+    })) {
+        log::error!("panic caught in sls_notify_trampoline: {payload:?}");
     }
 }
 

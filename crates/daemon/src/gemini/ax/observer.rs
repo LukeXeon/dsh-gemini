@@ -36,12 +36,16 @@ unsafe extern "C-unwind" fn ax_observer_cb(
     notification: NonNull<CFString>,
     refcon: *mut c_void,
 ) {
-    if !refcon.is_null() {
-        objc2::rc::autoreleasepool(|_| {
-            let notif_name = notification.as_ref().to_string();
-            let ctx = &*(refcon as *const ObserverCtx);
-            (ctx.on_event)(&notif_name);
-        });
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !refcon.is_null() {
+            objc2::rc::autoreleasepool(|_| {
+                let notif_name = notification.as_ref().to_string();
+                let ctx = &*(refcon as *const ObserverCtx);
+                (ctx.on_event)(&notif_name);
+            });
+        }
+    })) {
+        log::error!("panic caught in ax_observer_cb: {payload:?}");
     }
 }
 

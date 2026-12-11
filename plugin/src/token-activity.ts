@@ -474,6 +474,7 @@ export function extractGeminiTurnsFromSessionEvents(
 
 export interface BackfillTargetTracker {
   readonly resetAtMs: number
+  readonly resetEpoch: number
   getSessionWatermark(sessionId: string): SessionBackfillWatermark | undefined
   getLiveTurnsInProcess?(sessionId: string): number
   ingestBackfilledSession(
@@ -499,10 +500,16 @@ export async function backfillFromSessionPersistence(
     return { scannedSessions: 0, importedTurns: 0 }
   }
 
+  const startEpoch = tracker.resetEpoch
+  const isStaleEpoch = () => tracker.resetEpoch !== startEpoch
+
   let snapshots: readonly { header: { id: string }; eventCount?: number }[]
   try {
     snapshots = await persistence.list()
   } catch {
+    return { scannedSessions: 0, importedTurns: 0 }
+  }
+  if (isDisposed?.() || isStaleEpoch()) {
     return { scannedSessions: 0, importedTurns: 0 }
   }
 
@@ -511,7 +518,7 @@ export async function backfillFromSessionPersistence(
   let dirty = false
 
   for (const snap of snapshots) {
-    if (isDisposed?.()) break
+    if (isDisposed?.() || isStaleEpoch()) break
     const sid = snap?.header?.id ? String(snap.header.id) : ''
     if (!sid) continue
 
@@ -527,10 +534,12 @@ export async function backfillFromSessionPersistence(
     let handle: Awaited<ReturnType<SessionPersistenceLike['open']>> | undefined
     try {
       handle = await persistence.open(sid, 'read')
+      if (isDisposed?.() || isStaleEpoch()) break
       const offset = typeof handle.inheritedEventCount === 'number' && handle.inheritedEventCount > 0
         ? handle.inheritedEventCount
         : 0
       const readRes = await handle.read(offset)
+      if (isDisposed?.() || isStaleEpoch()) break
       const events = Array.isArray(readRes?.events) ? readRes.events : []
       scannedSessions += 1
 
@@ -546,6 +555,7 @@ export async function backfillFromSessionPersistence(
       const nextEventCount = typeof snap.eventCount === 'number' ? snap.eventCount : totalLogicalEvents
 
       if (missing.length > 0 || !prevWm || prevWm.eventCount !== nextEventCount || prevWm.countedTurns !== nextCounted) {
+        if (isDisposed?.() || isStaleEpoch()) break
         tracker.ingestBackfilledSession(sid, missing, {
           countedTurns: nextCounted,
           eventCount: nextEventCount,
@@ -562,7 +572,7 @@ export async function backfillFromSessionPersistence(
     }
   }
 
-  if (dirty) {
+  if (dirty && !isStaleEpoch()) {
     tracker.flush()
   }
   return { scannedSessions, importedTurns }

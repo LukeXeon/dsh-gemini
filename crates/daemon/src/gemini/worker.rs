@@ -158,6 +158,10 @@ pub enum Event {
 pub(super) struct Watch {
     turn_id: i64,
     expect: String,
+    /// Number of `Row::User` rows already present in the transcript before this turn was sent.
+    prior_user_rows: usize,
+    /// Total raw `AXRow` count in the transcript table before this turn was sent.
+    prior_raw_rows: usize,
     since: Instant,
     last_hash: u64,
     last_emit: Instant,
@@ -175,6 +179,8 @@ impl Watch {
         Watch {
             turn_id,
             expect,
+            prior_user_rows: 0,
+            prior_raw_rows: 0,
             since: Instant::now(),
             last_hash: 0,
             last_emit: Instant::now(),
@@ -182,6 +188,12 @@ impl Watch {
             ready_harvested: false,
             last_attention_preempt: None,
         }
+    }
+
+    fn with_prior_transcript(mut self, prior_user_rows: usize, prior_raw_rows: usize) -> Self {
+        self.prior_user_rows = prior_user_rows;
+        self.prior_raw_rows = prior_raw_rows;
+        self
     }
 }
 

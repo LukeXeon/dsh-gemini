@@ -468,3 +468,93 @@ fn composer_readiness_defers_needs_login_while_window_hydrates() {
         ComposerReadiness::NeedsLogin
     );
 }
+
+#[test]
+fn find_target_user_row_ignores_prior_same_prefix_and_anchors_pure_image_turns() {
+    use crate::gemini::worker::runtime::find_target_user_row_index;
+
+    let old_rows = vec![
+        Row::User("explain this code".into()),
+        Row::Assistant(AssistantRow::default()),
+    ];
+    // Before the new turn mounts, the previous identical-prefix User row (ord 0 < prior 1) must NOT match.
+    assert_eq!(
+        find_target_user_row_index(&old_rows, "explain this code", 1, 2, 2, 12, false),
+        None
+    );
+
+    // Once the new turn mounts (ord 1 >= prior 1), it matches the new User row.
+    let new_rows = vec![
+        Row::User("explain this code".into()),
+        Row::Assistant(AssistantRow::default()),
+        Row::User("explain this code".into()),
+        Row::Assistant(AssistantRow::default()),
+    ];
+    assert_eq!(
+        find_target_user_row_index(&new_rows, "explain this code", 1, 2, 4, 12, false),
+        Some(2)
+    );
+
+    // Pure-image turn (empty prompt text) ignores prior User rows and anchors on the newly appended User row.
+    assert_eq!(
+        find_target_user_row_index(&old_rows, "", 1, 2, 2, 12, false),
+        None
+    );
+    let pure_image_rows = vec![
+        Row::User("previous text".into()),
+        Row::Assistant(AssistantRow::default()),
+        Row::User(String::new()),
+    ];
+    assert_eq!(
+        find_target_user_row_index(&pure_image_rows, "", 1, 2, 3, 12, false),
+        Some(2)
+    );
+
+    // Truncated window at non-final step with prior_user_rows > 0 returns None to trigger widening.
+    assert_eq!(
+        find_target_user_row_index(&new_rows, "explain this code", 1, 14, 16, 12, false),
+        None
+    );
+    // At final step (allow_truncated_fallback = true) when raw rows grew, matches newest qualifying row.
+    assert_eq!(
+        find_target_user_row_index(&new_rows, "explain this code", 1, 50, 52, 48, true),
+        Some(2)
+    );
+    // At final step when raw rows did NOT grow, still returns None.
+    assert_eq!(
+        find_target_user_row_index(&new_rows, "explain this code", 1, 52, 52, 48, true),
+        None
+    );
+}
+
+#[test]
+fn shutdown_command_in_batch_takes_priority_and_rejects_pending_commands() {
+    use crate::gemini::worker::runtime::prioritize_shutdown_and_reject_pending;
+
+    let (list_tx, mut list_rx) = oneshot::channel();
+    let (sel_tx, mut sel_rx) = oneshot::channel();
+    let (done_tx, _done_rx) = mpsc::channel();
+    let mut cmds = VecDeque::from([
+        Cmd::ListChats(list_tx),
+        Cmd::Shutdown {
+            quit_gemini: false,
+            done: done_tx,
+        },
+        Cmd::SelectModel {
+            model: "Carbon".into(),
+            reply: sel_tx,
+        },
+    ]);
+
+    let shutdown = prioritize_shutdown_and_reject_pending(&mut cmds);
+    assert!(matches!(
+        shutdown,
+        Some(Cmd::Shutdown {
+            quit_gemini: false,
+            ..
+        })
+    ));
+    assert!(cmds.is_empty());
+    assert!(list_rx.try_recv().unwrap().is_err());
+    assert!(sel_rx.try_recv().unwrap().is_err());
+}

@@ -20,11 +20,13 @@ export function App() {
   const [toastMsg, setToastMsg] = useState<string>('')
   const [toastVisible, setToastVisible] = useState<boolean>(false)
 
-  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(() => new Set())
   const [pressingCard, setPressingCard] = useState<{ key: string; buttonId: string } | null>(null)
   const [busyChats, setBusyChats] = useState<Record<string, 'stopping' | 'deleting'>>({})
 
   const pollSeqRef = useRef(0)
+  const pollInFlightRef = useRef(false)
+  const busyActionsRef = useRef<Set<string>>(new Set())
   const toastTimerRef = useRef<number | null>(null)
   const contentRef = useRef<HTMLDivElement | null>(null)
 
@@ -47,8 +49,10 @@ export function App() {
     }
   }, [])
 
-  const poll = useCallback(async () => {
+  const poll = useCallback(async (force = false) => {
+    if (!force && pollInFlightRef.current) return
     const seq = ++pollSeqRef.current
+    pollInFlightRef.current = true
     try {
       const data = await invokeCommand<DashboardPayload>('get_dashboard')
       if (seq === pollSeqRef.current && data) {
@@ -58,6 +62,10 @@ export function App() {
       }
     } catch (err) {
       console.error('[dsh-gemini] get_dashboard failed:', err)
+    } finally {
+      if (seq === pollSeqRef.current) {
+        pollInFlightRef.current = false
+      }
     }
   }, [])
 
@@ -69,6 +77,8 @@ export function App() {
       void poll()
     }, POLL_INTERVAL_MS)
     return () => {
+      pollSeqRef.current += 1
+      pollInFlightRef.current = false
       window.clearTimeout(initTimer)
       window.clearInterval(timer)
     }
@@ -90,26 +100,28 @@ export function App() {
       okMsg?: string | ((res: T) => string),
     ): Promise<T | undefined> => {
       if (actionKey) {
-        if (busyAction === actionKey) return undefined
-        setBusyAction(actionKey)
+        if (busyActionsRef.current.has(actionKey)) return undefined
+        busyActionsRef.current.add(actionKey)
+        setBusyActions(new Set(busyActionsRef.current))
       }
       try {
         const res = await fn()
         if (okMsg) {
           showToast(typeof okMsg === 'function' ? okMsg(res) : okMsg)
         }
-        await poll()
+        await poll(true)
         return res
       } catch (err) {
         showToast(`操作失败：${String(err)}`)
         return undefined
       } finally {
         if (actionKey) {
-          setBusyAction(prev => (prev === actionKey ? null : prev))
+          busyActionsRef.current.delete(actionKey)
+          setBusyActions(new Set(busyActionsRef.current))
         }
       }
     },
-    [busyAction, poll, showToast],
+    [poll, showToast],
   )
 
   const handleOpenAccessibility = useCallback(() => {
@@ -154,7 +166,10 @@ export function App() {
 
   const handlePressCard = useCallback(
     async (chatId: string, cardKey: string, buttonId: string) => {
-      if (!chatId || !buttonId || (pressingCard && pressingCard.key === cardKey)) return
+      if (!chatId || !buttonId) return
+      const guardKey = `card:${cardKey || '__pressing__'}`
+      if (busyActionsRef.current.has(guardKey)) return
+      busyActionsRef.current.add(guardKey)
       setPressingCard({ key: cardKey || '__pressing__', buttonId })
       try {
         await runAction(
@@ -163,19 +178,24 @@ export function App() {
           '已确认操作',
         )
       } finally {
+        busyActionsRef.current.delete(guardKey)
         setPressingCard(null)
       }
     },
-    [pressingCard, runAction],
+    [runAction],
   )
 
   const handleStopChat = useCallback(
     async (chatId: string, label: string) => {
-      if (!chatId || busyChats[chatId]) return
+      if (!chatId) return
+      const guardKey = `chat:${chatId}`
+      if (busyActionsRef.current.has(guardKey)) return
+      busyActionsRef.current.add(guardKey)
       setBusyChats(prev => ({ ...prev, [chatId]: 'stopping' }))
       try {
         await runAction(null, () => invokeCommand('stop_chat', { chatId }), `已停止「${label}」`)
       } finally {
+        busyActionsRef.current.delete(guardKey)
         setBusyChats((prev) => {
           const next = { ...prev }
           delete next[chatId]
@@ -183,16 +203,20 @@ export function App() {
         })
       }
     },
-    [busyChats, runAction],
+    [runAction],
   )
 
   const handleDeleteChat = useCallback(
     async (chatId: string, label: string) => {
-      if (!chatId || busyChats[chatId]) return
+      if (!chatId) return
+      const guardKey = `chat:${chatId}`
+      if (busyActionsRef.current.has(guardKey)) return
+      busyActionsRef.current.add(guardKey)
       setBusyChats(prev => ({ ...prev, [chatId]: 'deleting' }))
       try {
         await runAction(null, () => invokeCommand('delete_chat', { chatId }), `已删除「${label}」`)
       } finally {
+        busyActionsRef.current.delete(guardKey)
         setBusyChats((prev) => {
           const next = { ...prev }
           delete next[chatId]
@@ -200,7 +224,7 @@ export function App() {
         })
       }
     },
-    [busyChats, runAction],
+    [runAction],
   )
 
   const handleCleanupChats = useCallback(() => {
@@ -212,6 +236,16 @@ export function App() {
   }, [runAction])
 
   const phaseMeta = resolvePhaseMeta(status)
+  const settingsBusyAction =
+    busyActions.has('restartGemini')
+      ? 'restartGemini'
+      : busyActions.has('toggleWindow')
+        ? 'toggleWindow'
+        : busyActions.has('openAx')
+          ? 'openAx'
+          : busyActions.has('repairMcp')
+            ? 'repairMcp'
+            : null
 
   return (
     <div className="app" onMouseDown={startWindowDragIfEligible}>
@@ -228,6 +262,7 @@ export function App() {
         <div ref={contentRef} className="content">
           <BannerSlot
             status={status}
+            busyActions={busyActions}
             onOpenAccessibility={handleOpenAccessibility}
             onShowLoginWindow={handleShowLoginWindow}
             onFinishLogin={handleFinishLogin}
@@ -239,7 +274,7 @@ export function App() {
               <QuotaCard status={status} />
               <TokenActivityCard
                 tokenUsage={telemetry.tokenUsage}
-                resetting={busyAction === 'resetTokens'}
+                resetting={busyActions.has('resetTokens')}
                 onResetTokens={handleResetTokens}
                 nowMs={nowMs}
               />
@@ -251,7 +286,7 @@ export function App() {
               status={status}
               pressingCard={pressingCard}
               busyChats={busyChats}
-              cleaningChats={busyAction === 'cleanupChats'}
+              cleaningChats={busyActions.has('cleanupChats')}
               onPressCard={(cid, key, bid) => void handlePressCard(cid, key, bid)}
               onStopChat={(cid, label) => void handleStopChat(cid, label)}
               onDeleteChat={(cid, label) => void handleDeleteChat(cid, label)}
@@ -264,7 +299,7 @@ export function App() {
               status={status}
               telemetry={telemetry}
               phaseMeta={phaseMeta}
-              busyAction={busyAction}
+              busyAction={settingsBusyAction}
               onToggleWindow={handleToggleWindow}
               onRestartGemini={handleRestartGemini}
               onOpenAccessibility={handleOpenAccessibility}

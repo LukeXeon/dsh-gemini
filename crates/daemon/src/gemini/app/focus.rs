@@ -430,6 +430,19 @@ pub(super) fn activate_focus_target(target: FocusTarget) -> bool {
     prev_app.activateWithOptions(opts)
 }
 
+pub(super) fn select_restore_window_id(
+    target_pid: i32,
+    preferred: Option<FocusTarget>,
+    cached: Option<FocusTarget>,
+    resolve_fallback: impl FnOnce(i32) -> Option<u32>,
+) -> Option<u32> {
+    preferred
+        .filter(|t| t.pid == target_pid)
+        .and_then(|t| t.wid)
+        .or_else(|| cached.filter(|t| t.pid == target_pid).and_then(|t| t.wid))
+        .or_else(|| resolve_fallback(target_pid))
+}
+
 pub(super) fn force_restore_focus_target(preferred: Option<FocusTarget>) -> bool {
     if is_menu_interaction_in_flight() {
         return false;
@@ -447,17 +460,13 @@ pub(super) fn force_restore_focus_target(preferred: Option<FocusTarget>) -> bool
     let Some(tp) = target_pid else {
         return false;
     };
-    let target_wid = preferred
-        .filter(|t| t.pid == tp)
-        .and_then(|t| t.wid)
-        .or_else(|| {
-            let w = resolve_window_id_for_pid(tp);
-            if w.is_some() {
-                store_front_target(tp, w);
-            }
-            w
-        })
-        .or_else(|| cached.filter(|t| t.pid == tp).and_then(|t| t.wid));
+    let target_wid = select_restore_window_id(tp, preferred, cached, |p| {
+        let w = resolve_window_id_for_pid(p);
+        if w.is_some() {
+            store_front_target(p, w);
+        }
+        w
+    });
     activate_focus_target(FocusTarget {
         pid: tp,
         wid: target_wid,

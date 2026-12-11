@@ -245,10 +245,8 @@ test('P0-3: isOwnMcpConfirmationCard fails closed on unknown external cards and 
     isOwnMcpConfirmationCard({ key: 'k5', title: '确认执行', details: 'dsh:read {"file_path":"a.ts"}', buttons: [] }, 'dsh'),
     true,
   )
-  assert.equal(
-    isOwnMcpConfirmationCard({ key: 'k6', title: 'Run execute_mcp', buttons: [] }, 'dsh'),
-    true,
-  )
+  assert.equal(isOwnMcpConfirmationCard({ key: 'k6', title: 'Run execute_mcp', buttons: [] }, 'dsh'), false)
+  assert.equal(isOwnMcpConfirmationCard({ key: 'k6b', title: 'Run execute_mcp', details: 'ServerName: dsh', buttons: [] }, 'dsh'), true)
   assert.equal(
     isOwnMcpConfirmationCard({ key: 'k7', title: 'Confirm', toolDisplay: 'dsh:bash', buttons: [] }, 'dsh'),
     true,
@@ -338,7 +336,7 @@ test('P1-4a: McpBridgeServer trims _dsh_sid, rejects non-object arguments, retur
   }
 })
 
-test('P1-4b: index.ts rejects unmatched non-empty _dsh_sid when active turns exist, but allows fallback when idle', async () => {
+test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, while allowing bare fallback when idle', async () => {
   let registeredAdapter = null
   let mcpUrl = ''
   let mcpToken = ''
@@ -410,7 +408,7 @@ test('P1-4b: index.ts rejects unmatched non-empty _dsh_sid when active turns exi
 
   const turnAbort = new AbortController()
   try {
-    // 1. With NO active turns, fallback to ctx.tools.execute is allowed
+    // 1. With NO active turns, bare call without _dsh_sid/_dsh_turn allows fallback to ctx.tools.execute
     const idleRes = await fetch(mcpUrl, {
       method: 'POST',
       headers: { authorization: `Bearer ${mcpToken}`, 'content-type': 'application/json' },
@@ -418,10 +416,19 @@ test('P1-4b: index.ts rejects unmatched non-empty _dsh_sid when active turns exi
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name: 'read', arguments: { _dsh_sid: 'sess_idle_unit_test' } },
+        params: { name: 'read', arguments: { path: 'a.txt' } },
       }),
     }).then(r => r.json())
     assert.equal(idleRes.result.isError, false)
+    assert.equal(fallbackCount, 1)
+
+    // 1b. With NO active turns, calls carrying _dsh_sid must be rejected without fallback
+    const idleSidRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${mcpToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'read', arguments: { _dsh_sid: 'sess_idle_unit_test' } } }),
+    }).then(r => r.json())
+    assert.equal(idleSidRes.result.isError, true)
     assert.equal(fallbackCount, 1)
 
     // 2. Start an active turn on sess_active_1; call with unknown non-empty _dsh_sid must be rejected

@@ -333,10 +333,14 @@ export async function readHttpCompletionStream(
     },
   })
 
+  let streamCompleted = false
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done) break
+      if (done) {
+        streamCompleted = true
+        break
+      }
       const chunkText = decoder.decode(value, { stream: true })
       rawAll += chunkText
       parser.feed(chunkText)
@@ -351,6 +355,9 @@ export async function readHttpCompletionStream(
     if (failedEarly) return undefined
     if (doneEarly) return sanitizeCompactionOutput(assembled, minChars)
   } finally {
+    if (!streamCompleted) {
+      await reader.cancel().catch(() => undefined)
+    }
     try {
       reader.releaseLock()
     } catch {

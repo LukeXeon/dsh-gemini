@@ -12,7 +12,11 @@ import {
   tokenizeHybrid,
 } from '../dist/local-compactor.js'
 import { GeminiDesktopAdapter } from '../dist/adapter.js'
-import { TurnBridgeRegistry } from '../dist/turn-bridge.js'
+import { runCompactionStream } from '../dist/auxiliary-local.js'
+import { SessionSyncStore } from '../dist/session-sync.js'
+import { SessionTitleTracker } from '../dist/title-tracker.js'
+import { TokenUsageTracker } from '../dist/tokenizer.js'
+import { SessionTurnQueue, TurnBridgeRegistry, TurnConcurrencyGate } from '../dist/turn-bridge.js'
 
 async function collectStream(iterable) {
   const out = []
@@ -330,4 +334,148 @@ test('buildCompactionOpenAiMessages & sanitizeCompactionOutput enforce bounds an
     '<think>internal</think>\n### Summary\nCompleted busy-path compaction migration with full test coverage.',
   )
   assert.match(valid, /^### Summary/)
+})
+
+test('runCompactionStream: emits block-end and finishError when stream errors or truncates after opening text block', async () => {
+  const boundMessages = [
+    { role: 'user', content: '严禁修改数据库结构，请继续完成重构。' },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: '好的，已完成第一步。' }],
+      source: {
+        replayState: { response: { geminiChatId: 'chat-bound-1', syncedCount: 2 } },
+      },
+    },
+  ]
+
+  // Case 1: ev.type === 'error' after streaming partial text -> must NOT return finish stop
+  let stopTurnCalls = 0
+  let onTurnCompleteCalls = 0
+  const tracker1 = new TokenUsageTracker()
+  const chunksErr = await collectStream(runCompactionStream(
+    {
+      provider: 'gemini-desktop',
+      model: 'gemini-desktop',
+      purpose: 'compaction',
+      sessionId: 'sess-compact-err',
+      messages: boundMessages,
+    },
+    {
+      daemon: {
+        async *sendTurnStream() {
+          yield { type: 'observation', markdown: 'Partial summary before crash' }
+          yield { type: 'error', message: 'XPC stream disconnected' }
+        },
+        async stopTurn() {
+          stopTurnCalls += 1
+        },
+      },
+      syncStore: new SessionSyncStore(),
+      titleTracker: new SessionTitleTracker(),
+      sessionQueue: new SessionTurnQueue(),
+      concurrencyGate: new TurnConcurrencyGate(4),
+      tokenTracker: tracker1,
+      lastKnownModel: 'Gemini 3.1 Pro',
+      onTurnComplete: () => {
+        onTurnCompleteCalls += 1
+      },
+    },
+  ))
+
+  assert.ok(chunksErr.some(c => c.type === 'block-start'))
+  assert.ok(chunksErr.some(c => c.type === 'block-end'))
+  const finishErr = chunksErr.find(c => c.type === 'finish')
+  assert.equal(finishErr?.reason?.kind, 'error')
+  assert.match(finishErr?.reason?.failure?.message ?? '', /XPC stream disconnected/)
+  assert.equal(stopTurnCalls, 1)
+  assert.equal(onTurnCompleteCalls, 0)
+  assert.equal(tracker1.getStats().turns, 0)
+
+  // Case 2: Stream ends cleanly without 'done' event after emitting partial text -> must return finishError
+  const chunksTrunc = await collectStream(runCompactionStream(
+    {
+      provider: 'gemini-desktop',
+      model: 'gemini-desktop',
+      purpose: 'compaction',
+      sessionId: 'sess-compact-trunc',
+      messages: boundMessages,
+    },
+    {
+      daemon: {
+        async *sendTurnStream() {
+          yield { type: 'observation', markdown: 'Half-written checkpoint...' }
+        },
+        async stopTurn() {},
+      },
+      syncStore: new SessionSyncStore(),
+      titleTracker: new SessionTitleTracker(),
+      sessionQueue: new SessionTurnQueue(),
+      concurrencyGate: new TurnConcurrencyGate(4),
+      lastKnownModel: 'Gemini 3.1 Pro',
+    },
+  ))
+
+  assert.ok(chunksTrunc.some(c => c.type === 'block-end'))
+  const finishTrunc = chunksTrunc.find(c => c.type === 'finish')
+  assert.equal(finishTrunc?.reason?.kind, 'error')
+
+  // Case 3: Error BEFORE any text block opened -> falls back to deterministic local compactor with finish stop
+  const chunksFallback = await collectStream(runCompactionStream(
+    {
+      provider: 'gemini-desktop',
+      model: 'gemini-desktop',
+      purpose: 'compaction',
+      sessionId: 'sess-compact-fallback',
+      messages: boundMessages,
+    },
+    {
+      daemon: {
+        async *sendTurnStream() {
+          yield { type: 'error', message: 'chat not found in sidebar' }
+        },
+        async stopTurn() {},
+      },
+      syncStore: new SessionSyncStore(),
+      titleTracker: new SessionTitleTracker(),
+      sessionQueue: new SessionTurnQueue(),
+      concurrencyGate: new TurnConcurrencyGate(4),
+      lastKnownModel: 'Gemini 3.1 Pro',
+    },
+  ))
+
+  const finishFallback = chunksFallback.find(c => c.type === 'finish')
+  assert.equal(finishFallback?.reason?.kind, 'stop')
+  const fallbackText = chunksFallback.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+  assert.match(fallbackText, /严禁修改数据库结构/)
+
+  // Case 4: Successful compaction records tokens without bumping session watermark
+  const trackerOk = new TokenUsageTracker()
+  const chunksOk = await collectStream(runCompactionStream(
+    {
+      provider: 'gemini-desktop',
+      model: 'gemini-desktop',
+      purpose: 'compaction',
+      sessionId: 'sess-compact-ok',
+      messages: boundMessages,
+    },
+    {
+      daemon: {
+        async *sendTurnStream() {
+          yield { type: 'done', reason: 'completed', markdown: '### Complete Checkpoint\nAll tasks summarized.' }
+        },
+        async stopTurn() {},
+      },
+      syncStore: new SessionSyncStore(),
+      titleTracker: new SessionTitleTracker(),
+      sessionQueue: new SessionTurnQueue(),
+      concurrencyGate: new TurnConcurrencyGate(4),
+      tokenTracker: trackerOk,
+      lastKnownModel: 'Gemini 3.1 Pro',
+    },
+  ))
+
+  const finishOk = chunksOk.find(c => c.type === 'finish')
+  assert.equal(finishOk?.reason?.kind, 'stop')
+  assert.equal(trackerOk.getStats().turns, 1)
+  assert.equal(trackerOk.getSessionWatermark('sess-compact-ok'), undefined)
 })

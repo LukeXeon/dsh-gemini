@@ -40,9 +40,11 @@ if ! "$APP_BIN" ctl health >/dev/null 2>&1; then
 fi
 
 if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+  set +u
   # shellcheck disable=SC1091
-  source "$HOME/.nvm/nvm.sh"
+  source "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
   nvm use 24 >/dev/null 2>&1 || true
+  set -u
 fi
 
 DSH_CWD="${DSH_REPO_DIR:-}"

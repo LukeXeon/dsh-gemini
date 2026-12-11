@@ -182,6 +182,7 @@ pub struct AppState {
 #[derive(Default)]
 pub(super) struct McpLease {
     pub(super) active_peer: Option<u64>,
+    pub(super) peer_pid: Option<i32>,
     pub(super) last_reg: Option<RegisterMcpRequest>,
 }
 
@@ -488,6 +489,7 @@ impl AppState {
             let mut lease = self.mcp_lease.lock();
             if lease.active_peer == Some(peer_id) {
                 lease.active_peer = None;
+                lease.peer_pid = None;
                 lease.last_reg = None;
                 true
             } else {
@@ -506,8 +508,9 @@ impl AppState {
         &self,
         req: RegisterMcpRequest,
         peer_id: Option<u64>,
+        peer_pid: Option<i32>,
     ) -> Result<RegisterMcpResponse, String> {
-        self.apply_mcp_registration_with(req, peer_id, |name, url, token, desc| {
+        self.apply_mcp_registration_with(req, peer_id, peer_pid, |name, url, token, desc| {
             setup::ensure_registered(name, url, token, desc).map_err(|e| e.to_string())
         })
     }
@@ -516,6 +519,7 @@ impl AppState {
         &self,
         req: RegisterMcpRequest,
         peer_id: Option<u64>,
+        peer_pid: Option<i32>,
         register_fn: F,
     ) -> Result<RegisterMcpResponse, String>
     where
@@ -529,19 +533,32 @@ impl AppState {
         let changed = {
             let mut lease = self.mcp_lease.lock();
             if let Some(pid) = peer_id {
-                if lease.active_peer.is_some_and(|p| p != pid) && lease.last_reg.is_some() {
-                    log::debug!(
-                        "ignoring competing MCP registration from XPC peer #{pid}; lease already held"
-                    );
-                    return Ok(RegisterMcpResponse {
-                        changed: false,
-                        restarted: false,
-                    });
+                if let (Some(active_peer), Some(existing_reg)) =
+                    (lease.active_peer, lease.last_reg.as_ref())
+                {
+                    if active_peer != pid {
+                        let same_process = peer_pid.is_some() && lease.peer_pid == peer_pid;
+                        let same_url = existing_reg.server_url == req.server_url;
+                        if !same_process && !same_url {
+                            log::debug!(
+                                "ignoring competing MCP registration from XPC peer #{pid} (pid={peer_pid:?}); lease already held by peer #{active_peer} (pid={:?})",
+                                lease.peer_pid
+                            );
+                            return Ok(RegisterMcpResponse {
+                                changed: false,
+                                restarted: false,
+                            });
+                        }
+                        log::info!(
+                            "XPC peer #{pid} (pid={peer_pid:?}) took over MCP lease from peer #{active_peer} (same_process={same_process}, same_url={same_url})"
+                        );
+                    }
                 }
             }
             let changed = register_fn(&name, &req.server_url, &req.token, &req.description)?;
             if let Some(pid) = peer_id {
                 lease.active_peer = Some(pid);
+                lease.peer_pid = peer_pid;
             }
             lease.last_reg = Some(req.clone());
             changed
@@ -559,7 +576,7 @@ impl AppState {
             "尚未收到 DSH 插件的 MCP 端口协商，请确保 dsh web 正在运行".to_string()
         })?;
         req.restart_if_changed = true;
-        self.apply_mcp_registration(req, None)
+        self.apply_mcp_registration(req, None, None)
     }
 
     pub fn on_driver_event(self: &Arc<Self>, ev: DriverEvent) {

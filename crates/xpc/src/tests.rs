@@ -212,3 +212,43 @@ async fn immediate_finish_and_cancelled_open_stream_future_do_not_drop_or_spin()
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn stream_eof_ack_timeout_is_relaxed_and_disconnect_exits_fast() {
+    assert_eq!(STREAM_EOF_ACK_TIMEOUT, Duration::from_millis(1_500));
+
+    let finished_flag = Arc::new(AtomicBool::new(false));
+    let finished_srv = finished_flag.clone();
+    let handler: XpcRequestHandler = Arc::new(move |req| {
+        let flag = finished_srv.clone();
+        Box::pin(async move {
+            let stream = req.stream.expect("stream sender");
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                stream.finish();
+                stream.closed().await;
+                flag.store(true, Ordering::Release);
+            });
+            Ok(br#"{"ok":true}"#.to_vec())
+        })
+    });
+
+    let (server, endpoint) =
+        XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler).unwrap();
+    let client = XpcClient::connect_endpoint(&endpoint).unwrap();
+    let stream = client
+        .open_stream("finish_after_drop", b"{}", Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    // Drop client stream before server calls `finish()`; server must exit quickly rather than wait 1.5s.
+    drop(stream);
+    let start = std::time::Instant::now();
+    while !finished_flag.load(Ordering::Acquire) && start.elapsed() < Duration::from_millis(800) {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        finished_flag.load(Ordering::Acquire),
+        "disconnected stream finish must exit immediately without waiting full EOF ACK timeout"
+    );
+    server.shutdown();
+}

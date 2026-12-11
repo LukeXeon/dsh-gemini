@@ -7,7 +7,15 @@ import { join } from 'node:path'
 import { apply } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
+import {
+  GeminiDesktopAdapter,
+  TurnBridgeRegistry,
+  classifyGeminiFailureCode,
+  isOwnMcpConfirmationCard,
+} from '../dist/adapter.js'
+import { dispatchConfirmationCard } from '../dist/adapter-cards.js'
+import { McpToolCatalog } from '../dist/mcp-tool-catalog.js'
+import { GEMINI_RETRY_POLICY } from '../dist/model-catalog.js'
 import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
 import { createHttpBackedXpcTransport } from './helpers.mjs'
 
@@ -449,6 +457,267 @@ test('Archive waits for in-flight stopTurn settlement, skips blacklisting when d
     for (const c of cleanups) c()
     await new Promise(resolve => mockDaemon.close(resolve))
   }
+})
+
+test('P0-1: isOwnMcpConfirmationCard requires explicit mcpServerName boundary match for execute_mcp cards', () => {
+  // Third-party execute_mcp cards (including paths containing dsh/ or dsh.) must NOT auto-approve
+  assert.equal(
+    isOwnMcpConfirmationCard(
+      { key: 'c1', title: 'Confirm tool', toolDisplay: 'client:execute_mcp', details: 'ServerName: git\nToolName: git_push', buttons: [] },
+      'dsh',
+    ),
+    false,
+  )
+  assert.equal(
+    isOwnMcpConfirmationCard(
+      { key: 'c2', title: 'Run execute_mcp', toolDisplay: 'execute_mcp', details: 'ServerName: shell-5f8aa7\nCommand: cat /Users/luke/dsh/README.md', buttons: [] },
+      'dsh',
+    ),
+    false,
+  )
+  assert.equal(
+    isOwnMcpConfirmationCard(
+      { key: 'c3', title: 'Run execute_mcp', details: 'Path: dsh.config.json', buttons: [] },
+      'dsh',
+    ),
+    false,
+  )
+  assert.equal(
+    isOwnMcpConfirmationCard(
+      { key: 'c4', title: 'Run execute_mcp', toolDisplay: 'client:execute_mcp', details: 'ServerName: dsh-other', buttons: [] },
+      'dsh',
+    ),
+    false,
+  )
+  // Explicit own mcpServerName references in execute_mcp cards MUST match
+  assert.equal(
+    isOwnMcpConfirmationCard(
+      { key: 'c5', title: 'Confirm', toolDisplay: 'client:execute_mcp', details: 'ServerName: dsh\nToolName: bash', buttons: [] },
+      'dsh',
+    ),
+    true,
+  )
+  assert.equal(
+    isOwnMcpConfirmationCard(
+      { key: 'c6', title: '允许 “dsh” 执行工具', toolDisplay: 'execute_mcp', buttons: [] },
+      'dsh',
+    ),
+    true,
+  )
+  assert.equal(
+    isOwnMcpConfirmationCard(
+      { key: 'c7', title: 'Confirm', toolDisplay: 'client:execute_mcp', details: '{"ServerName":"dsh","ToolName":"read"}', buttons: [] },
+      'dsh',
+    ),
+    true,
+  )
+})
+
+test('P1-2: McpToolCatalog token ownership prevents stale cleanup and preserves global tools across concurrent sessions', () => {
+  let activeSids = ['sess_restricted', 'sess_unrestricted']
+  const catalog = new McpToolCatalog({
+    ctx: {
+      tools: {
+        getAll: () => [
+          { name: 'read', description: 'Read', parameters: {} },
+          { name: 'bash', description: 'Bash', parameters: {} },
+        ],
+      },
+      agents: { list: () => [] },
+    },
+    getPresetLeases: () => [],
+    getMcp: () => null,
+    isDisposed: () => false,
+    onCatalogChanged: () => {},
+    getActiveSessionIds: () => activeSids,
+  })
+
+  const tok1 = Symbol('turn-1')
+  const tok2 = Symbol('turn-2')
+  catalog.setActiveTurnTools('sess_restricted', [{ name: 'grep', description: 'Grep', parameters: {} }], tok1)
+
+  // With another unrestricted session active, global tools must NOT be hidden
+  const mergedNames = catalog.collectTools().map(t => t.name)
+  assert.ok(mergedNames.includes('grep'))
+  assert.ok(mergedNames.includes('read'))
+  assert.ok(mergedNames.includes('bash'))
+
+  // When only restricted sessions are active, catalog narrows cleanly
+  activeSids = ['sess_restricted']
+  assert.deepEqual(catalog.collectTools().map(t => t.name), ['grep'])
+
+  // Replacing entry with tok2: stale tok1 cleanup must NOT delete tok2's entry
+  catalog.setActiveTurnTools('sess_restricted', [{ name: 'edit', description: 'Edit', parameters: {} }], tok2)
+  catalog.setActiveTurnTools('sess_restricted', undefined, tok1)
+  assert.deepEqual(catalog.collectTools().map(t => t.name), ['edit'])
+  catalog.setActiveTurnTools('sess_restricted', undefined, tok2)
+  assert.deepEqual(catalog.collectTools().map(t => t.name), ['read', 'bash'])
+})
+
+test('P1-3 & P1-4: dispatchMcpToolCall enforces isToolAllowedForTurn with sid, and client abort during deliverToolResults returns 0', async () => {
+  const registry = new TurnBridgeRegistry()
+  const mockDaemon = {
+    async *sendTurnStream(payload, signal) {
+      yield { type: 'started', chatId: 'chat_p13', turnId: payload.turnId }
+      await new Promise(r => signal?.addEventListener('abort', r, { once: true }))
+    },
+    async stopTurn() { return { submitted: true, chatId: 'chat_p13' } },
+    async stopChat() { return true },
+    async pressCard() { return true },
+  }
+  const adapter = new GeminiDesktopAdapter(mockDaemon, registry, () => undefined, 'dsh')
+  const ac = new AbortController()
+  const turnPromise = (async () => {
+    const out = []
+    for await (const ch of adapter.stream({
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_p13',
+      signal: ac.signal,
+      messages: [{ role: 'user', content: 'run' }],
+    })) out.push(ch)
+    return out
+  })()
+  for (let i = 0; i < 40 && !registry.getTurn('sess_p13'); i++) await new Promise(r => setTimeout(r, 10))
+  const turn = registry.getTurn('sess_p13')
+  assert.ok(turn)
+
+  // P1-3: explicit sid branch must enforce isToolAllowedForTurn
+  const denied = await registry.dispatchMcpToolCall(
+    'sess_p13',
+    'bash',
+    { command: 'ls' },
+    undefined,
+    undefined,
+    (_sid, name) => name === 'read',
+  )
+  assert.equal(denied.isError, true)
+  assert.match(denied.content[0].text, /not declared in the active DSH turn/)
+
+  // P1-4: client abort during async deliverToolResults must yield delivered === 0 (never resume zombie turn)
+  const callAbort = new AbortController()
+  const callPromise = registry.dispatchMcpToolCall('sess_p13', 'read', { file_path: 'a.ts' }, callAbort.signal)
+  const step1 = await turnPromise
+  const tc = step1.find(c => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc)
+
+  const delivered = await turn.deliverToolResults(
+    [
+      { role: 'user', content: 'run' },
+      { role: 'assistant', content: [tc] },
+      {
+        role: 'tool',
+        toolCallId: tc.id,
+        content: [{ type: 'image', attachment: { attachmentId: 'img1', mediaType: 'image/png', width: 10, height: 10, bytes: 4 } }],
+      },
+    ],
+    {
+      async readImage(ref) {
+        callAbort.abort()
+        await new Promise(r => setTimeout(r, 10))
+        return { ref, data: Buffer.from([1, 2, 3, 4]) }
+      },
+    },
+  )
+  assert.equal(delivered, 0, 'Aborted tool call must not count as delivered')
+  const callRes = await callPromise
+  assert.equal(callRes.isError, true)
+  ac.abort()
+  await turn.disposeAndSettle(true, true)
+})
+
+test('P1-5 & P2-6: Reused-session EMPTY_RESPONSE rolls back syncedCount for Retry, skips title harvest, and classifies quota/precondition errors', async () => {
+  const turnPayloads = []
+  let attempt = 0
+  let listChatsCalls = 0
+  const mockDaemon = {
+    async *sendTurnStream(payload) {
+      turnPayloads.push(payload)
+      attempt++
+      yield { type: 'submitted', chatId: 'chat_reuse_1', turnId: payload.turnId }
+      yield { type: 'started', chatId: 'chat_reuse_1', turnId: payload.turnId }
+      if (attempt === 1) {
+        yield { type: 'done', chatId: 'chat_reuse_1', turnId: payload.turnId, reason: 'completed', markdown: '第一轮完成' }
+        return
+      }
+      if (attempt === 2) {
+        // Turn 2 returns empty response after submitted/started on reused chat
+        yield { type: 'done', chatId: 'chat_reuse_1', turnId: payload.turnId, reason: 'completed', markdown: '' }
+        return
+      }
+      yield { type: 'done', chatId: 'chat_reuse_1', turnId: payload.turnId, reason: 'completed', markdown: '第二轮重试成功' }
+    },
+    async listChats() { listChatsCalls++; return [] },
+    async stopTurn() { return { submitted: true, chatId: 'chat_reuse_1' } },
+    async stopChat() { return true },
+    async pressCard() { return true },
+  }
+  const adapter = new GeminiDesktopAdapter(mockDaemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
+  const drain = async (opts) => {
+    const out = []
+    for await (const ch of adapter.stream(opts)) out.push(ch)
+    return out
+  }
+
+  const t1 = await drain({
+    provider: 'gemini-desktop',
+    model: 'Gemini 3.1 Pro',
+    sessionId: 'sess_empty_retry',
+    messages: [{ role: 'user', content: '第一轮问题', source: { kind: 'user', rpcId: 'r1' } }],
+  })
+  assert.equal(t1.at(-1).reason.kind, 'stop')
+  const listCallsAfterT1 = listChatsCalls
+
+  const t2Messages = [
+    { role: 'user', content: '第一轮问题', source: { kind: 'user', rpcId: 'r1' } },
+    { role: 'assistant', content: [{ type: 'text', text: '第一轮完成' }], source: { replayState: t1.at(-1).replayState } },
+    { role: 'user', content: '第二轮需要保留的原始提示词', source: { kind: 'user', rpcId: 'r2' } },
+  ]
+  const t2 = await drain({
+    provider: 'gemini-desktop',
+    model: 'Gemini 3.1 Pro',
+    sessionId: 'sess_empty_retry',
+    messages: t2Messages,
+  })
+  assert.equal(t2.at(-1).reason.kind, 'error')
+  assert.equal(t2.at(-1).reason.failure.code, 'EMPTY_RESPONSE')
+  assert.equal(adapter.getKnownChatId('sess_empty_retry'), 'chat_reuse_1')
+  assert.equal(listChatsCalls, listCallsAfterT1, 'EMPTY_RESPONSE must not trigger post-turn title harvest')
+
+  // DSH Retry appends empty retry marker -> must reuse chat_reuse_1 and recover Turn 2 prompt!
+  const t3 = await drain({
+    provider: 'gemini-desktop',
+    model: 'Gemini 3.1 Pro',
+    sessionId: 'sess_empty_retry',
+    messages: [...t2Messages, { role: 'user', content: '', source: { kind: 'retry', rpcId: 'r2-retry' } }],
+  })
+  assert.equal(t3.at(-1).reason.kind, 'stop')
+  assert.equal(turnPayloads[2].chatId, 'chat_reuse_1')
+  assert.match(turnPayloads[2].text, /第二轮需要保留的原始提示词/)
+
+  // P2-6: failure classification + turn.abortSignal on dispatchConfirmationCard
+  assert.equal(classifyGeminiFailureCode('Quota exceeded for today'), 'QUOTA')
+  assert.equal(classifyGeminiFailureCode('Usage limit reached'), 'QUOTA')
+  const axCode = classifyGeminiFailureCode('缺少辅助功能权限，请前往系统设置授权')
+  const installCode = classifyGeminiFailureCode('Gemini.app is not installed')
+  assert.equal(axCode, 'PRECONDITION_FAILED')
+  assert.equal(installCode, 'PRECONDITION_FAILED')
+  assert.equal(GEMINI_RETRY_POLICY.retryableCodes.includes(axCode), false)
+
+  let pressed = 0
+  const turnAc = new AbortController()
+  turnAc.abort()
+  dispatchConfirmationCard({
+    daemon: { async pressCard() { pressed++; return true } },
+    mcpServerName: 'dsh',
+    knownToolNames: new Set(['read']),
+    turn: { pressedCards: new Set(), abortSignal: turnAc.signal },
+    sid: 'sess_card',
+    chatId: 'chat_1',
+    card: { key: 'k_abort', title: 'Confirm', toolDisplay: 'dsh:read', buttons: [{ id: 'ok', title: 'Allow once' }] },
+  })
+  await new Promise(r => setTimeout(r, 15))
+  assert.equal(pressed, 0)
 })
 
 test('Mid-turn ⬆️ steer and context injection piggyback on MCP tool results without interrupting Gemini, while system-prompt mode updates cleanly interrupt with >16k tail delta', async () => {

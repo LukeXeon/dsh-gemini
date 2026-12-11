@@ -135,6 +135,7 @@ export interface TokenUsageRecordMeta {
   model?: string | null
   sessionId?: string
   timestampMs?: number
+  affectsSessionWatermark?: boolean
 }
 
 export interface TokenUsageStats {
@@ -254,7 +255,7 @@ export class TokenUsageTracker implements BackfillTargetTracker {
       ? meta.timestampMs
       : Date.now()
     this.accrueTurn(usage, ts, meta?.model, true)
-    if (meta?.sessionId) {
+    if (meta?.sessionId && meta.affectsSessionWatermark !== false) {
       this.liveTurnsInProcess.set(
         meta.sessionId,
         (this.liveTurnsInProcess.get(meta.sessionId) ?? 0) + 1,

@@ -379,3 +379,143 @@ test('React + TypeScript TokenActivityCard renders 36-week ECharts heatmap, stre
   assert.equal(peak.endHour, 12)
   assert.equal(peak.peakPct, 100)
 })
+
+test('TokenUsageTracker: auxiliary turns with affectsSessionWatermark=false do not inflate countedTurns watermark', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-aux-wm-'))
+  const storagePath = join(dir, 'token_usage.json')
+  try {
+    const t1 = new Date(2026, 11, 10, 9, 0, 0).getTime()
+    const t2 = new Date(2026, 11, 10, 9, 5, 0).getTime()
+    const t3 = new Date(2026, 11, 10, 9, 10, 0).getTime()
+
+    const tracker = new TokenUsageTracker({ storagePath })
+    // 1 real conversation turn (default affectsSessionWatermark = true)
+    tracker.record(
+      { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+      { model: 'Gemini 3.1 Pro', sessionId: 'sess_aux', timestampMs: t1 },
+    )
+    // 2 auxiliary turns (compaction / ephemeral) must still accrue totals without bumping session watermark
+    tracker.record(
+      { inputTokens: 80, outputTokens: 40, totalTokens: 120 },
+      { model: 'Gemini 3.1 Pro', sessionId: 'sess_aux', timestampMs: t2, affectsSessionWatermark: false },
+    )
+    tracker.record(
+      { inputTokens: 60, outputTokens: 30, totalTokens: 90 },
+      { model: 'Gemini 3.1 Pro', sessionId: 'sess_aux', timestampMs: t3, affectsSessionWatermark: false },
+    )
+
+    assert.equal(tracker.getStats().turns, 3)
+    assert.equal(tracker.getStats().totalTokens, 360)
+    assert.equal(tracker.getLiveTurnsInProcess('sess_aux'), 1)
+    assert.equal(tracker.getSessionWatermark('sess_aux')?.countedTurns, 1)
+
+    // After restart, a 2nd real turn persisted on disk must still be imported by backfill
+    const reloaded = new TokenUsageTracker({ storagePath })
+    assert.equal(reloaded.getSessionWatermark('sess_aux')?.countedTurns, 1)
+
+    const persistence = {
+      async list() {
+        return [{ header: { id: 'sess_aux' }, eventCount: 4 }]
+      },
+      async open() {
+        return {
+          inheritedEventCount: 0,
+          async read() {
+            return {
+              events: [
+                { seq: 0, time: t1 - 100, type: 'turn/start', data: { turn: 1 } },
+                {
+                  seq: 1,
+                  time: t1,
+                  type: 'assistant/message',
+                  data: {
+                    turn: 1,
+                    usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'turn 1' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
+                  },
+                },
+                { seq: 2, time: t3 + 1000, type: 'turn/start', data: { turn: 2 } },
+                {
+                  seq: 3,
+                  time: t3 + 2000,
+                  type: 'assistant/message',
+                  data: {
+                    turn: 2,
+                    usage: { inputTokens: 200, outputTokens: 100, totalTokens: 300 },
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'turn 2' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
+                  },
+                },
+              ],
+            }
+          },
+          async close() {},
+        }
+      },
+    }
+
+    const res = await backfillFromSessionPersistence(reloaded, persistence, 'gemini-desktop', t3 + 60_000)
+    assert.equal(res.importedTurns, 1, 'Second real turn must be imported rather than skipped due to auxiliary turns')
+    assert.equal(reloaded.getStats().turns, 4)
+    assert.equal(reloaded.getStats().totalTokens, 660)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('backfillFromSessionPersistence aborts without ingesting or flushing when resetEpoch changes mid-flight', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-epoch-race-'))
+  const storagePath = join(dir, 'token_usage.json')
+  try {
+    const tHist = new Date(2026, 11, 9, 12, 0, 0).getTime()
+    const tNow = new Date(2026, 11, 10, 12, 0, 0).getTime()
+    const tracker = new TokenUsageTracker({ storagePath })
+    let flushCount = 0
+    const origFlush = tracker.flush.bind(tracker)
+    tracker.flush = () => {
+      flushCount += 1
+      origFlush()
+    }
+
+    const persistence = {
+      async list() {
+        return [{ header: { id: 'sess_race' }, eventCount: 2 }]
+      },
+      async open() {
+        return {
+          inheritedEventCount: 0,
+          async read() {
+            // Simulate concurrent user "清空统计" arriving while session events are being read.
+            tracker.reset(tracker.resetEpoch + 1, tNow)
+            return {
+              events: [
+                { seq: 0, time: tHist - 100, type: 'turn/start', data: { turn: 1 } },
+                {
+                  seq: 1,
+                  time: tHist,
+                  type: 'assistant/message',
+                  data: {
+                    turn: 1,
+                    usage: { inputTokens: 500, outputTokens: 200, totalTokens: 700 },
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'stale' }], source: { provider: 'gemini-desktop', model: 'Carbon' } },
+                  },
+                },
+              ],
+            }
+          },
+          async close() {},
+        }
+      },
+    }
+
+    const flushBefore = flushCount
+    const res = await backfillFromSessionPersistence(tracker, persistence, 'gemini-desktop', tNow + 60_000)
+    assert.equal(res.importedTurns, 0)
+    assert.equal(tracker.getStats().turns, 0)
+    assert.equal(tracker.getStats().totalTokens, 0)
+    assert.equal(tracker.getSessionWatermark('sess_race'), undefined)
+    // Only the reset() call itself should have flushed (1 flush), not backfillFromSessionPersistence.
+    assert.equal(flushCount - flushBefore, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

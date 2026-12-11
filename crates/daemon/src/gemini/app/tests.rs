@@ -167,3 +167,35 @@ fn own_panel_focus_records_cached_window_id_without_ax_ipc() {
     set_own_panel_window_id(0);
     set_own_panel_visible(false);
 }
+
+#[test]
+fn restore_window_id_prefers_cached_wid_before_cross_process_ax_fallback() {
+    let mut fallback_called = false;
+    let cached = Some(FocusTarget {
+        pid: 321,
+        wid: Some(777),
+    });
+    let wid = select_restore_window_id(321, None, cached, |_| {
+        fallback_called = true;
+        Some(999)
+    });
+    assert_eq!(wid, Some(777));
+    assert!(
+        !fallback_called,
+        "must reuse cached.wid without cross-process AX IPC"
+    );
+
+    // When preferred has its own wid, preferred wins over cached.
+    let preferred = Some(FocusTarget {
+        pid: 321,
+        wid: Some(888),
+    });
+    let wid2 = select_restore_window_id(321, preferred, cached, |_| {
+        panic!("fallback must not run when preferred.wid is present");
+    });
+    assert_eq!(wid2, Some(888));
+
+    // When neither preferred nor cached has a matching wid, fallback runs.
+    let wid3 = select_restore_window_id(321, None, None, |_| Some(555));
+    assert_eq!(wid3, Some(555));
+}

@@ -325,6 +325,48 @@ export function buildOpenCodeShapedBody(
   return JSON.stringify(payload)
 }
 
+const MAX_RAW_BUF_OK_CHARS = 64_000
+const MAX_RAW_BUF_ERR_CHARS = 4_096
+
+function parseRetryAfterHeaderMs(headerValue: string | null | undefined, nowMs = Date.now()): number | undefined {
+  if (!headerValue) return undefined
+  const trimmed = headerValue.trim()
+  if (!trimmed) return undefined
+  const seconds = Number(trimmed)
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.trunc(seconds * 1_000)
+  }
+  const dateMs = Date.parse(trimmed)
+  if (Number.isFinite(dateMs)) {
+    const deltaMs = dateMs - nowMs
+    if (deltaMs > 0) return Math.trunc(deltaMs)
+  }
+  return undefined
+}
+
+function resolveSseErrorStatus(parsed: {
+  error?: { message?: string; type?: string; status?: unknown; code?: unknown; status_code?: unknown }
+  status?: unknown
+}): number {
+  const candidates = [
+    parsed.error?.status,
+    parsed.error?.status_code,
+    parsed.error?.code,
+    parsed.status,
+  ]
+  for (const cand of candidates) {
+    const n = typeof cand === 'number' ? cand : Number(cand)
+    if (Number.isInteger(n) && n >= 400 && n <= 599) {
+      return n
+    }
+  }
+  const desc = `${parsed.error?.type ?? ''} ${parsed.error?.message ?? ''}`.toLowerCase()
+  if (desc.includes('rate_limit') || desc.includes('rate limit') || desc.includes('too many requests')) {
+    return 429
+  }
+  return 502
+}
+
 export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): Promise<OpenCodeRawResponse> {
   const bunBin = input.bunExecutable === undefined ? findLocalBunExecutable() : input.bunExecutable
   if (!bunBin) {
@@ -344,6 +386,8 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 
+    const stdoutDecoder = new TextDecoder('utf-8')
+    const stderrDecoder = new TextDecoder('utf-8')
     let settled = false
     let metaParsed = false
     let status = 0
@@ -388,8 +432,9 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
     })
 
     child.stderr.on('data', (chunk: Buffer) => {
-      if (stderrText.length < 1024) {
-        stderrText += chunk.toString('utf8')
+      const text = stderrDecoder.decode(chunk, { stream: true })
+      if (stderrText.length < 1024 && text) {
+        stderrText += text.slice(0, 1024 - stderrText.length)
       }
     })
 
@@ -397,6 +442,7 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
       onEvent(event) {
         if (settled) return
         sawSseData = true
+        rawBuf = ''
         const dataStr = event.data.trim()
         if (!dataStr) return
         if (dataStr === '[DONE]') {
@@ -406,12 +452,13 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
         }
         try {
           const parsed = JSON.parse(dataStr) as {
-            error?: { message?: string; type?: string }
+            error?: { message?: string; type?: string; status?: unknown; code?: unknown; status_code?: unknown }
+            status?: unknown
             choices?: Array<{ delta?: { content?: unknown }; message?: { content?: unknown } }>
           }
           if (parsed.error) {
             finishOk({
-              status: 429,
+              status: resolveSseErrorStatus(parsed),
               contentType,
               retryAfterMs,
               rawErrorBody: JSON.stringify(parsed),
@@ -444,14 +491,21 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
     })
 
     const processSseChunk = (text: string) => {
-      rawBuf += text
-      if (status < 200 || status >= 300) return
+      if (!text) return
+      if (status < 200 || status >= 300) {
+        if (rawBuf.length < MAX_RAW_BUF_ERR_CHARS) {
+          rawBuf += text.slice(0, MAX_RAW_BUF_ERR_CHARS - rawBuf.length)
+        }
+        return
+      }
       sseParser.feed(text)
+      if (!sawSseData && rawBuf.length < MAX_RAW_BUF_OK_CHARS) {
+        rawBuf += text.slice(0, MAX_RAW_BUF_OK_CHARS - rawBuf.length)
+      }
     }
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (settled) return
-      const str = chunk.toString('utf8')
+    const handleStdoutText = (str: string) => {
+      if (!str || settled) return
       if (!metaParsed) {
         rawBuf += str
         const nl = rawBuf.indexOf('\n')
@@ -468,10 +522,7 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
           }
           status = meta.status
           contentType = meta.contentType
-          const ra = Number(meta.retryAfter)
-          if (Number.isFinite(ra) && ra > 0) {
-            retryAfterMs = Math.trunc(ra * 1000)
-          }
+          retryAfterMs = parseRetryAfterHeaderMs(meta.retryAfter)
         } catch (err) {
           finishErr(new Error(`Invalid bun transport metadata: ${String(err)}`))
           return
@@ -482,10 +533,24 @@ export async function runOpenCodeBunCompletion(input: OpenCodeCompletionInput): 
       } else {
         processSseChunk(str)
       }
+    }
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (settled) return
+      handleStdoutText(stdoutDecoder.decode(chunk, { stream: true }))
     })
 
     child.on('close', (code) => {
       if (settled) return
+      const stderrTail = stderrDecoder.decode()
+      if (stderrText.length < 1024 && stderrTail) {
+        stderrText += stderrTail.slice(0, 1024 - stderrText.length)
+      }
+      const stdoutTail = stdoutDecoder.decode()
+      if (stdoutTail) {
+        handleStdoutText(stdoutTail)
+        if (settled) return
+      }
       if (!metaParsed) {
         finishErr(new Error(`bun fetch exited (${code ?? 'signal'}): ${stderrText.trim() || 'no response'}`))
         return

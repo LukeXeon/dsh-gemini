@@ -261,6 +261,45 @@ export class SessionSyncStore {
   }
 
   /**
+   * Rolls back `sessionSyncState.syncedCount` after a reused-session or bound-chat turn fails
+   * with zero emitted output blocks, while keeping the bound `geminiChatId` (avoiding duplicate
+   * Gemini chats) and preserving `sessionDelivered` so DSH Retry recovers the retried prompt & images.
+   */
+  rollbackFailedTurnSync(
+    sid: string,
+    prevSync: GeminiReplayState | undefined,
+    boundChatId: string | undefined,
+    prevDelivered?: number,
+  ): void {
+    const chatId = (boundChatId && !this.deletedChatIds.has(boundChatId))
+      ? boundChatId
+      : (prevSync && !this.deletedChatIds.has(prevSync.geminiChatId) ? prevSync.geminiChatId : undefined)
+    if (prevSync && chatId) {
+      this.sessionSyncState.set(sid, {
+        ...prevSync,
+        geminiChatId: chatId,
+        sessionId: sid,
+      })
+    } else if (chatId) {
+      this.sessionSyncState.set(sid, {
+        geminiChatId: chatId,
+        syncedCount: 0,
+        sessionId: sid,
+      })
+      if (prevDelivered !== undefined && prevDelivered > 0) {
+        this.sessionDelivered.set(sid, prevDelivered)
+      } else {
+        this.sessionDelivered.delete(sid)
+        this.sessionDeliveredCompaction.delete(sid)
+      }
+    } else {
+      this.restoreSnapshot(sid, prevSync, prevDelivered)
+      return
+    }
+    this.persist()
+  }
+
+  /**
    * Restores pre-turn sync & delivered watermarks when a turn fails with zero emitted output
    * before establishing a valid sidebar `chatId`, ensuring DSH's native Retry re-sends the turn.
    */

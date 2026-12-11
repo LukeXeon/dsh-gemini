@@ -309,26 +309,46 @@ impl Driver {
     }
 
     pub fn transcript_from(&self, pane: &ChatPane, n: usize) -> Result<Vec<Row>> {
-        let trees = self.transcript_trees_from(pane, n);
-        Ok(ui::parse_rows(self.sel()?, &trees))
+        self.transcript_from_with_raw_count(pane, n)
+            .map(|(rows, _)| rows)
+    }
+
+    /// Parse the last `n` `AXRow`s of `pane`'s transcript table and also return the total
+    /// raw `AXRow` count in the table so callers can widen `n` until the target row or table head.
+    pub fn transcript_from_with_raw_count(
+        &self,
+        pane: &ChatPane,
+        n: usize,
+    ) -> Result<(Vec<Row>, usize)> {
+        let (trees, total_raw) = self.transcript_trees_from_with_count(pane, n);
+        Ok((ui::parse_rows(self.sel()?, &trees), total_raw))
     }
 
     pub(super) fn transcript_trees_from(&self, pane: &ChatPane, n: usize) -> Vec<Tree> {
+        self.transcript_trees_from_with_count(pane, n).0
+    }
+
+    pub(super) fn transcript_trees_from_with_count(
+        &self,
+        pane: &ChatPane,
+        n: usize,
+    ) -> (Vec<Tree>, usize) {
         let Some(table) = pane.transcript_table.as_ref() else {
-            return vec![];
+            return (vec![], 0);
         };
         let rows: Vec<El> = table
             .children()
             .into_iter()
             .filter(|r| r.str_attr("AXRole").as_deref() == Some("AXRow"))
             .collect();
-        let start = rows.len().saturating_sub(n);
+        let total_raw = rows.len();
+        let start = total_raw.saturating_sub(n);
         let mut trees = Vec::new();
         for r in &rows[start..] {
             let mut budget = 2000;
             trees.push(r.tree(24, &mut budget, &|_| false));
         }
-        trees
+        (trees, total_raw)
     }
 
     pub(super) fn pane_has_no_transcript_rows(pane: &ChatPane) -> bool {
@@ -497,31 +517,7 @@ impl Driver {
         let want_prefix: String = norm(text).chars().take(32).collect();
         let find_new_chat_id = || -> Option<String> {
             let entries = self.sidebar_fresh();
-            if let Some(sel_new) = entries
-                .iter()
-                .find(|e| e.selected && !before.contains(&e.chat_id))
-            {
-                return Some(sel_new.chat_id.clone());
-            }
-            let any_old_selected = entries
-                .iter()
-                .any(|e| e.selected && before.contains(&e.chat_id));
-            entries
-                .iter()
-                .enumerate()
-                .find(|(idx, e)| {
-                    if before.contains(&e.chat_id) {
-                        return false;
-                    }
-                    if !any_old_selected || *idx == 0 {
-                        return true;
-                    }
-                    let nt = norm(&e.title);
-                    e.title.trim_start().starts_with("[DSH ")
-                        || matches!(e.badge, Some(ui::Badge::InProgress))
-                        || (!want_prefix.is_empty() && nt.starts_with(&want_prefix))
-                })
-                .map(|(_, e)| e.chat_id.clone())
+            match_new_chat_id(&entries, &before, &want_prefix)
         };
 
         let wait_start = Instant::now();
@@ -620,6 +616,9 @@ impl Driver {
             }
 
             if wait_start.elapsed() >= Duration::from_secs(12) {
+                if self.pane().ok().is_some_and(|p| p.stop.is_some()) {
+                    let _ = self.stop_current_pane();
+                }
                 bail!("消息已发送，但没有在 Gemini 侧栏里找到新对话");
             }
             sleep_ms(200);
@@ -777,6 +776,36 @@ fn decide_sidebar_heal_action(
     }
 }
 
+fn match_new_chat_id(
+    entries: &[SidebarEntry],
+    before: &HashSet<String>,
+    want_prefix: &str,
+) -> Option<String> {
+    if let Some(sel_new) = entries
+        .iter()
+        .find(|e| e.selected && !before.contains(&e.chat_id))
+    {
+        return Some(sel_new.chat_id.clone());
+    }
+    entries
+        .iter()
+        .enumerate()
+        .find(|(idx, e)| {
+            if before.contains(&e.chat_id) {
+                return false;
+            }
+            let in_progress = matches!(e.badge, Some(ui::Badge::InProgress));
+            if *idx == 0 && in_progress {
+                return true;
+            }
+            let nt = norm(&e.title);
+            e.title.trim_start().starts_with("[DSH ")
+                || in_progress
+                || (!want_prefix.is_empty() && nt.starts_with(want_prefix))
+        })
+        .map(|(_, e)| e.chat_id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +851,63 @@ mod tests {
         assert_eq!(
             decide_sidebar_heal_action(false, false, false, "hello draft"),
             SidebarHealAction::Noop
+        );
+    }
+
+    #[test]
+    fn match_new_chat_id_rejects_unrelated_unselected_entries_even_without_old_selection() {
+        let before = HashSet::from(["old_1".to_string()]);
+        let mk = |id: &str, title: &str, badge: Option<ui::Badge>, selected: bool| SidebarEntry {
+            chat_id: id.into(),
+            title: title.into(),
+            badge,
+            badge_text: None,
+            selected,
+        };
+
+        // Unselected unrelated old/lazy-loaded row at index 0 must NOT match.
+        let entries = vec![
+            mk("stale_loaded", "Old archived topic", None, false),
+            mk("old_1", "Previous", None, false),
+        ];
+        assert_eq!(match_new_chat_id(&entries, &before, "hello world"), None);
+
+        // Selected new entry matches immediately regardless of title.
+        let entries_sel = vec![
+            mk("new_sel", "Untitled", None, true),
+            mk("old_1", "Previous", None, false),
+        ];
+        assert_eq!(
+            match_new_chat_id(&entries_sel, &before, "hello world").as_deref(),
+            Some("new_sel")
+        );
+
+        // Unselected new entry with InProgress badge matches.
+        let entries_ip = vec![
+            mk("new_ip", "New task", Some(ui::Badge::InProgress), false),
+            mk("old_1", "Previous", None, true),
+        ];
+        assert_eq!(
+            match_new_chat_id(&entries_ip, &before, "hello world").as_deref(),
+            Some("new_ip")
+        );
+
+        // Unselected new entry matching `[DSH ` or prompt prefix matches.
+        let entries_dsh = vec![
+            mk("old_1", "Previous", None, true),
+            mk("new_dsh", "[DSH sid=1] hi", None, false),
+        ];
+        assert_eq!(
+            match_new_chat_id(&entries_dsh, &before, "other").as_deref(),
+            Some("new_dsh")
+        );
+        let entries_prefix = vec![
+            mk("old_1", "Previous", None, true),
+            mk("new_pref", "hello world from user", None, false),
+        ];
+        assert_eq!(
+            match_new_chat_id(&entries_prefix, &before, "hello world").as_deref(),
+            Some("new_pref")
         );
     }
 }

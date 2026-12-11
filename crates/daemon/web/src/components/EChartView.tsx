@@ -76,7 +76,7 @@ export function EChartView({
 
   useEffect(() => {
     optionRef.current = option
-    chartRef.current?.setOption(option, { notMerge: false, lazyUpdate: true })
+    chartRef.current?.setOption(option, { notMerge: true, lazyUpdate: true })
   }, [option])
 
   return (

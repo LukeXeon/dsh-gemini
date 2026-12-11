@@ -153,7 +153,7 @@ export function deriveFallbackSessionTitle(messages: readonly RequestMessage[]):
  */
 export function classifyGeminiFailureCode(message: string | undefined): string {
   if (!message) return 'SERVER'
-  if (/额度已用完|额度不足|配额已用|套餐无法继续分配任务|需要升级套餐|quota.*exhausted|usage limit|reached your.*limit|out of quota/i.test(message)) {
+  if (/额度已用完|额度不足|配额已用|套餐无法继续分配任务|需要升级套餐|quota.*(?:exhausted|exceeded)|usage limit|limit reached|reached your.*limit|out of quota/i.test(message)) {
     return 'QUOTA'
   }
   if (/需要登录|退出登录|重新登录|未登录|会话已过期|needs?_?login|sign[- ]?in required|authentication required/i.test(message)) {
@@ -164,6 +164,9 @@ export function classifyGeminiFailureCode(message: string | undefined): string {
   }
   if (/无法使用任务模式|任务模式不支持|不支持模型选项|isn[’']t available for this account/i.test(message)) {
     return 'MODEL_UNSUPPORTED'
+  }
+  if (/辅助功能权限|accessibility permission|未安装\s*gemini|未检测到\s*gemini|找不到\s*gemini\.app|gemini(?:\.app)?\s*(?:is )?not installed|cannot find gemini\.app/i.test(message)) {
+    return 'PRECONDITION_FAILED'
   }
   if (/rate[- ]?limit|too many requests|请求过于频繁|并发上限/i.test(message)) {
     return 'RATE_LIMIT'
@@ -216,6 +219,16 @@ export function pickDenyCardButton(
   })
 }
 
+function mentionsMcpServer(combinedLower: string, srvLower: string): boolean {
+  if (!srvLower || !combinedLower) return false
+  const escaped = srvLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return (
+    new RegExp(`["'“\`]${escaped}["'”\`]`).test(combinedLower)
+    || new RegExp(`(?:^|[\\s,{(\\[])(?:server_?name|mcp_?server|server)\\s*[:=]\\s*["'“\`]?${escaped}(?=$|[\\s,})\\]"'”\`])`).test(combinedLower)
+    || new RegExp(`(?<![a-z0-9_./-])${escaped}:[a-z0-9_-]`).test(combinedLower)
+  )
+}
+
 export function isOwnMcpConfirmationCard(
   card: ConfirmCardEvent,
   mcpServerName: string,
@@ -225,38 +238,26 @@ export function isOwnMcpConfirmationCard(
   const rawDetails = (card.details ?? '').trim()
   const rawTitle = (card.title ?? '').trim()
   const srv = mcpServerName.trim().toLowerCase()
+  const combined = `${rawTitle}\n${rawDetails}`.toLowerCase()
   if (rawDisplay) {
     const lower = rawDisplay.toLowerCase()
     if (
-      (srv.length > 0 && (
+      srv.length > 0 && (
         lower === srv
         || lower.startsWith(`${srv}:`)
         || lower.startsWith(`${srv}/`)
         || lower.startsWith(`${srv}.`)
-      ))
-      || lower === 'execute_mcp'
-      || lower === 'client:execute_mcp'
+      )
     ) {
       return true
+    }
+    if (lower === 'execute_mcp' || lower === 'client:execute_mcp') {
+      return mentionsMcpServer(combined, srv)
     }
     if (knownToolNames && (knownToolNames.has(rawDisplay) || knownToolNames.has(lower))) {
       return true
     }
     return false
   }
-  const combined = `${rawTitle}\n${rawDetails}`.toLowerCase()
-  if (
-    (srv.length > 0 && (
-      combined.includes(`"${srv}"`)
-      || combined.includes(`“${srv}”`)
-      || combined.includes(`'${srv}'`)
-      || combined.includes(`${srv}:`)
-      || combined.includes(`${srv}/`)
-      || combined.includes(`${srv}.`)
-    ))
-    || combined.includes('execute_mcp')
-  ) {
-    return true
-  }
-  return false
+  return mentionsMcpServer(combined, srv)
 }

@@ -414,6 +414,9 @@ impl El {
         let values = unsafe { CFRetained::from_raw(out_nn) };
         let count = values.count();
         for i in 0..count {
+            let Some(&name) = BATCH.get(i as usize) else {
+                break;
+            };
             let raw = unsafe { values.value_at_index(i) };
             if raw.is_null() {
                 continue;
@@ -422,7 +425,7 @@ impl El {
             if is_ax_error_value(v) {
                 continue;
             }
-            match BATCH[i as usize] {
+            match name {
                 "AXChildren" => kids = els_from_array(v),
                 "AXSelected" => {
                     node.selected = v
@@ -436,9 +439,9 @@ impl El {
                         .map(|b| b.value())
                         .unwrap_or(true)
                 }
-                name => {
+                other => {
                     let s = cf_to_string(v).unwrap_or_default();
-                    match name {
+                    match other {
                         "AXRole" => node.role = s,
                         "AXSubrole" => node.subrole = s,
                         "AXIdentifier" => node.id = s,

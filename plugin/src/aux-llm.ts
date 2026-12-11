@@ -84,6 +84,23 @@ const HOST_PREFERRED_MODEL_SUBSTRINGS = [
 ] as const
 
 const CATALOG_REFRESH_TTL_MS = 15 * 60 * 1_000
+const CATALOG_REFRESH_FAILURE_BACKOFF_MS = 3 * 60 * 1_000
+
+function parseRetryAfterMs(headerValue: string | null, nowMs = Date.now()): number | undefined {
+  if (!headerValue) return undefined
+  const trimmed = headerValue.trim()
+  if (!trimmed) return undefined
+  const asSeconds = Number(trimmed)
+  if (Number.isFinite(asSeconds) && asSeconds > 0) {
+    return Math.trunc(asSeconds * 1_000)
+  }
+  const parsedDateMs = Date.parse(trimmed)
+  if (Number.isFinite(parsedDateMs)) {
+    const deltaMs = parsedDateMs - nowMs
+    if (deltaMs > 0) return Math.trunc(deltaMs)
+  }
+  return undefined
+}
 
 /**
  * Fully automatic zero-config multi-tier free LLM cascade used for busy-path compaction:
@@ -112,10 +129,12 @@ export class FreeAuxClient {
   private kiloModels: string[] = [...DEFAULT_KILO_FREE_MODELS]
   private kiloCatalogETag: string | null = null
   private kiloCatalogFetchedAt = 0
+  private kiloCatalogNextAttemptAt = 0
   private kiloCatalogInFlight: Promise<void> | null = null
 
   private openCodeModels: string[] = [...DEFAULT_OPENCODE_FREE_MODELS]
   private openCodeCatalogFetchedAt = 0
+  private openCodeCatalogNextAttemptAt = 0
   private openCodeCatalogInFlight: Promise<void> | null = null
 
   private hostModelsCache: { provider: string; models: string[]; at: number } | null = null
@@ -302,9 +321,15 @@ export class FreeAuxClient {
 
   private maybeRefreshCatalogsInBackground(): void {
     const now = Date.now()
-    if (now - this.kiloCatalogFetchedAt >= CATALOG_REFRESH_TTL_MS && !this.kiloCatalogInFlight) {
+    if (
+      now - this.kiloCatalogFetchedAt >= CATALOG_REFRESH_TTL_MS
+      && now >= this.kiloCatalogNextAttemptAt
+      && !this.kiloCatalogInFlight
+    ) {
       this.kiloCatalogInFlight = this.refreshKiloCatalog()
-        .catch(() => undefined)
+        .catch(() => {
+          this.kiloCatalogNextAttemptAt = Date.now() + CATALOG_REFRESH_FAILURE_BACKOFF_MS
+        })
         .finally(() => {
           this.kiloCatalogInFlight = null
         })
@@ -317,6 +342,7 @@ export class FreeAuxClient {
       openCodeAvailable
       && !this.openCodeRunner
       && now - this.openCodeCatalogFetchedAt >= CATALOG_REFRESH_TTL_MS
+      && now >= this.openCodeCatalogNextAttemptAt
       && !this.openCodeCatalogInFlight
     ) {
       this.openCodeCatalogInFlight = fetchOpenCodeFreeCatalog()
@@ -324,9 +350,14 @@ export class FreeAuxClient {
           if (models.length > 0) {
             this.openCodeModels = models
             this.openCodeCatalogFetchedAt = Date.now()
+            this.openCodeCatalogNextAttemptAt = 0
+          } else {
+            this.openCodeCatalogNextAttemptAt = Date.now() + CATALOG_REFRESH_FAILURE_BACKOFF_MS
           }
         })
-        .catch(() => undefined)
+        .catch(() => {
+          this.openCodeCatalogNextAttemptAt = Date.now() + CATALOG_REFRESH_FAILURE_BACKOFF_MS
+        })
         .finally(() => {
           this.openCodeCatalogInFlight = null
         })
@@ -345,9 +376,13 @@ export class FreeAuxClient {
     })
     if (res.status === 304) {
       this.kiloCatalogFetchedAt = Date.now()
+      this.kiloCatalogNextAttemptAt = 0
       return
     }
-    if (!res.ok) return
+    if (!res.ok) {
+      this.kiloCatalogNextAttemptAt = Date.now() + CATALOG_REFRESH_FAILURE_BACKOFF_MS
+      return
+    }
     const etag = res.headers.get('etag')
     const payload = (await res.json()) as {
       data?: Array<{
@@ -365,6 +400,9 @@ export class FreeAuxClient {
       this.kiloModels = [...merged]
       if (etag) this.kiloCatalogETag = etag
       this.kiloCatalogFetchedAt = Date.now()
+      this.kiloCatalogNextAttemptAt = 0
+    } else {
+      this.kiloCatalogNextAttemptAt = Date.now() + CATALOG_REFRESH_FAILURE_BACKOFF_MS
     }
   }
 
@@ -676,10 +714,7 @@ export class FreeAuxClient {
         signal: combinedSignal,
       })
 
-      const retrySec = Number(res.headers.get('retry-after'))
-      const retryAfterMs = Number.isFinite(retrySec) && retrySec > 0
-        ? Math.trunc(retrySec * 1_000)
-        : undefined
+      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'))
 
       if (!res.ok) {
         let statusHint = ''

@@ -109,17 +109,23 @@ unsafe extern "C-unwind" fn on_display_reconfigured(
     flags: CGDisplayChangeSummaryFlags,
     user_info: *mut c_void,
 ) {
-    if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) || user_info.is_null() {
-        return;
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag)
+            || user_info.is_null()
+        {
+            return;
+        }
+        if REARRANGING_DISPLAY.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(handle) = lookup_reconfig_handle(user_info as usize) else {
+            return;
+        };
+        handle.ensure_cursor_safe();
+        super::app::on_display_topology_or_wake();
+    })) {
+        log::error!("panic caught in on_display_reconfigured: {payload:?}");
     }
-    if REARRANGING_DISPLAY.load(Ordering::Acquire) {
-        return;
-    }
-    let Some(handle) = lookup_reconfig_handle(user_info as usize) else {
-        return;
-    };
-    handle.ensure_cursor_safe();
-    super::app::on_display_topology_or_wake();
 }
 
 /// Thread-safe handle shared with the worker/driver threads.

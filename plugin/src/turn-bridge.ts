@@ -79,7 +79,7 @@ export interface PendingToolCall {
   name: string
   arguments: string
   aborted?: boolean
-  resolve: (result: McpToolResult) => void
+  resolve: (result: McpToolResult) => boolean | void
   reject: (err: Error) => void
 }
 
@@ -350,6 +350,10 @@ export class ActiveTurnController {
     return this.parkedAt
   }
 
+  get abortSignal(): AbortSignal {
+    return this.sseAbort.signal
+  }
+
   private push(item: TurnQueueItem): void {
     this.queue.push(item)
     const w = this.waiter
@@ -448,11 +452,12 @@ export class ActiveTurnController {
       const cleanupAbort = () => {
         signal?.removeEventListener('abort', onClientAbort)
       }
-      const wrappedResolve = (res: McpToolResult) => {
-        if (settled) return
+      const wrappedResolve = (res: McpToolResult): boolean => {
+        if (settled) return false
         settled = true
         cleanupAbort()
         resolve(res)
+        return true
       }
       const wrappedReject = (err: Error) => {
         if (settled) return
@@ -533,23 +538,28 @@ export class ActiveTurnController {
       const pending = this.awaitingResults.get(callId)
       if (!pending) continue
       this.awaitingResults.delete(callId)
+      if (pending.aborted) continue
       const content = await convertToolContentToMcpBlocks(
         m.content as Parameters<typeof convertToolContentToMcpBlocks>[0],
         attachments,
         signal,
       )
+      if (pending.aborted) continue
       resolved.unshift({ pending, result: { content, isError: Boolean(m.isError) } })
     }
-    const delivered = resolved.length
-    if (delivered > 0) {
-      const inputInfo = await appendNewInput(resolved[delivered - 1]!.result, messages, attachments, signal)
-      if (inputInfo.hasUserSteer && inputInfo.firstUserSteerIndex !== undefined) {
+    let delivered = 0
+    if (resolved.length > 0) {
+      const inputInfo = await appendNewInput(resolved[resolved.length - 1]!.result, messages, attachments, signal)
+      for (const { pending, result } of resolved) {
+        if (pending.aborted) continue
+        if (pending.resolve(result) !== false) {
+          delivered++
+        }
+      }
+      if (delivered > 0 && inputInfo.hasUserSteer && inputInfo.firstUserSteerIndex !== undefined) {
         this.pendingSteerFromIndex = this.pendingSteerFromIndex === null
           ? inputInfo.firstUserSteerIndex
           : Math.min(this.pendingSteerFromIndex, inputInfo.firstUserSteerIndex)
-      }
-      for (const { pending, result } of resolved) {
-        pending.resolve(result)
       }
     }
     if (delivered > 0 && this.awaitingResults.size > 0) {
@@ -755,6 +765,10 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     return this.turns.keys().next().value
   }
 
+  getActiveSessionIds(): string[] {
+    return [...this.turns.keys()]
+  }
+
   registerTurn(sessionId: string, controller: ActiveTurnController): void {
     this.abortedSessions.delete(sessionId)
     const prev = this.turns.get(sessionId)
@@ -858,6 +872,15 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
         this.logger?.debug?.(
           `dsh-gemini MCP call ${toolName} for session ${sid} omitted _dsh_turn (active="${exact.turnNonce}")`,
         )
+      }
+      if (isToolAllowedForTurn && !isToolAllowedForTurn(sid, toolName)) {
+        return Promise.resolve({
+          content: [{
+            type: 'text',
+            text: `Tool "${toolName}" is not declared in the active DSH turn for session "${sid}".`,
+          }],
+          isError: true,
+        })
       }
       return exact.enqueueToolCall(toolName, args, signal)
     }

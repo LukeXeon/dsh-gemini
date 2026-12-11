@@ -275,7 +275,7 @@ test('apply() omits orphan session log on MCP tools/call to keep Session Log v4 
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name: 'read', arguments: { path: 'a.txt', _dsh_sid: 'sess_log' } },
+        params: { name: 'read', arguments: { path: 'a.txt' } },
       }),
     })
     assert.equal(res.status, 200)

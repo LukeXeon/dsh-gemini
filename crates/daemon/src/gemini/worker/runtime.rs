@@ -290,12 +290,19 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return true,
                 }
 
+                if let Some(shutdown) = prioritize_shutdown_and_reject_pending(&mut cmds) {
+                    return self.handle(shutdown);
+                }
+
                 while let Some(cmd) = cmds.pop_front() {
                     if self.handle(cmd) {
                         return true;
                     }
                     while let Ok(c) = self.rx.try_recv() {
                         cmds.push_back(c);
+                    }
+                    if let Some(shutdown) = prioritize_shutdown_and_reject_pending(&mut cmds) {
+                        return self.handle(shutdown);
                     }
                     if self.ready
                         && !self.watches.is_empty()
@@ -378,7 +385,7 @@ impl Worker {
         self.idle_since = None;
         self.quota_dirty = true;
 
-        let entries = self.d.sidebar();
+        let mut entries = self.d.sidebar();
         let slice_elapsed = self.slice_started_at.elapsed();
         let Some((target_cid, rotated)) = pick_round_robin_chat(
             &mut self.watch_order,
@@ -395,8 +402,19 @@ impl Worker {
             self.slice_started_at = Instant::now();
             // Interleave 1 non-session slice (1 pending chat cleanup OR 1 due quota read) cleanly
             // at quantum boundaries (even when only 1 session is active) so neither starves.
-            if !self.step_cleanup_slice() && self.is_quota_slice_due(true) {
+            let did_side_slice = if self.step_cleanup_slice() {
+                true
+            } else if self.is_quota_slice_due(true) {
                 self.run_quota_slice();
+                true
+            } else {
+                false
+            };
+            if did_side_slice {
+                let fresh = self.d.sidebar_fresh();
+                if !fresh.is_empty() {
+                    entries = fresh;
+                }
             }
         }
 
@@ -406,8 +424,14 @@ impl Worker {
             .map(|e| e.chat_id.as_str());
         let on_target = if displayed == Some(target_cid.as_str()) {
             true
+        } else if self.d.open_chat(&target_cid).is_ok() {
+            let fresh = self.d.sidebar_fresh();
+            if !fresh.is_empty() {
+                entries = fresh;
+            }
+            true
         } else {
-            self.d.open_chat(&target_cid).is_ok()
+            false
         };
 
         if on_target {
@@ -431,8 +455,9 @@ impl Worker {
         let Some(w) = self.watches.get(chat_id) else {
             return;
         };
-        let expect = norm(&w.expect);
-        let expect_head: String = expect.chars().take(120).collect();
+        let expect = w.expect.clone();
+        let prior_user_rows = w.prior_user_rows;
+        let prior_raw_rows = w.prior_raw_rows;
         let watch_age = w.since.elapsed();
         let Ok(pane) = self.d.pane() else {
             if ax::was_api_disabled() && !ax::is_trusted() {
@@ -447,29 +472,34 @@ impl Worker {
         let sidebar_entry = entries.iter().find(|e| e.chat_id == chat_id);
         let sidebar_badge = sidebar_entry.and_then(|e| e.badge.as_ref());
         let running = pane.stop.is_some() || matches!(sidebar_badge, Some(Badge::InProgress));
-        let find_user_idx = |slice: &[Row]| -> Option<usize> {
-            slice.iter().rposition(|r| match r {
-                Row::User(t) => {
-                    let n = norm(t);
-                    if n.is_empty() || expect_head.is_empty() {
-                        return false;
+        const TRANSCRIPT_LIMITS: &[usize] = &[12, 24, 48];
+        let mut rows = Vec::new();
+        let mut user_idx = None;
+        for (step_idx, &limit) in TRANSCRIPT_LIMITS.iter().enumerate() {
+            let (fetched, raw_row_count) = match self.d.transcript_from_with_raw_count(&pane, limit)
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    if step_idx == 0 {
+                        return;
                     }
-                    let n_head: String = n.chars().take(120).collect();
-                    n.starts_with(&expect_head)
-                        || (n_head.chars().count() >= 16 && expect.starts_with(&n_head))
+                    break;
                 }
-                _ => false,
-            })
-        };
-        let mut rows = match self.d.transcript_from(&pane, 12) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-        let mut user_idx = find_user_idx(&rows);
-        if user_idx.is_none() && rows.len() >= 12 {
-            if let Ok(wider) = self.d.transcript_from(&pane, 24) {
-                user_idx = find_user_idx(&wider);
-                rows = wider;
+            };
+            let is_last_step = step_idx + 1 == TRANSCRIPT_LIMITS.len();
+            let allow_truncated = prior_user_rows == 0 || is_last_step;
+            user_idx = find_target_user_row_index(
+                &fetched,
+                &expect,
+                prior_user_rows,
+                prior_raw_rows,
+                raw_row_count,
+                limit,
+                allow_truncated,
+            );
+            rows = fetched;
+            if user_idx.is_some() || raw_row_count < limit {
+                break;
             }
         }
         let (user_seen, row) = match user_idx {
@@ -576,4 +606,97 @@ pub(super) fn derive_quota_state(
     } else {
         QuotaState::Ok
     }
+}
+
+/// If a queued batch contains `Cmd::Shutdown`, pull it out immediately and reject all other
+/// pending commands so shutdown never stalls behind queued AX operations.
+pub(super) fn prioritize_shutdown_and_reject_pending(cmds: &mut VecDeque<Cmd>) -> Option<Cmd> {
+    let pos = cmds
+        .iter()
+        .position(|c| matches!(c, Cmd::Shutdown { .. }))?;
+    let shutdown = cmds.remove(pos)?;
+    while let Some(other) = cmds.pop_front() {
+        match other {
+            Cmd::SendTurn { reply, .. } => {
+                let _ = reply.send(closed());
+            }
+            Cmd::Stop { reply, .. }
+            | Cmd::PressCard { reply, .. }
+            | Cmd::DeleteChat { reply, .. } => {
+                let _ = reply.send(closed());
+            }
+            Cmd::RefreshModels(reply) => {
+                let _ = reply.send(closed());
+            }
+            Cmd::SelectModel { reply, .. } => {
+                let _ = reply.send(closed());
+            }
+            Cmd::ListChats(reply) => {
+                let _ = reply.send(closed());
+            }
+            Cmd::CleanupInactiveChats(reply) => {
+                let _ = reply.send(closed());
+            }
+            Cmd::SelfTest(reply) => {
+                let _ = reply.send(vec![]);
+            }
+            Cmd::Shutdown { done, .. } => {
+                let _ = done.send(());
+            }
+            Cmd::Unwatch { .. } | Cmd::ShowWindow(_) | Cmd::Restart => {}
+        }
+    }
+    Some(shutdown)
+}
+
+/// Locate the `Row::User` anchoring the current turn, strictly after `prior_user_rows`
+/// (supporting empty-text pure-image turns and preventing same-prefix matches on previous turns).
+pub(super) fn find_target_user_row_index(
+    rows: &[Row],
+    expect: &str,
+    prior_user_rows: usize,
+    prior_raw_rows: usize,
+    raw_row_count: usize,
+    limit: usize,
+    allow_truncated_fallback: bool,
+) -> Option<usize> {
+    let expect_norm = norm(expect);
+    let expect_head: String = expect_norm.chars().take(120).collect();
+    let window_complete = raw_row_count <= limit;
+
+    let matches_text = |t: &str| -> bool {
+        if expect_head.is_empty() {
+            return true;
+        }
+        let n = norm(t);
+        if n.is_empty() {
+            return false;
+        }
+        let n_head: String = n.chars().take(120).collect();
+        n.starts_with(&expect_head)
+            || (n_head.chars().count() >= 16 && expect_norm.starts_with(&n_head))
+    };
+
+    if window_complete {
+        let mut user_ordinal = 0usize;
+        let mut matched = None;
+        for (idx, row) in rows.iter().enumerate() {
+            if let Row::User(t) = row {
+                let ord = user_ordinal;
+                user_ordinal += 1;
+                if ord >= prior_user_rows && matches_text(t) {
+                    matched = Some(idx);
+                }
+            }
+        }
+        return matched;
+    }
+
+    if !allow_truncated_fallback || raw_row_count <= prior_raw_rows {
+        return None;
+    }
+    rows.iter().rposition(|r| match r {
+        Row::User(t) => matches_text(t),
+        _ => false,
+    })
 }

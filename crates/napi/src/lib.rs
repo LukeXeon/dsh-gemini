@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,6 +194,7 @@ impl NativeXpcStream {
 pub struct NativeXpcClient {
     service_name: String,
     client: Arc<parking_lot::Mutex<XpcClient>>,
+    closed: AtomicBool,
 }
 
 #[napi]
@@ -207,12 +209,20 @@ impl NativeXpcClient {
         Ok(Self {
             service_name: name,
             client: Arc::new(parking_lot::Mutex::new(client)),
+            closed: AtomicBool::new(false),
         })
     }
 
     #[napi(getter)]
     pub fn service_name(&self) -> String {
         self.service_name.clone()
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::from_reason("XPC client is closed"));
+        }
+        Ok(())
     }
 
     fn current_client(&self) -> XpcClient {
@@ -222,7 +232,9 @@ impl NativeXpcClient {
     /// Replaces `failed` with a fresh MachService connection only if no concurrent task has
     /// already swapped in a newer connection.
     fn reconnect_if_same(&self, failed: &XpcClient) -> Result<XpcClient> {
+        self.ensure_open()?;
         let mut guard = self.client.lock();
+        self.ensure_open()?;
         if !guard.same_conn(failed) {
             return Ok(guard.clone());
         }
@@ -239,6 +251,7 @@ impl NativeXpcClient {
         payload_json: String,
         timeout_ms: Option<u32>,
     ) -> Result<String> {
+        self.ensure_open()?;
         let timeout = timeout_ms.map(|ms| Duration::from_millis(u64::from(ms)));
         let payload = payload_json.into_bytes();
 
@@ -250,6 +263,7 @@ impl NativeXpcClient {
             Err(err) => match classify_xpc_retry(&method, &err) {
                 RetryAction::RetryThenReconnectOnInvalid => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                    self.ensure_open()?;
                     let retry_conn = self.current_client();
                     match retry_conn.request(&method, &payload, timeout).await {
                         Ok(b) => b,
@@ -289,6 +303,7 @@ impl NativeXpcClient {
         payload_json: String,
         timeout_ms: Option<u32>,
     ) -> Result<NativeXpcStream> {
+        self.ensure_open()?;
         let timeout = timeout_ms.map(|ms| Duration::from_millis(u64::from(ms)));
         let payload = payload_json.into_bytes();
 
@@ -298,6 +313,7 @@ impl NativeXpcClient {
             Err(err) => match classify_xpc_retry(&method, &err) {
                 RetryAction::RetryThenReconnectOnInvalid => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                    self.ensure_open()?;
                     let retry_conn = self.current_client();
                     match retry_conn.open_stream(&method, &payload, timeout).await {
                         Ok(s) => s,
@@ -341,6 +357,7 @@ impl NativeXpcClient {
 
     #[napi]
     pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         self.client.lock().cancel();
     }
 }
@@ -412,6 +429,47 @@ mod tests {
             "stream slot must be cleared on invalid UTF-8"
         );
         assert!(native_stream.next_event().await.unwrap().is_none());
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn closed_native_xpc_client_rejects_rpc_stream_and_reconnect() {
+        let handler: dsh_gemini_xpc::XpcRequestHandler =
+            Arc::new(|_| Box::pin(async move { Ok(br#"{"ok":true}"#.to_vec()) }));
+        let (server, endpoint) =
+            dsh_gemini_xpc::XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler)
+                .unwrap();
+        let raw_client = XpcClient::connect_endpoint(&endpoint).unwrap();
+        let native = NativeXpcClient {
+            service_name: "io.dsh.gemini-daemon.test.closed".into(),
+            client: Arc::new(parking_lot::Mutex::new(raw_client.clone())),
+            closed: AtomicBool::new(false),
+        };
+
+        native.close();
+
+        let req_err = native
+            .request("health".into(), "{}".into(), Some(1_000))
+            .await
+            .unwrap_err();
+        assert!(req_err.reason.contains("closed"));
+
+        let stream_err = match native
+            .open_stream("send_turn".into(), "{}".into(), Some(1_000))
+            .await
+        {
+            Ok(_) => panic!("expected open_stream to fail on closed client"),
+            Err(err) => err,
+        };
+        assert!(stream_err.reason.contains("closed"));
+
+        let reconn_err = match native.reconnect_if_same(&raw_client) {
+            Ok(_) => panic!("expected reconnect_if_same to fail on closed client"),
+            Err(err) => err,
+        };
+        assert!(reconn_err.reason.contains("closed"));
+        assert!(native.current_client().same_conn(&raw_client));
+
         server.shutdown();
     }
 }

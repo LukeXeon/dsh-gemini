@@ -22,6 +22,12 @@ export interface McpToolCatalogDeps {
   getMcp: () => McpBridgeServer | null
   isDisposed: () => boolean
   onCatalogChanged: () => void
+  getActiveSessionIds?: () => readonly string[]
+}
+
+interface ActiveTurnToolEntry {
+  token: symbol | undefined
+  tools: McpToolSchema[]
 }
 
 /**
@@ -29,7 +35,7 @@ export interface McpToolCatalogDeps {
  * per-turn `options.tools` overrides (cleaned up automatically via `ActiveTurnController.dispose()`).
  */
 export class McpToolCatalog {
-  private readonly activeTurnTools = new Map<string, McpToolSchema[]>()
+  private readonly activeTurnTools = new Map<string, ActiveTurnToolEntry>()
   private lastSignature = ''
   private syncTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -50,14 +56,18 @@ export class McpToolCatalog {
     }
 
     if (this.activeTurnTools.size > 0) {
-      for (const schemas of this.activeTurnTools.values()) {
-        for (const schema of schemas) {
+      for (const entry of this.activeTurnTools.values()) {
+        for (const schema of entry.tools) {
           if (!isExcludedFromGeminiMcp(schema.name) && !byName.has(schema.name)) {
             byName.set(schema.name, schema)
           }
         }
       }
-      return [...byName.values()]
+      const activeSids = this.deps.getActiveSessionIds?.() ?? []
+      const hasUnrestrictedActiveTurn = activeSids.some(sid => !this.activeTurnTools.has(sid))
+      if (!hasUnrestrictedActiveTurn) {
+        return [...byName.values()]
+      }
     }
 
     const tryGetAll = (scope?: unknown) => {
@@ -85,11 +95,17 @@ export class McpToolCatalog {
     return [...byName.values()]
   }
 
-  setActiveTurnTools(sessionKey: string, tools: readonly DshToolDefinition[] | undefined): void {
+  setActiveTurnTools(
+    sessionKey: string,
+    tools: readonly DshToolDefinition[] | undefined,
+    token?: symbol,
+  ): void {
     if (!tools) {
-      if (this.activeTurnTools.delete(sessionKey)) {
-        this.notifyIfChanged()
-      }
+      const current = this.activeTurnTools.get(sessionKey)
+      if (!current) return
+      if (token !== undefined && current.token !== token) return
+      this.activeTurnTools.delete(sessionKey)
+      this.notifyIfChanged()
       return
     }
     const projected: McpToolSchema[] = []
@@ -101,14 +117,14 @@ export class McpToolCatalog {
         inputSchema: def.parameters ? structuredClone(def.parameters) : { type: 'object', properties: {} },
       })
     }
-    this.activeTurnTools.set(sessionKey, projected)
+    this.activeTurnTools.set(sessionKey, { token, tools: projected })
     this.notifyIfChanged()
   }
 
   isToolAllowedForTurn(activeSid: string, toolName: string): boolean {
-    const list = this.activeTurnTools.get(activeSid) ?? this.activeTurnTools.get('default')
-    if (!list) return true
-    return list.some(t => t.name === toolName)
+    const entry = this.activeTurnTools.get(activeSid) ?? this.activeTurnTools.get('default')
+    if (!entry) return true
+    return entry.tools.some(t => t.name === toolName)
   }
 
   syncBaselineSignature(tools: readonly McpToolSchema[]): void {

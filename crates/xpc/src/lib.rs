@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, watch};
 
 pub const DEFAULT_MACH_SERVICE_NAME: &str = "io.dsh.gemini-daemon.xpc";
 pub const LAUNCH_AGENT_LABEL: &str = "io.dsh.gemini-daemon";
+const STREAM_EOF_ACK_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 const KEY_METHOD: &str = "method";
 const KEY_PAYLOAD: &str = "payload";
@@ -136,7 +137,7 @@ impl XpcStreamSender {
                                 let mut dict = BTreeMap::new();
                                 dict.insert(KEY_EOF.to_string(), XpcMessage::Bool(true));
                                 let _ = tokio::time::timeout(
-                                    Duration::from_millis(250),
+                                    STREAM_EOF_ACK_TIMEOUT,
                                     conn.send_request(XpcMessage::Dictionary(dict)),
                                 )
                                 .await;

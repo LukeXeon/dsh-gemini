@@ -425,6 +425,7 @@ fn main() {
                         Ok(rt) => rt,
                         Err(e) => {
                             log::error!("failed to build tokio runtime: {e}");
+                            app_handle.exit(1);
                             return;
                         }
                     };
@@ -499,6 +500,7 @@ fn main() {
                                 log::error!(
                                     "failed to bind XPC MachService {server_xpc_service}: {e}"
                                 );
+                                app_handle.exit(1);
                             }
                         }
                     });

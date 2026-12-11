@@ -216,6 +216,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     getMcp: () => mcpRef,
     isDisposed: () => pluginDisposed,
     onCatalogChanged: () => pushTelemetry(),
+    getActiveSessionIds: () => turnBridge.getActiveSessionIds(),
   })
 
   const ensurePresetScope = (registry: AgentPresetRegistryLike | undefined): Promise<void> => {
@@ -416,6 +417,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       async executeTool(rawSid, toolName, args, signal, turnNonce) {
         const trimmedSid = typeof rawSid === 'string' ? rawSid.trim() : ''
         const sid = trimmedSid.length > 0 ? trimmedSid : undefined
+        const trimmedTurnNonce = typeof turnNonce === 'string' ? turnNonce.trim() : ''
+        const hasTurnNonce = trimmedTurnNonce.length > 0
         const agent = sid ? ctx.agents.get(sid) : undefined
         if (agent && typeof ctx.tools.get === 'function') {
           const globalTool = ctx.tools.get(toolName)
@@ -463,12 +466,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           }
         }
 
-        if (sid && turnBridge.activeTurnCount > 0) {
+        if (sid || hasTurnNonce) {
           setTimeout(pushTelemetry, 0)
           return {
             content: [{
               type: 'text',
-              text: `No active DSH turn found for _dsh_sid="${sid}"; pass the exact _dsh_sid from the current [DSH sid=...] message header.`,
+              text: sid
+                ? `No active DSH turn found for _dsh_sid="${sid}"; pass the exact _dsh_sid from the current [DSH sid=...] message header.`
+                : `No active DSH turn found for _dsh_turn="${trimmedTurnNonce}"; pass the exact _dsh_sid and _dsh_turn from the current [DSH sid=...] message header.`,
             }],
             isError: true,
           }
@@ -535,8 +540,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       hostLlm: ctx.llm,
       logger: ctx.logger,
       getInFlightMcpCalls: () => mcpRef?.inFlightCalls ?? 0,
-      onActiveToolsChange: (sessionKey, tools) => {
-        toolCatalog.setActiveTurnTools(sessionKey, tools)
+      onActiveToolsChange: (sessionKey, tools, token) => {
+        toolCatalog.setActiveTurnTools(sessionKey, tools, token)
       },
       decideExternalCardApproval: async ({ sessionId, card, signal }) => {
         const agent = sessionId ? ctx.agents.get(sessionId) : undefined
@@ -687,7 +692,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         if (!attempt) return
         attempt.cancelled = true
         await attempt.done
-        archiveCleanups.delete(sid)
+        if (archiveCleanups.get(sid) === attempt) {
+          archiveCleanups.delete(sid)
+        }
       }))
     }
 

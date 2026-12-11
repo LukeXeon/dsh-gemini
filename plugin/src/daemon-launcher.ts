@@ -4,8 +4,10 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { DaemonClient } from './daemon-client.js'
+import { DEFAULT_XPC_SERVICE_NAME } from './xpc-binding.js'
 
 const LAUNCH_AGENT_PLIST = join(homedir(), 'Library', 'LaunchAgents', 'io.dsh.gemini-daemon.plist')
+const inFlightLaunches = new Map<string, Promise<DaemonLaunchResult>>()
 
 export interface DaemonLaunchOptions {
   daemon: DaemonClient
@@ -25,7 +27,8 @@ export interface DaemonLaunchResult {
 
 async function probeHealth(daemon: DaemonClient, timeoutMs = 2_500): Promise<boolean> {
   try {
-    await daemon.health(AbortSignal.timeout(timeoutMs))
+    const clamped = Math.max(100, timeoutMs)
+    await daemon.health(AbortSignal.timeout(clamped), clamped)
     return true
   } catch {
     return false
@@ -34,22 +37,57 @@ async function probeHealth(daemon: DaemonClient, timeoutMs = 2_500): Promise<boo
 
 function runLaunchctl(args: string[], timeoutMs = 4_000): Promise<boolean> {
   return new Promise((resolvePromise) => {
-    execFile('/bin/launchctl', args, { timeout: timeoutMs }, (err) => {
+    execFile('/bin/launchctl', args, { timeout: Math.max(200, timeoutMs) }, (err) => {
       resolvePromise(!err)
     })
   })
 }
 
-async function tryBootstrapLaunchAgent(daemon: DaemonClient): Promise<boolean> {
-  if (!existsSync(LAUNCH_AGENT_PLIST)) return false
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  if (uid === undefined) return false
-  await runLaunchctl(['bootstrap', `gui/${uid}`, LAUNCH_AGENT_PLIST])
-  if (await probeHealth(daemon, 2_000)) {
-    return true
+interface LaunchAgentBootstrapResult {
+  triggered: boolean
+  online: boolean
+}
+
+async function tryBootstrapLaunchAgent(
+  daemon: DaemonClient,
+  deadline: number,
+): Promise<LaunchAgentBootstrapResult> {
+  if (daemon.xpcServiceName !== DEFAULT_XPC_SERVICE_NAME) {
+    return { triggered: false, online: false }
   }
-  await runLaunchctl(['kickstart', `gui/${uid}/io.dsh.gemini-daemon`])
-  return await probeHealth(daemon, 2_500)
+  if (!existsSync(LAUNCH_AGENT_PLIST)) {
+    return { triggered: false, online: false }
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  if (uid === undefined) {
+    return { triggered: false, online: false }
+  }
+
+  const remaining = () => deadline - Date.now()
+  if (remaining() <= 0) {
+    return { triggered: false, online: false }
+  }
+
+  const bootOk = await runLaunchctl(
+    ['bootstrap', `gui/${uid}`, LAUNCH_AGENT_PLIST],
+    Math.min(4_000, remaining()),
+  )
+  if (remaining() > 0 && await probeHealth(daemon, Math.min(2_000, remaining()))) {
+    return { triggered: true, online: true }
+  }
+
+  let kickOk = false
+  if (remaining() > 0) {
+    kickOk = await runLaunchctl(
+      ['kickstart', `gui/${uid}/io.dsh.gemini-daemon`],
+      Math.min(4_000, remaining()),
+    )
+  }
+  if (remaining() > 0 && await probeHealth(daemon, Math.min(2_500, remaining()))) {
+    return { triggered: true, online: true }
+  }
+
+  return { triggered: bootOk || kickOk, online: false }
 }
 
 function resolveCandidateTargets(configuredAppPath?: string): Array<{ kind: 'app' | 'bin'; path: string }> {
@@ -106,16 +144,42 @@ export function spawnTarget(
  * When the LaunchAgent is registered, the initial XPC `health` probe automatically triggers
  * launchd on-demand activation without manual process spawning or polling.
  */
-export async function ensureDaemonRunning(options: DaemonLaunchOptions): Promise<DaemonLaunchResult> {
-  if (await probeHealth(options.daemon, 2_500)) {
+export function ensureDaemonRunning(options: DaemonLaunchOptions): Promise<DaemonLaunchResult> {
+  const serviceKey = options.daemon.xpcServiceName
+  const existing = inFlightLaunches.get(serviceKey)
+  if (existing) {
+    return existing
+  }
+  const promise = ensureDaemonRunningImpl(options).finally(() => {
+    if (inFlightLaunches.get(serviceKey) === promise) {
+      inFlightLaunches.delete(serviceKey)
+    }
+  })
+  inFlightLaunches.set(serviceKey, promise)
+  return promise
+}
+
+async function ensureDaemonRunningImpl(options: DaemonLaunchOptions): Promise<DaemonLaunchResult> {
+  const totalTimeoutMs = options.timeoutMs ?? 12_000
+  const deadline = Date.now() + totalTimeoutMs
+  const remaining = () => deadline - Date.now()
+
+  if (remaining() > 0 && await probeHealth(options.daemon, Math.min(2_500, remaining()))) {
     return { online: true, started: false }
   }
 
   let launchedTarget: string | undefined
-  if (await tryBootstrapLaunchAgent(options.daemon)) {
+  const bootstrap = await tryBootstrapLaunchAgent(options.daemon, deadline)
+  if (bootstrap.online) {
     launchedTarget = LAUNCH_AGENT_PLIST
     options.logger?.info(`dsh-gemini bootstrapped LaunchAgent: ${LAUNCH_AGENT_PLIST}`)
     return { online: true, started: true, target: launchedTarget }
+  }
+  if (bootstrap.triggered) {
+    launchedTarget = LAUNCH_AGENT_PLIST
+    options.logger?.info(
+      `dsh-gemini triggered LaunchAgent (${LAUNCH_AGENT_PLIST}); waiting for XPC readiness`,
+    )
   } else {
     const candidates = resolveCandidateTargets(options.daemonAppPath)
     const target = candidates[0]
@@ -135,16 +199,19 @@ export async function ensureDaemonRunning(options: DaemonLaunchOptions): Promise
     }
   }
 
-  const deadline = Date.now() + (options.timeoutMs ?? 12_000)
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 300))
-    if (await probeHealth(options.daemon, 1_500)) {
+    const sleepMs = Math.min(300, Math.max(0, remaining()))
+    if (sleepMs > 0) {
+      await new Promise((r) => setTimeout(r, sleepMs))
+    }
+    if (remaining() <= 0) break
+    if (await probeHealth(options.daemon, Math.min(1_500, remaining()))) {
       return { online: true, started: true, target: launchedTarget }
     }
   }
 
   options.logger?.warn(
-    `dsh-gemini daemon did not become reachable over XPC (${options.daemon.xpcServiceName}) within ${options.timeoutMs ?? 12_000}ms`,
+    `dsh-gemini daemon did not become reachable over XPC (${options.daemon.xpcServiceName}) within ${totalTimeoutMs}ms`,
   )
   return { online: false, started: true, target: launchedTarget }
 }

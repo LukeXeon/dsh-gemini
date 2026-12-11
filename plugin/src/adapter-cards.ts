@@ -38,13 +38,14 @@ export function dispatchConfirmationCard(params: {
   if (card.buttons.length === 0 || turn.pressedCards.has(card.key)) {
     return
   }
-  if (signal?.aborted) {
+  const isAborted = () => Boolean(signal?.aborted || turn.abortSignal?.aborted)
+  if (isAborted()) {
     return
   }
   const cardKey = card.key
   if (isOwnMcpConfirmationCard(card, mcpServerName, knownToolNames)) {
     const allowBtn = pickSafeAllowCardButton(card.buttons)
-    if (!allowBtn) return
+    if (!allowBtn || isAborted()) return
     turn.pressedCards.add(cardKey)
     void daemon.pressCard(chatId, cardKey, allowBtn.id).then((ok) => {
       if (!ok) turn.pressedCards.delete(cardKey)
@@ -65,7 +66,7 @@ export function dispatchConfirmationCard(params: {
         card,
         signal,
       })
-      if (signal?.aborted) {
+      if (isAborted()) {
         turn.pressedCards.delete(cardKey)
         return
       }
@@ -74,7 +75,7 @@ export function dispatchConfirmationCard(params: {
         ? pickSafeAllowCardButton(card.buttons)
         : pickDenyCardButton(card.buttons)
       if (!targetBtn) return
-      if (signal?.aborted) {
+      if (isAborted()) {
         turn.pressedCards.delete(cardKey)
         return
       }

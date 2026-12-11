@@ -274,7 +274,7 @@ async fn stop_turn_settles_first_message_blind_spot_and_pre_send_cancellation() 
     });
 
     // 1. Pre-send cancel (turn 101):
-    let stream_101 = client
+    let mut stream_101 = client
         .open_stream(
             "send_turn",
             br#"{"turnId":101,"text":"unsent msg"}"#,
@@ -294,6 +294,11 @@ async fn stop_turn_settles_first_message_blind_spot_and_pre_send_cancellation() 
     let json_101: serde_json::Value = serde_json::from_slice(&resp_101).unwrap();
     assert_eq!(json_101["submitted"], false);
     assert!(json_101["chatId"].is_null());
+    let done_101 = stream_101.next_event().await.unwrap().unwrap();
+    let done_101_json: serde_json::Value = serde_json::from_slice(&done_101.payload).unwrap();
+    assert_eq!(done_101_json["type"], "done");
+    assert_eq!(done_101_json["reason"], "stopped");
+    assert_eq!(done_101_json["turnId"], 101);
     drop(stream_101);
 
     // 2. First-message post-click blind-spot cancel (turn 102):
@@ -320,6 +325,11 @@ async fn stop_turn_settles_first_message_blind_spot_and_pre_send_cancellation() 
     let json_102: serde_json::Value = serde_json::from_slice(&resp_102).unwrap();
     assert_eq!(json_102["submitted"], true);
     assert_eq!(json_102["chatId"], "chat_first_102");
+    let done_102 = stream_102.next_event().await.unwrap().unwrap();
+    let done_102_json: serde_json::Value = serde_json::from_slice(&done_102.payload).unwrap();
+    assert_eq!(done_102_json["type"], "done");
+    assert_eq!(done_102_json["reason"], "stopped");
+    assert_eq!(done_102_json["chatId"], "chat_first_102");
 
     drop(stream_102);
     server.shutdown();
@@ -620,6 +630,7 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
     {
         let mut lease = state.mcp_lease.lock();
         lease.active_peer = Some(10);
+        lease.peer_pid = Some(1001);
         lease.last_reg = Some(RegisterMcpRequest {
             server_url: "http://127.0.0.1:40001/mcp".into(),
             token: "tok-owner".into(),
@@ -631,7 +642,7 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
     assert!(state.has_registered_mcp_peer(10));
     assert!(state.has_other_registered_mcp_peer(20));
     let competing = state
-        .apply_mcp_registration(
+        .apply_mcp_registration_with(
             RegisterMcpRequest {
                 server_url: "http://127.0.0.1:40002/mcp".into(),
                 token: "tok-competing".into(),
@@ -640,11 +651,49 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
                 restart_if_changed: true,
             },
             Some(20),
+            Some(2002),
+            |_, _, _, _| Ok(true),
         )
         .unwrap();
     assert!(!competing.changed && !competing.restarted);
     assert_eq!(state.mcp_lease.lock().active_peer, Some(10));
+    // Same-PID reconnect smoothly takes over lease; delayed old-peer disconnect must not clear it.
+    let takeover = state
+        .apply_mcp_registration_with(
+            RegisterMcpRequest {
+                server_url: "http://127.0.0.1:40003/mcp".into(),
+                token: "tok-reconn".into(),
+                server_name: Some("dsh".into()),
+                description: "reconn".into(),
+                restart_if_changed: false,
+            },
+            Some(11),
+            Some(1001),
+            |_, _, _, _| Ok(false),
+        )
+        .unwrap();
+    assert!(!takeover.changed);
+    assert_eq!(state.mcp_lease.lock().active_peer, Some(11));
     state.on_xpc_peer_disconnect(10);
+    assert!(state.has_registered_mcp_peer(11));
+    // Same-URL reconnect also takes over lease cleanly.
+    let url_takeover = state
+        .apply_mcp_registration_with(
+            RegisterMcpRequest {
+                server_url: "http://127.0.0.1:40003/mcp".into(),
+                token: "tok-reconn".into(),
+                server_name: Some("dsh".into()),
+                description: "reconn-url".into(),
+                restart_if_changed: false,
+            },
+            Some(12),
+            Some(3003),
+            |_, _, _, _| Ok(false),
+        )
+        .unwrap();
+    assert!(!url_takeover.changed);
+    assert_eq!(state.mcp_lease.lock().active_peer, Some(12));
+    state.on_xpc_peer_disconnect(12);
     assert!(!state.has_any_registered_mcp_peer());
 
     // 2. `stop_turn_by_id` preserves `submitted: true` even when `settled_tx` holds an error.
@@ -735,7 +784,7 @@ fn failed_mcp_registration_does_not_occupy_lease() {
         restart_if_changed: false,
     };
     let err = state
-        .apply_mcp_registration_with(req.clone(), Some(42), |_, _, _, _| {
+        .apply_mcp_registration_with(req.clone(), Some(42), Some(4200), |_, _, _, _| {
             Err("simulated write failure".into())
         })
         .unwrap_err();
@@ -743,11 +792,12 @@ fn failed_mcp_registration_does_not_occupy_lease() {
     assert!(!state.has_any_registered_mcp_peer());
     assert!(!state.has_registered_mcp_peer(42));
     assert!(state.mcp_lease.lock().active_peer.is_none());
+    assert!(state.mcp_lease.lock().peer_pid.is_none());
     assert!(state.mcp_lease.lock().last_reg.is_none());
 
     // Subsequent registration from another peer succeeds cleanly because the lease was not occupied.
     let ok = state
-        .apply_mcp_registration_with(req, Some(43), |_, _, _, _| Ok(false))
+        .apply_mcp_registration_with(req, Some(43), Some(4300), |_, _, _, _| Ok(false))
         .unwrap();
     assert!(!ok.changed);
     assert!(state.has_registered_mcp_peer(43));
@@ -779,6 +829,8 @@ async fn blank_chat_id_cannot_bypass_concurrency_cap_and_max_turn_id_does_not_wr
     );
 
     let next_id = AtomicI64::new(1);
+    assert_eq!(routes::allocate_turn_id(&next_id, Some(0)), 1);
+    assert_eq!(routes::allocate_turn_id(&next_id, Some(-42)), 2);
     assert_eq!(routes::allocate_turn_id(&next_id, Some(i64::MAX)), i64::MAX);
     let allocated = routes::allocate_turn_id(&next_id, None);
     assert!(allocated > 0, "must not overflow to negative: {allocated}");

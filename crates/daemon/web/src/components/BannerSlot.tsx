@@ -2,6 +2,7 @@ import type { GeminiStatus } from '../types'
 
 interface BannerSlotProps {
   status: GeminiStatus
+  busyActions?: ReadonlySet<string>
   onOpenAccessibility: () => void
   onShowLoginWindow: () => void
   onFinishLogin: () => void
@@ -10,11 +11,14 @@ interface BannerSlotProps {
 
 export function BannerSlot({
   status,
+  busyActions,
   onOpenAccessibility,
   onShowLoginWindow,
   onFinishLogin,
   onRepairMcp,
 }: BannerSlotProps) {
+  const isBusy = (key: string) => Boolean(busyActions?.has(key))
+
   if (status.phase === 'needsAccessibility') {
     return (
       <div className="banner warn">
@@ -25,7 +29,12 @@ export function BannerSlot({
           </div>
         </div>
         <div className="banner-actions">
-          <button className="btn btn-warn" type="button" onClick={onOpenAccessibility}>
+          <button
+            className="btn btn-warn"
+            type="button"
+            disabled={isBusy('openAx')}
+            onClick={onOpenAccessibility}
+          >
             前往授权
           </button>
         </div>
@@ -34,6 +43,7 @@ export function BannerSlot({
   }
 
   if (status.phase === 'needsLogin') {
+    const loginBusy = isBusy('showLogin') || isBusy('finishLogin')
     return (
       <div className="banner info">
         <div>
@@ -43,10 +53,20 @@ export function BannerSlot({
           </div>
         </div>
         <div className="banner-actions">
-          <button className="btn btn-primary" type="button" onClick={onShowLoginWindow}>
+          <button
+            className="btn btn-primary"
+            type="button"
+            disabled={loginBusy}
+            onClick={onShowLoginWindow}
+          >
             显示登录窗口
           </button>
-          <button className="btn" type="button" onClick={onFinishLogin}>
+          <button
+            className="btn"
+            type="button"
+            disabled={loginBusy}
+            onClick={onFinishLogin}
+          >
             已完成登录
           </button>
         </div>
@@ -77,7 +97,12 @@ export function BannerSlot({
           <div className="banner-desc">检测到本地连接配置缺失，点击一键修复即可恢复正常使用。</div>
         </div>
         <div className="banner-actions">
-          <button className="btn btn-warn" type="button" onClick={onRepairMcp}>
+          <button
+            className="btn btn-warn"
+            type="button"
+            disabled={isBusy('repairMcp')}
+            onClick={onRepairMcp}
+          >
             一键修复
           </button>
         </div>

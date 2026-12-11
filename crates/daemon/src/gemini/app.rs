@@ -496,11 +496,25 @@ pub(super) fn scan(exe: &Path) -> Option<i32> {
         .find(|p| pid_path(*p).as_deref() == Some(&*want))
 }
 
-/// PID of the running Gemini main process.
-pub fn pid() -> Option<i32> {
+static CACHED_APP_EXE: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+
+fn resolve_and_cache_exe() -> Option<PathBuf> {
     let app = app_path()?;
     let exe = executable(&app);
+    *CACHED_APP_EXE.lock() = Some((app, exe.clone()));
+    Some(exe)
+}
+
+/// PID of the running Gemini main process.
+pub fn pid() -> Option<i32> {
     let last = LAST_PID.load(Ordering::Relaxed);
+    if alive(last) {
+        let cached_exe = CACHED_APP_EXE.lock().as_ref().map(|(_, exe)| exe.clone());
+        if cached_exe.is_some_and(|exe| pid_path(last).is_some_and(|p| Path::new(&p) == exe)) {
+            return Some(last);
+        }
+    }
+    let exe = resolve_and_cache_exe()?;
     if alive(last)
         && pid_path(last)
             .map(|p| Path::new(&p) == exe)

@@ -10,7 +10,8 @@ GUI_DOMAIN="gui/$(id -u)"
 
 "$ROOT/scripts/build-app.sh"
 
-OLD_PIDS="$(pgrep -x "dsh-gemini-daemon" || true)"
+CURRENT_UID="$(id -u)"
+OLD_PIDS="$(pgrep -u "$CURRENT_UID" -x "dsh-gemini-daemon" || true)"
 
 perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; exec @ARGV' -- bash -c '
   sleep 2
@@ -20,15 +21,23 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/
   OLD_PIDS="$4"
   APP_PATH="$5"
 
+  is_daemon_pid() {
+    local comm
+    comm="$(ps -p "$1" -o comm= 2>/dev/null || true)"
+    [[ "${comm##*/}" == "dsh-gemini-daemon" ]]
+  }
+
   launchctl bootout "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || true
   if [[ -n "$OLD_PIDS" ]]; then
     for pid in $OLD_PIDS; do
-      kill "$pid" 2>/dev/null || true
+      if is_daemon_pid "$pid"; then
+        kill "$pid" 2>/dev/null || true
+      fi
     done
     for _ in $(seq 1 30); do
       alive=0
       for pid in $OLD_PIDS; do
-        if kill -0 "$pid" 2>/dev/null; then
+        if kill -0 "$pid" 2>/dev/null && is_daemon_pid "$pid"; then
           alive=1
           break
         fi
@@ -39,7 +48,7 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/
       sleep 0.3
     done
     for pid in $OLD_PIDS; do
-      if kill -0 "$pid" 2>/dev/null; then
+      if kill -0 "$pid" 2>/dev/null && is_daemon_pid "$pid"; then
         kill -9 "$pid" 2>/dev/null || true
       fi
     done

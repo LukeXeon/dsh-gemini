@@ -274,6 +274,7 @@ export async function* runCompactionStream(
   let blockOpened = false
   let completed = false
   let aborted = false
+  let errorMessage: string | undefined
   const prompt = buildInThreadCompactionPrompt(options.maxTokens)
   const model = options.model === 'default' ? undefined : options.model
 
@@ -295,6 +296,7 @@ export async function* runCompactionStream(
         break
       }
       if (ev.type === 'error') {
+        errorMessage = ev.message || 'Gemini Desktop compaction stream error'
         if (isMissingChatError(ev.message)) {
           deps.syncStore.markChatMissing(boundChatId, compactSid)
         }
@@ -330,6 +332,7 @@ export async function* runCompactionStream(
       aborted = true
     } else {
       const msg = err instanceof Error ? err.message : String(err)
+      errorMessage = msg || 'Gemini Desktop compaction stream failed'
       if (isMissingChatError(msg)) {
         deps.syncStore.markChatMissing(boundChatId, compactSid)
       }
@@ -364,6 +367,12 @@ export async function* runCompactionStream(
     return
   }
 
+  if (blockOpened && (!completed || errorMessage)) {
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedSummary } }
+    yield finishError(errorMessage ?? 'Gemini Desktop compaction stream ended unexpectedly')
+    return
+  }
+
   if (!blockOpened || !emittedSummary.trim()) {
     const fallbackSummary = buildStructuredCompactionSummary(options.messages, FAKE_COMPACTION_SUMMARY)
     if (!blockOpened) {
@@ -385,6 +394,7 @@ export async function* runCompactionStream(
     model: model ?? (deps.lastKnownModel ?? undefined),
     sessionId: compactSid,
     timestampMs: Date.now(),
+    affectsSessionWatermark: false,
   })
   deps.onTurnComplete?.()
   yield { type: 'usage', usage }
@@ -567,6 +577,7 @@ export async function* runEphemeralAuxiliaryStream(
     model: model ?? (deps.lastKnownModel ?? undefined),
     sessionId: options.sessionId ? String(options.sessionId) : undefined,
     timestampMs: Date.now(),
+    affectsSessionWatermark: false,
   })
   deps.onTurnComplete?.()
   yield { type: 'usage', usage }

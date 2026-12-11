@@ -62,6 +62,8 @@ impl Worker {
                         let _ = stx.send(known_chat_for_submit.clone());
                     }
                 };
+                let mut prior_user_rows = 0usize;
+                let mut prior_raw_rows = 0usize;
                 let res = match &chat_id {
                     None => self.d.new_task_cancellable(
                         &text,
@@ -70,14 +72,26 @@ impl Worker {
                         &cancel,
                         &mut notify_submitted,
                     ),
-                    Some(c) => self.d.send_in_chat_cancellable(
-                        c,
-                        &text,
-                        &images,
-                        requested_model.as_deref(),
-                        &cancel,
-                        &mut notify_submitted,
-                    ),
+                    Some(c) => {
+                        if let Ok((rows, raw_count)) = self
+                            .d
+                            .open_chat(c)
+                            .and_then(|_| self.d.pane())
+                            .and_then(|pane| self.d.transcript_from_with_raw_count(&pane, 48))
+                        {
+                            prior_user_rows =
+                                rows.iter().filter(|r| matches!(r, Row::User(_))).count();
+                            prior_raw_rows = raw_count;
+                        }
+                        self.d.send_in_chat_cancellable(
+                            c,
+                            &text,
+                            &images,
+                            requested_model.as_deref(),
+                            &cancel,
+                            &mut notify_submitted,
+                        )
+                    }
                 };
                 if let Some(m) = requested_model.or_else(|| {
                     self.d
@@ -95,9 +109,9 @@ impl Worker {
                     Ok(outcome) => {
                         if outcome.submitted && !outcome.stopped {
                             if let Some(ref cid) = outcome.chat_id {
-                                if let Some(prev) =
-                                    self.watches.insert(cid.clone(), Watch::new(turn_id, text))
-                                {
+                                let watch = Watch::new(turn_id, text)
+                                    .with_prior_transcript(prior_user_rows, prior_raw_rows);
+                                if let Some(prev) = self.watches.insert(cid.clone(), watch) {
                                     if prev.turn_id != turn_id {
                                         let _ = self.tx.send(Event::TurnSuperseded {
                                             chat_id: cid.clone(),
@@ -216,7 +230,7 @@ impl Worker {
                         .press_card(&chat_id, &card_key, &button_id)
                         .map_err(|e| e.to_string());
                     if res.is_ok() {
-                        self.status.active_card = None;
+                        self.clear_active_card_for_chat(&chat_id);
                         self.quota_dirty = true;
                         self.finish_slice(format!("pressCard:{chat_id}"));
                         self.emit_status();
@@ -290,7 +304,7 @@ impl Worker {
                     let target_model = self
                         .resolve_requested_task_model(&model)
                         .unwrap_or_else(|| model.clone());
-                    match self
+                    let res = match self
                         .d
                         .ensure_zero_state_task_mode()
                         .map_err(|e| e.to_string())
@@ -317,19 +331,22 @@ impl Worker {
                                 if !is_variant && !self.status.models.contains(&canonical) {
                                     self.status.models.push(canonical.clone());
                                 }
-                                if let Some(active_cid) = self.watch_order.front().cloned() {
-                                    let _ = self.d.open_chat(&active_cid);
-                                }
                                 self.finish_slice(format!("selectModel:{canonical}"));
                                 self.persist_cache();
-                                self.park_and_hide_if_needed();
-                                self.emit_status();
                                 Ok(canonical)
                             }
                             Err(e) => Err(e.to_string()),
                         },
                         Err(e) => Err(e),
+                    };
+                    if let Some(active_cid) = self.watch_order.front().cloned() {
+                        let _ = self.d.open_chat(&active_cid);
                     }
+                    self.park_and_hide_if_needed();
+                    if res.is_ok() {
+                        self.emit_status();
+                    }
+                    res
                 };
                 let _ = reply.send(r);
             }

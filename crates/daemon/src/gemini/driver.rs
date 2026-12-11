@@ -117,6 +117,15 @@ fn image_uti(path: &Path) -> &'static str {
     }
 }
 
+pub(super) fn should_restore_clipboard(
+    wrote_clipboard: bool,
+    user_modified_clipboard: bool,
+    current_change_count: isize,
+    expected_change_count: isize,
+) -> bool {
+    wrote_clipboard && !user_modified_clipboard && current_change_count == expected_change_count
+}
+
 impl Driver {
     pub fn new() -> Driver {
         Driver {
@@ -429,6 +438,43 @@ impl Driver {
         self.pane().map(|p| p.composer_attachments).unwrap_or(0)
     }
 
+    /// Remove any staged attachment chips from the composer by clicking their remove buttons.
+    fn clear_composer_attachments(&self) {
+        let Ok(sel) = self.sel() else {
+            return;
+        };
+        for _ in 0..8 {
+            let Some(tree) = self.pane_tree() else {
+                return;
+            };
+            let btns: Vec<El> = tree
+                .all(&|n| sel.is_composer_attachment_remove(n))
+                .into_iter()
+                .map(|t| t.el.clone())
+                .collect();
+            if btns.is_empty() {
+                return;
+            }
+            let mut pressed_any = false;
+            for btn in btns {
+                if btn.press().is_ok() {
+                    pressed_any = true;
+                }
+            }
+            if !pressed_any {
+                return;
+            }
+            sleep_ms(60);
+        }
+    }
+
+    fn clear_composer_draft(&self, input: &El, clear_attachments: bool) {
+        let _ = input.set_str("AXValue", "");
+        if clear_attachments {
+            self.clear_composer_attachments();
+        }
+    }
+
     fn write_image_to_pasteboard(pb: &NSPasteboard, path: &Path, bytes: &[u8]) -> isize {
         let uti = image_uti(path);
         let ns_data = NSData::with_bytes(bytes);
@@ -457,11 +503,16 @@ impl Driver {
     /// Paste local image files into Gemini's composer via `NSPasteboard` (with TIFF + raster data)
     /// and a 3-tier verified delivery ladder, confirming each attachment chip mounts in the composer
     /// before restoring the user's previous clipboard contents and foreground window focus.
-    pub(super) fn paste_images(&self, input: &El, images: &[PathBuf], cancel: Option<&AtomicBool>) {
+    pub(super) fn paste_images(
+        &self,
+        input: &El,
+        images: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
         if images.is_empty() {
-            return;
+            return Ok(0);
         }
-        objc2::rc::autoreleasepool(|_| self.paste_images_inner(input, images, cancel));
+        objc2::rc::autoreleasepool(|_| self.paste_images_inner(input, images, cancel))
     }
 
     pub(super) fn paste_images_inner(
@@ -469,7 +520,7 @@ impl Driver {
         input: &El,
         images: &[PathBuf],
         cancel: Option<&AtomicBool>,
-    ) {
+    ) -> Result<usize> {
         let focus = app::FocusPreserver::capture_guarded();
         let pb = NSPasteboard::generalPasteboard();
         // Snapshot current pasteboard items so we can restore them afterwards if untouched by user.
@@ -495,7 +546,11 @@ impl Driver {
         let main_win = self.main_window();
         let main_wid = main_win.as_ref().and_then(El::window_id);
         let mut expected_change_count = pb.changeCount();
+        let mut wrote_clipboard = false;
+        let mut user_modified_clipboard = false;
         let mut used_activation = false;
+        let mut pasted = 0usize;
+        let mut paste_err: Option<anyhow::Error> = None;
 
         // Hold `menu_guard` across the paste sequence so async `WorkspaceFocusObserver` callbacks do
         // not yank focus between `AXFocused = true` and `Edit->Paste` / `Cmd+V`.
@@ -505,12 +560,20 @@ impl Driver {
             if cancel.map(|c| c.load(Ordering::Acquire)).unwrap_or(false) {
                 break;
             }
-            let Ok(bytes) = std::fs::read(path) else {
-                log::warn!("读取待粘贴图片失败：{}", path.display());
-                continue;
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::warn!("读取待粘贴图片失败（{}）：{e}", path.display());
+                    paste_err = Some(anyhow!("读取待粘贴图片失败（{}）：{e}", path.display()));
+                    break;
+                }
             };
+            if pb.changeCount() != expected_change_count {
+                user_modified_clipboard = true;
+            }
             let before_count = self.composer_attachment_count();
             expected_change_count = Self::write_image_to_pasteboard(&pb, path, &bytes);
+            wrote_clipboard = true;
 
             let wait_attached = |timeout_ms: u64| -> Option<usize> {
                 wait_for(
@@ -586,6 +649,7 @@ impl Driver {
 
             match attached_after {
                 Some((tier, cnt)) => {
+                    pasted += 1;
                     log::info!(
                         "pasted image into Gemini composer (tier={tier}, attachments={before_count}->{cnt}): {}",
                         path.display()
@@ -597,7 +661,11 @@ impl Driver {
                         "粘贴图片后未检测到 Gemini 附件芯片（attachments={before_count}）：{}",
                         path.display()
                     );
-                    sleep_ms(250);
+                    paste_err = Some(anyhow!(
+                        "粘贴图片失败，未检测到 Gemini 附件芯片：{}",
+                        path.display()
+                    ));
+                    break;
                 }
             }
         }
@@ -610,7 +678,12 @@ impl Driver {
         }
 
         // Only restore previous clipboard contents if the user didn't copy something new meanwhile.
-        if pb.changeCount() == expected_change_count {
+        if should_restore_clipboard(
+            wrote_clipboard,
+            user_modified_clipboard,
+            pb.changeCount(),
+            expected_change_count,
+        ) {
             pb.clearContents();
             if !backup.is_empty() {
                 let mut restored: Vec<
@@ -634,6 +707,11 @@ impl Driver {
                 }
             }
         }
+
+        if let Some(err) = paste_err {
+            return Err(err);
+        }
+        Ok(pasted)
     }
 
     /// Clicks `stop_button` directly on the currently displayed chat pane if present.
@@ -690,12 +768,15 @@ impl Driver {
             bail!("Gemini 正在回答当前会话的上一条消息，无法发送");
         }
         if !images.is_empty() {
-            self.paste_images(&input, images, Some(cancel));
+            if let Err(e) = self.paste_images(&input, images, Some(cancel)) {
+                self.clear_composer_attachments();
+                return Err(e);
+            }
             if let Some(refreshed) = self.pane().ok().and_then(|p| p.input) {
                 input = refreshed;
             }
             if cancel.load(Ordering::Acquire) {
-                let _ = input.set_str("AXValue", "");
+                self.clear_composer_draft(&input, true);
                 return Ok(false);
             }
         }
@@ -710,7 +791,7 @@ impl Driver {
                 .map_err(|e| anyhow!("写入输入框失败（AX 错误 {e}）"))?;
         }
         if cancel.load(Ordering::Acquire) {
-            let _ = input.set_str("AXValue", "");
+            self.clear_composer_draft(&input, !images.is_empty());
             return Ok(false);
         }
         let want = norm(text);
@@ -727,7 +808,7 @@ impl Driver {
         .is_none()
         {
             if cancel.load(Ordering::Acquire) {
-                let _ = input.set_str("AXValue", "");
+                self.clear_composer_draft(&input, !images.is_empty());
                 return Ok(false);
             }
             let _ = input.set_bool("AXFocused", true);
@@ -743,7 +824,7 @@ impl Driver {
             .ok_or_else(|| anyhow!("输入框内容没有更新"))?;
         }
         if cancel.load(Ordering::Acquire) {
-            let _ = input.set_str("AXValue", "");
+            self.clear_composer_draft(&input, !images.is_empty());
             return Ok(false);
         }
         let send_wait = if images.is_empty() {
@@ -759,7 +840,7 @@ impl Driver {
                 .map(|(e, _)| e)
         });
         if cancel.load(Ordering::Acquire) || matches!(send, Some(None)) {
-            let _ = input.set_str("AXValue", "");
+            self.clear_composer_draft(&input, !images.is_empty());
             return Ok(false);
         }
         let send = send.flatten().ok_or_else(|| anyhow!("发送按钮不可用"))?;
@@ -797,8 +878,32 @@ impl Driver {
                         return Ok(true);
                     }
                     if p.input.is_some() && !p.input_value.trim().is_empty() {
-                        if let Some(ref inp) = p.input {
-                            let _ = inp.set_str("AXValue", "");
+                        let confirm_start = Instant::now();
+                        while confirm_start.elapsed() < Duration::from_millis(650) {
+                            sleep_ms(65);
+                            if let Ok(cp) = self.pane() {
+                                if let Some(stop_btn) = cp.stop {
+                                    mark_submitted();
+                                    let _ = stop_btn.press();
+                                    return Ok(true);
+                                }
+                                let cp_accepted = ui::is_composer_submission_accepted(
+                                    cp.input.is_some(),
+                                    &cp.input_value,
+                                    false,
+                                    was_zero_state,
+                                    cp.mode_task.is_some(),
+                                );
+                                if cp_accepted {
+                                    mark_submitted();
+                                    let _ = self.stop_current_pane();
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        if let Some(ref inp) = self.pane().ok().and_then(|cp| cp.input).or(p.input)
+                        {
+                            self.clear_composer_draft(inp, !images.is_empty());
                         }
                         return Ok(false);
                     }
@@ -838,105 +943,7 @@ impl Default for Driver {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    pub(super) fn composer_text_matches_tolerates_minor_normalization_on_large_dsh_prompts() {
-        let header = "[DSH sid=session-123 turn=abc] ";
-        let body = "x".repeat(5000);
-        let full = format!("{header}{body}");
-        let want = norm(&full);
-
-        // Exact match passes.
-        assert!(composer_text_matches(&full, &want));
-
-        // Large prompt with 12 control/whitespace chars stripped by NSTextView still passes
-        // without triggering unnecessary `AXFocused = true` fallback.
-        let slightly_shorter = format!("{header}{}", "x".repeat(4988));
-        assert!(composer_text_matches(&slightly_shorter, &want));
-
-        // Different prompt with wrong prefix or stale draft is rejected.
-        let wrong_prefix = format!("[DSH sid=other turn=999] {}", "x".repeat(5000));
-        assert!(!composer_text_matches(&wrong_prefix, &want));
-
-        // Empty or truncated draft is rejected.
-        assert!(!composer_text_matches("", &want));
-        assert!(!composer_text_matches(&format!("{header}short"), &want));
-    }
-
-    #[test]
-    fn composer_text_matches_validates_short_prompts_strictly() {
-        assert!(composer_text_matches("  hello \n ", &norm("hello")));
-        assert!(!composer_text_matches(
-            "completely wrong draft",
-            &norm("hello")
-        ));
-        assert!(!composer_text_matches("world", &norm("hello")));
-        assert!(!composer_text_matches(
-            "completely wrong draft",
-            &norm("short prompt")
-        ));
-        assert!(composer_text_matches("hello world", &norm("hello world!")));
-        assert!(!composer_text_matches(
-            "goodbye mars",
-            &norm("hello world!")
-        ));
-    }
-
-    #[test]
-    fn wait_for_cancellable_exits_in_milliseconds_when_cancelled() {
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
-        let cancel_bg = cancel.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
-            cancel_bg.store(true, Ordering::Release);
-        });
-        let start = Instant::now();
-        let res: Option<Option<i32>> = wait_for_cancellable(
-            Duration::from_secs(15),
-            Duration::from_millis(10),
-            &cancel,
-            || None,
-        );
-        let elapsed = start.elapsed();
-        let _ = handle.join();
-        assert_eq!(res, Some(None));
-        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
-    }
-
-    #[test]
-    fn write_image_to_pasteboard_populates_tiff_and_raster_uti() {
-        // Minimal valid 1x1 PNG
-        let png_1x1: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
-            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        objc2::rc::autoreleasepool(|_| {
-            let pb = NSPasteboard::pasteboardWithUniqueName();
-            Driver::write_image_to_pasteboard(&pb, Path::new("shot.png"), png_1x1);
-            let tiff_ty = NSString::from_str("public.tiff");
-            let png_ty = NSString::from_str("public.png");
-            let tiff_data = pb.dataForType(&tiff_ty);
-            let png_data = pb.dataForType(&png_ty);
-            assert!(
-                tiff_data.is_some_and(|d| !d.is_empty()),
-                "must write public.tiff so Gemini ChatInputViewModel.addPastedImages accepts image"
-            );
-            assert!(
-                png_data.is_some_and(|d| d.len() == png_1x1.len()),
-                "must preserve original raster UTI data"
-            );
-            pb.clearContents();
-            unsafe {
-                let _: () = objc2::msg_send![&pb, releaseGlobally];
-            }
-        });
-    }
-}
 mod actions;
 mod sidebar;
+#[cfg(test)]
+mod tests;

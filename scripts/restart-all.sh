@@ -14,15 +14,22 @@ RESTART_LOG="/tmp/dsh-gemini-restart.log"
 # Pre-flight check: ensure the new `dsh web` process will have write access to ~/.dsh
 # BEFORE stopping the currently running instance.
 DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
-if [[ -d "$DSH_HOME_DIR" ]]; then
-  PROBE_FILE="$DSH_HOME_DIR/.dsh-gemini-restart-probe.$$"
-  if ! (: > "$PROBE_FILE") 2>/dev/null; then
-    echo "[dsh-gemini] 错误：当前执行环境无权写入 $DSH_HOME_DIR（处于受限文件沙箱模式）。" >&2
-    echo "[dsh-gemini] 请在调用 DSH bash 工具时传入 sandbox_permissions=\"danger-full-access\"，或在系统终端运行本脚本。当前服务未中断。" >&2
-    exit 1
+PROBE_DIR="$DSH_HOME_DIR"
+if [[ ! -d "$PROBE_DIR" ]]; then
+  if ! mkdir -p "$PROBE_DIR" 2>/dev/null; then
+    PROBE_DIR="$(dirname "$PROBE_DIR")"
+    while [[ ! -d "$PROBE_DIR" && "$PROBE_DIR" != "/" ]]; do
+      PROBE_DIR="$(dirname "$PROBE_DIR")"
+    done
   fi
-  rm -f "$PROBE_FILE"
 fi
+PROBE_FILE="$PROBE_DIR/.dsh-gemini-restart-probe.$$"
+if ! (: > "$PROBE_FILE") 2>/dev/null; then
+  echo "[dsh-gemini] 错误：当前执行环境无权写入 $DSH_HOME_DIR（探测目录：$PROBE_DIR，处于受限文件沙箱模式）。" >&2
+  echo "[dsh-gemini] 请在调用 DSH bash 工具时传入 sandbox_permissions=\"danger-full-access\"，或在系统终端运行本脚本。当前服务未中断。" >&2
+  exit 1
+fi
+rm -f "$PROBE_FILE"
 
 if [[ "${1:-}" == "--plugin-only" ]]; then
   echo "[dsh-gemini] 1/2 Skipping DSH Gemini.app rebuild (--plugin-only)..."
@@ -35,16 +42,17 @@ echo "[dsh-gemini] 2/2 Building DSH plugin..."
 (cd "$ROOT/plugin" && pnpm build)
 
 find_dsh_web_pids() {
-  local pid cmd
+  local pid cmdline
   for pid in $(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true); do
-    cmd="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
-    if [[ "$cmd" == *node* || "$cmd" == *dsh* ]]; then
+    cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    if [[ "$cmdline" == *dsh* && "$cmdline" == *web* ]]; then
       printf '%s\n' "$pid"
     fi
   done
 }
 
-OLD_DAEMON_PIDS="$(pgrep -x "dsh-gemini-daemon" || true)"
+CURRENT_UID="$(id -u)"
+OLD_DAEMON_PIDS="$(pgrep -u "$CURRENT_UID" -x "dsh-gemini-daemon" || true)"
 OLD_DSH_PIDS="$(find_dsh_web_pids)"
 
 # Detect the working directory of the running `dsh web` process so `pnpm dsh web` restarts cleanly.
@@ -72,15 +80,26 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   LABEL="$9"
   PLIST_PATH="${10}"
   APP_BIN="${APP_PATH}/Contents/MacOS/dsh-gemini-daemon"
+  CURRENT_UID="$(id -u)"
 
   find_web_pids() {
-    local pid cmd
+    local pid cmdline
     for pid in $(lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null || true); do
-      cmd="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
-      if [[ "$cmd" == *node* || "$cmd" == *dsh* ]]; then
+      cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+      if [[ "$cmdline" == *dsh* && "$cmdline" == *web* ]]; then
         printf "%s\n" "$pid"
       fi
     done
+  }
+
+  is_target_pid() {
+    local pid="$1" comm cmdline
+    comm="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
+    if [[ "${comm##*/}" == "dsh-gemini-daemon" ]]; then
+      return 0
+    fi
+    cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    [[ "$cmdline" == *dsh* && "$cmdline" == *web* ]]
   }
 
   echo "[dsh-gemini-restart] $(date "+%Y-%m-%d %H:%M:%S") scheduled relay sleeping ${DELAY_SECS}s..."
@@ -88,25 +107,27 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   echo "[dsh-gemini-restart] stopping old daemon ($OLD_DAEMON_PIDS) and dsh web ($OLD_DSH_PIDS)..."
   launchctl bootout "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || true
   for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS; do
-    kill "$pid" 2>/dev/null || true
+    if is_target_pid "$pid"; then
+      kill "$pid" 2>/dev/null || true
+    fi
   done
   for _ in $(seq 1 35); do
     alive=0
     for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS; do
-      if kill -0 "$pid" 2>/dev/null; then
+      if kill -0 "$pid" 2>/dev/null && is_target_pid "$pid"; then
         alive=1
         break
       fi
     done
-    d_up="$(pgrep -x "dsh-gemini-daemon" || true)"
+    d_up="$(pgrep -u "$CURRENT_UID" -x "dsh-gemini-daemon" || true)"
     w_up="$(find_web_pids)"
     if [[ "$alive" -eq 0 && -z "$d_up" && -z "$w_up" ]]; then
       break
     fi
     sleep 0.3
   done
-  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS $(pgrep -x "dsh-gemini-daemon" || true) $(find_web_pids); do
-    if kill -0 "$pid" 2>/dev/null; then
+  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS $(pgrep -u "$CURRENT_UID" -x "dsh-gemini-daemon" || true) $(find_web_pids); do
+    if kill -0 "$pid" 2>/dev/null && is_target_pid "$pid"; then
       kill -9 "$pid" 2>/dev/null || true
     fi
   done
@@ -134,7 +155,10 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
     nvm use 24 >/dev/null 2>&1 || true
   fi
 
-  cd "$DSH_CWD"
+  if ! cd "$DSH_CWD"; then
+    echo "[dsh-gemini-restart] ERROR: failed to cd into DSH_CWD ($DSH_CWD); aborting dsh web startup."
+    exit 1
+  fi
   if command -v pnpm >/dev/null 2>&1 && [[ -f package.json ]]; then
     DSH=(pnpm dsh)
   elif command -v dsh >/dev/null 2>&1; then

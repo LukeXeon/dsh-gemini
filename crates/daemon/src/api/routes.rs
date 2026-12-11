@@ -161,7 +161,7 @@ async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<
         }
         "mcp_register" => {
             let body: RegisterMcpRequest = parse_payload(&req.payload)?;
-            let resp = st.apply_mcp_registration(body, Some(req.peer_id))?;
+            let resp = st.apply_mcp_registration(body, Some(req.peer_id), Some(req.peer_pid))?;
             encode_json(&resp)
         }
         "mcp_repair" => {
@@ -206,9 +206,9 @@ fn spawn_xpc_stream_pump(mut rx: mpsc::UnboundedReceiver<StreamEvent>, stream: X
 
 pub(super) fn allocate_turn_id(next_turn_id: &AtomicI64, requested: Option<i64>) -> i64 {
     const MAX_BUMP_TURN_ID: i64 = i64::MAX / 2;
-    match requested {
+    match requested.filter(|&tid| tid > 0) {
         Some(tid) => {
-            if (1..MAX_BUMP_TURN_ID).contains(&tid) {
+            if tid < MAX_BUMP_TURN_ID {
                 next_turn_id.fetch_max(tid + 1, Ordering::Relaxed);
             }
             tid
@@ -395,6 +395,7 @@ fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStr
                             let _ = st_clone.gemini.stop_if_turn(cid, Some(turn_id)).await;
                         }
                     }
+                    st_clone.mark_turn_finished(turn_id, true);
                     outcome.stopped = true;
                     let (chat_title, markdown) = removed_active
                         .map(|a| (a.last_chat_title, a.last_markdown))
@@ -411,7 +412,20 @@ fn start_turn_stream(st: Arc<AppState>, mut req: SendTurnRequest, stream: XpcStr
                 }
 
                 if !outcome.submitted || outcome.stopped {
-                    st_clone.active_turns.lock().remove(&turn_id);
+                    let removed_active = st_clone.active_turns.lock().remove(&turn_id);
+                    st_clone.mark_turn_finished(turn_id, true);
+                    if !tx.is_closed() {
+                        let (chat_title, markdown) = removed_active
+                            .map(|a| (a.last_chat_title, a.last_markdown))
+                            .unwrap_or((None, String::new()));
+                        let _ = tx.send(StreamEvent::Done {
+                            chat_id: outcome.chat_id.clone().unwrap_or_default(),
+                            turn_id,
+                            chat_title,
+                            reason: "stopped".to_string(),
+                            markdown,
+                        });
+                    }
                     let _ = ctrl.settled_tx.send(Some(Ok(outcome)));
                     return;
                 }

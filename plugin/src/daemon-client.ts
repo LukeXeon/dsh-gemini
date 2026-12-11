@@ -40,6 +40,23 @@ export interface ChatSummary {
   watched?: boolean
 }
 
+export interface ActiveCardSnapshot {
+  chatId: string
+  chatTitle?: string | null
+  key: string
+  title: string
+  toolDisplay?: string | null
+  details: string
+  buttons: Array<{ id: string; title: string }>
+}
+
+export interface McpConfigHealth {
+  configPath: string
+  serverName: string
+  registered: boolean
+  configuredUrl?: string | null
+}
+
 export interface GeminiStatus {
   phase: string
   message: string | null
@@ -59,7 +76,12 @@ export interface GeminiStatus {
   accountTier?: string | null
   quotaDetails?: QuotaDetails | null
   chats?: ChatSummary[]
+  activeCard?: ActiveCardSnapshot | null
+  mcpConfig?: McpConfigHealth | null
   scheduler?: AxSchedulerStatus
+  modelsSyncedAtMs?: number | null
+  chatsSyncedAtMs?: number | null
+  healthSyncedAtMs?: number | null
   selftest?: Array<{ name: string; ok: boolean; detail: string }>
 }
 
@@ -67,6 +89,7 @@ export interface ModelsResponse {
   phase: string
   models: string[]
   currentModel: string | null
+  modelsSyncedAtMs?: number | null
 }
 
 export interface SendTurnPayload {
@@ -196,8 +219,8 @@ export class DaemonClient {
     return (raw ? JSON.parse(raw) : {}) as T
   }
 
-  async health(signal?: AbortSignal): Promise<GeminiStatus> {
-    return await this.callJson<GeminiStatus>('health', {}, signal, 5_000)
+  async health(signal?: AbortSignal, timeoutMs = 5_000): Promise<GeminiStatus> {
+    return await this.callJson<GeminiStatus>('health', {}, signal, timeoutMs)
   }
 
   async listModels(signal?: AbortSignal): Promise<ModelsResponse> {
@@ -350,12 +373,17 @@ export class DaemonClient {
           throw createAbortError(signal)
         }
         const raw = await stream.nextEvent()
+        if (signal?.aborted) {
+          throw createAbortError(signal)
+        }
         if (raw === null) break
         if (!raw) continue
         try {
           yield JSON.parse(raw) as DaemonStreamEvent
-        } catch {
-          // Ignore malformed event frames.
+        } catch (err: unknown) {
+          console.warn(
+            `dsh-gemini ignored malformed daemon stream frame: ${err instanceof Error ? err.message : String(err)}`,
+          )
         }
       }
     } finally {
