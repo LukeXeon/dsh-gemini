@@ -798,13 +798,13 @@ function decorateToolSchema(
   if (!('_dsh_sid' in properties)) {
     properties._dsh_sid = {
       type: 'string',
-      description: 'Required DSH session ID copied verbatim from the [DSH2 sid=...] message header so concurrent sessions route tool calls accurately.',
+      description: 'Required DSH session ID copied verbatim from the <dsh-turn sid="..."> message header so concurrent sessions route tool calls accurately.',
     }
   }
   if (!('_dsh_turn' in properties)) {
     properties._dsh_turn = {
       type: 'string',
-      description: 'Turn epoch token copied verbatim from the [DSH2 sid=... turn=...] message header so stale tool calls from stopped turns are rejected.',
+      description: 'Turn epoch token copied verbatim from the <dsh-turn sid="..." turn="..."> message header so stale tool calls from stopped turns are rejected.',
     }
   }
 

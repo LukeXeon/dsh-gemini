@@ -215,7 +215,7 @@ fn usage_limit_banner_and_refusal_rows_are_not_parsed_as_answers() {
         row(vec![leaf(
             "AXHeading",
             "",
-            "[DSH2 sid=s turn=t mcp=dsh] 你好",
+            "<dsh-turn sid=\"s\" turn=\"t\" mcp=\"dsh\" /> 你好",
         )]),
         row(vec![leaf(
             "AXStaticText",
@@ -260,7 +260,7 @@ fn submission_acceptance_rejects_missing_input_and_merges_multi_row_assistant_tu
     ));
     assert!(!is_composer_submission_accepted(
         true,
-        "[DSH2 sid=s turn=1 mcp=dsh] prompt",
+        "<dsh-turn sid=\"s\" turn=\"1\" mcp=\"dsh\" /> prompt",
         false,
         true,
         true
@@ -450,12 +450,12 @@ fn parse_rows_does_not_misclassify_lone_heading_after_assistant_or_usage_limit()
         row(vec![leaf_with_id("AXStaticText", "", &quota_text, "")]),
         // Lone non-processing heading after UsageLimit must stay Assistant, not User.
         row(vec![leaf_with_id("AXHeading", "", "", "降级说明")]),
-        // Explicit [DSH2 ... or userMessage* heading is recognized as User (legacy [DSH ... is not).
+        // Explicit <dsh-turn ... or userMessage* heading is recognized as User (legacy [DSH ... is not).
         row(vec![leaf_with_id(
             "AXHeading",
             "",
             "",
-            "[DSH2 sid=s turn=2 mcp=dsh] 追问",
+            "<dsh-turn sid=\"s\" turn=\"2\" mcp=\"dsh\" /> 追问",
         )]),
         row(vec![leaf_with_id(
             "AXHeading",
@@ -472,7 +472,7 @@ fn parse_rows_does_not_misclassify_lone_heading_after_assistant_or_usage_limit()
     assert!(matches!(parsed[2], Row::Assistant(_)));
     assert!(matches!(parsed[3], Row::UsageLimit));
     assert!(matches!(parsed[4], Row::Assistant(_)));
-    assert!(matches!(parsed[5], Row::User(ref t) if t.starts_with("[DSH2 ")));
+    assert!(matches!(parsed[5], Row::User(ref t) if t.starts_with("<dsh-turn ")));
     assert!(matches!(parsed[6], Row::User(ref t) if t == "第三次提问"));
 }
 
@@ -509,6 +509,104 @@ fn unwrap_dsh_markdown_envelope_preserves_nested_fences_and_streams_cleanly() {
     // Plain unwrapped replies pass through untouched.
     let plain = "普通回复\n```rust\nfn a() {}\n```";
     assert_eq!(transcript::unwrap_dsh_markdown_envelope(plain, true), plain);
+
+    // Streaming partial opening fences must be suppressed so computeMarkdownDelta never locks
+    // onto a stray `~~~~dsh-m` prefix and swallows the real answer.
+    for partial in [
+        "~",
+        "~~",
+        "~~~",
+        "~~~~",
+        "~~~~d",
+        "~~~~dsh-",
+        "~~~~dsh-m",
+        "```",
+        "```dsh",
+    ] {
+        assert_eq!(
+            transcript::unwrap_dsh_markdown_envelope(partial, false),
+            "",
+            "partial opening fence {partial:?} should be suppressed while streaming"
+        );
+    }
+    // Non-dsh-md code fences pass through immediately even while streaming.
+    assert_eq!(
+        transcript::unwrap_dsh_markdown_envelope("```rust", false),
+        "```rust"
+    );
+    // Trailing note after closing ~~~~ does not leak the outer closing fence.
+    let with_trailing = "~~~~dsh-md\n正文内容\n~~~~\n（尾注）";
+    assert_eq!(
+        transcript::unwrap_dsh_markdown_envelope(with_trailing, true),
+        "正文内容"
+    );
+}
+
+#[test]
+fn parse_assistant_unwraps_mixed_code_widget_and_merge_does_not_double_unwrap() {
+    let Some(sel) = sel_lang("zh_CN").or_else(|| sel_lang("en")) else {
+        return;
+    };
+    let el = El::app(std::process::id() as i32);
+    let mk_leaf = |role: &str, id: &str, value: &str, desc: &str| Tree {
+        node: Node {
+            role: role.into(),
+            id: id.into(),
+            value: value.into(),
+            desc: desc.into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![],
+    };
+    let mk_row = |kids: Vec<Tree>| Tree {
+        node: Node {
+            role: "AXRow".into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![Tree {
+            node: Node {
+                role: "AXCell".into(),
+                ..Default::default()
+            },
+            el: el.clone(),
+            kids: vec![Tree {
+                node: Node {
+                    role: "AXGroup".into(),
+                    subrole: "AXHostingView".into(),
+                    ..Default::default()
+                },
+                el: el.clone(),
+                kids,
+            }],
+        }],
+    };
+    // Mixed prose + code-widget in the same assistant row unwraps the dsh-md widget cleanly.
+    let mixed_rows = vec![mk_row(vec![
+        mk_leaf("AXStaticText", "", "", "前置短句"),
+        mk_leaf(
+            "AXButton",
+            "code-widget-1",
+            "",
+            "```dsh-md\n### 结果\n- 项 1\n```",
+        ),
+    ])];
+    let parsed = transcript::parse_rows(&sel, &mixed_rows);
+    let Row::Assistant(ref a) = parsed[0] else {
+        panic!("expected Assistant row");
+    };
+    assert_eq!(a.markdown.as_deref(), Some("前置短句\n\n### 结果\n- 项 1"));
+
+    // Merging an already-unwrapped row whose body starts with an example ```dsh-md fence
+    // must NOT strip the inner example fence a second time.
+    let doc_row = transcript::AssistantRow {
+        markdown: Some("```dsh-md\n示例\n```".into()),
+        finished: true,
+        ..Default::default()
+    };
+    let merged = transcript::merge_assistant_rows([&doc_row]).unwrap();
+    assert_eq!(merged.markdown.as_deref(), Some("```dsh-md\n示例\n```"));
 }
 
 #[test]

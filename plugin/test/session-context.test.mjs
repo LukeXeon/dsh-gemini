@@ -37,14 +37,14 @@ async function postMcp(url, token, body) {
 
 test('buildCanonicalMcpDescription distinguishes Gemini cloud compaction from DSH compaction', () => {
   const desc = buildCanonicalMcpDescription('dsh')
-  assert.match(desc, /\[DSH2 sid=…\]/)
+  assert.match(desc, /<dsh-turn sid="…">/)
   assert.match(desc, /<dsh-user-message>/)
   assert.match(desc, /~~~~dsh-md/)
   assert.match(desc, /# Resuming from a compaction/)
   assert.match(desc, /get_session_context/)
   assert.match(desc, /AGENTS\.md/)
   assert.match(desc, /CLAUDE\.md/)
-  assert.match(desc, /\[DSH2 compact/)
+  assert.match(desc, /<dsh-turn kind="compact"/)
   assert.match(desc, /<compacted-summary>/)
 })
 
@@ -103,7 +103,7 @@ test('extractSessionContextSnapshot preserves AGENTS.md and CLAUDE.md across DSH
   assert.match(formatted, /<dsh-workspace-instructions>/)
   assert.match(formatted, /<dsh-runtime-context>/)
   assert.match(formatted, /<dsh-available-skills>/)
-  assert.match(formatted, /<dsh-system-instructions>/)
+  assert.match(formatted, /<dsh-system>/)
 })
 
 test('SessionSyncStore persists and reloads session context snapshots', () => {
@@ -213,12 +213,35 @@ test('buildDeltaPrompt separates <system-reminder> into <dsh-runtime-reminders> 
     undefined,
     'dsh',
   )
-  assert.match(res.text, /^\[DSH2 sid=sess_struct turn=[0-9a-f]+ mcp=dsh\]/)
+  assert.match(res.text, /^<dsh-turn sid="sess_struct" turn="[0-9a-f]+" mcp="dsh" \/>/)
   assert.match(res.text, /<dsh-system>\nCustom developer instructions for DSH workspace\.\n<\/dsh-system>/)
   assert.match(res.text, /<dsh-runtime-reminders>[\s\S]*Time sampled: 2026-12-11T19:30:00\+08:00[\s\S]*Current working directory: "\/repo"[\s\S]*<\/dsh-runtime-reminders>/)
   assert.match(res.text, /<dsh-user-message>\n请修复登录 bug\n<\/dsh-user-message>$/)
   const userBlock = res.text.slice(res.text.indexOf('<dsh-user-message>'))
   assert.doesNotMatch(userBlock, /<system-reminder>/, 'user body must never be polluted by <system-reminder>')
+
+  // Inline literal mention of `<system-reminder>` inside human prose must stay untouched.
+  const literalRes = buildDeltaPrompt(
+    {
+      provider: 'gemini-desktop',
+      model: 'Gemini 3.1 Pro',
+      sessionId: 'sess_literal',
+      messages: [
+        {
+          role: 'user',
+          content: '帮我修一下 `<system-reminder>foo</system-reminder>` 的解析 bug',
+          source: { kind: 'user' },
+        },
+      ],
+    },
+    undefined,
+    'dsh',
+  )
+  assert.doesNotMatch(literalRes.text, /<dsh-runtime-reminders>/)
+  assert.match(
+    literalRes.text,
+    /<dsh-user-message>\n帮我修一下 `<system-reminder>foo<\/system-reminder>` 的解析 bug\n<\/dsh-user-message>$/,
+  )
 })
 
 test('canonical MCP description stays in sync between plugin TS and daemon Rust setup.rs', () => {

@@ -583,8 +583,8 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             content: [{
               type: 'text',
               text: sid
-                ? `No active DSH turn found for _dsh_sid="${sid}"; pass the exact _dsh_sid from the current [DSH2 sid=...] message header.`
-                : `No active DSH turn found for _dsh_turn="${trimmedTurnNonce}"; pass the exact _dsh_sid and _dsh_turn from the current [DSH2 sid=...] message header.`,
+                ? `No active DSH turn found for _dsh_sid="${sid}"; pass the exact _dsh_sid from the current <dsh-turn sid="..."> message header.`
+                : `No active DSH turn found for _dsh_turn="${trimmedTurnNonce}"; pass the exact _dsh_sid and _dsh_turn from the current <dsh-turn sid="..." turn="..."> message header.`,
             }],
             isError: true,
           }
@@ -595,7 +595,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           return {
             content: [{
               type: 'text',
-              text: 'Missing _dsh_sid while multiple DSH sessions are active; pass _dsh_sid verbatim from the [DSH2 sid=...] message header.',
+              text: 'Missing _dsh_sid while multiple DSH sessions are active; pass _dsh_sid verbatim from the <dsh-turn sid="..."> message header.',
             }],
             isError: true,
           }

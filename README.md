@@ -63,7 +63,7 @@ sequenceDiagram
   participant G as Gemini.app
 
   D->>P: ctx.llm 请求
-  P->>M: 增量消息<br/>[DSH sid=… turn=…]
+  P->>M: 增量消息<br/>&lt;dsh-turn sid="…" turn="…" /&gt;
   M->>G: 选模型<br/>粘贴并发送
   loop 直到本轮完成
     G-->>M: 思考与回答增量

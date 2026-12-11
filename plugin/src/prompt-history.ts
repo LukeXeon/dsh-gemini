@@ -2,7 +2,8 @@ import type { AttachmentStoreLike, ContentBlock, RequestMessage } from './dsh-ty
 
 const MAX_REPLAY_HISTORY_CHARS = 24_000
 const MAX_REPLAY_TOOL_CHARS = 1_500
-const INLINE_SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi
+const INLINE_SYSTEM_REMINDER_RE =
+  /(?:^|\r?\n)[ \t]*<system-reminder>[\s\S]*?<\/system-reminder>[ \t]*(?=\r?\n|$)/gi
 
 export interface HistoryRenderHelpers {
   extractTextFromMessage: (msg: RequestMessage, attachments?: AttachmentStoreLike) => string
@@ -66,7 +67,7 @@ export function splitUserMessagesAndReminders(
         const trimmed = block.trim()
         if (trimmed) reminders.push(trimmed)
       }
-      const cleaned = raw.replace(INLINE_SYSTEM_REMINDER_RE, '').replace(/\n{3,}/g, '\n\n').trim()
+      const cleaned = raw.replace(INLINE_SYSTEM_REMINDER_RE, '\n').replace(/\n{3,}/g, '\n\n').trim()
       if (cleaned) userTexts.push(cleaned)
     } else {
       userTexts.push(raw)
@@ -76,14 +77,14 @@ export function splitUserMessagesAndReminders(
 }
 
 /**
- * Assembles a uniform, strictly partitioned DSH2 prompt for Gemini:
- * `[DSH2 sid=<sid> turn=<nonce> mcp=<server>]` header, optional context blocks
+ * Assembles a uniform, strictly partitioned XML prompt for Gemini:
+ * `<dsh-turn sid="<sid>" turn="<nonce>" mcp="<server>" />` header, optional context blocks
  * (`<dsh-system>`, `<dsh-history>`, `<dsh-tool-results>`, `<dsh-runtime-reminders>`),
  * followed ALWAYS by a dedicated `<dsh-user-message>` body block at the end.
  */
 export function formatStructuredPrompt(parts: StructuredPromptParts): string {
   const sections: string[] = [
-    `[DSH2 sid=${parts.sid} turn=${parts.nonce} mcp=${parts.mcpServerName}]`,
+    `<dsh-turn sid="${parts.sid}" turn="${parts.nonce}" mcp="${parts.mcpServerName}" />`,
   ]
   if (parts.systemBlock?.trim()) sections.push(parts.systemBlock.trim())
   if (parts.historyBlock?.trim()) sections.push(parts.historyBlock.trim())

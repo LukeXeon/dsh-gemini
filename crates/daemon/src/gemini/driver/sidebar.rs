@@ -799,7 +799,7 @@ fn match_new_chat_id(
                 return true;
             }
             let nt = norm(&e.title);
-            e.title.trim_start().starts_with("[DSH2 ")
+            e.title.trim_start().starts_with("<dsh-turn ")
                 || in_progress
                 || (!want_prefix.is_empty() && nt.starts_with(want_prefix))
         })
@@ -892,11 +892,16 @@ mod tests {
             Some("new_ip")
         );
 
-        // Unselected new entry matching `[DSH2 ` or prompt prefix matches (legacy `[DSH ` does not).
+        // Unselected new entry matching `<dsh-turn ` or prompt prefix matches (legacy `[DSH ` does not).
         let entries_dsh = vec![
             mk("old_1", "Previous", None, true),
             mk("legacy_dsh", "[DSH sid=0] old", None, false),
-            mk("new_dsh", "[DSH2 sid=1] hi", None, false),
+            mk(
+                "new_dsh",
+                "<dsh-turn sid=\"1\" turn=\"a\" mcp=\"dsh\" /> hi",
+                None,
+                false,
+            ),
         ];
         assert_eq!(
             match_new_chat_id(&entries_dsh, &before, "other").as_deref(),

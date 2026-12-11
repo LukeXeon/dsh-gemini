@@ -580,7 +580,7 @@ export function extractSystemAndDeveloperInstructions(
       .filter(Boolean),
   )
   // Hash over fullText BEFORE any clipping so tail sections (Plan Mode, skills, developer notices)
-  // beyond 16k chars always change the hash and trigger `<dsh-mode-update>`.
+  // beyond 16k chars always change the hash and trigger `<dsh-system mode="delta">`.
   const hash = createHash('sha256').update(fullText).digest('hex').slice(0, 16)
   const text = clipMiddle(fullText, MAX_SYSTEM_INSTRUCTIONS_CHARS)
   return { text, fullText, paragraphs, hash }

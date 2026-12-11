@@ -214,7 +214,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
         res.end()
         return
       }
-      if (payload.text.includes('sid=sess_b ')) {
+      if (payload.text.includes('sid="sess_b"')) {
         eventsOrder.push('turn:sess_b_start')
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         res.write(`data: ${JSON.stringify({ type: 'started', chatId: 'chat_b', turnId: 3 })}\n\n`)
@@ -470,7 +470,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     }
     assert.equal(turnPayloads.length, 3, 'Bound-session compaction must run in-thread on the existing chat')
     assert.equal(turnPayloads[2].chatId, 'chat_gen_1', 'Compaction must inject into existing chat_gen_1 (never a new background chat)')
-    assert.match(turnPayloads[2].text, /^\[DSH2 compact turn=[0-9a-f]+\]/)
+    assert.match(turnPayloads[2].text, /^<dsh-turn kind="compact" turn="[0-9a-f]+" \/>/)
     assert.equal(deletedChats.length, 0, 'Compaction request must not delete any Gemini chat')
     const summaryText = compactionCallChunks
       .filter(ch => ch.type === 'text-delta')

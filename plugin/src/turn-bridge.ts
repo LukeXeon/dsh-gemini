@@ -344,7 +344,7 @@ export class ActiveTurnController {
     return {
       content: [{
         type: 'text',
-        text: `Stale turn token (_dsh_turn="${actualNonce}"); expected _dsh_turn="${this.turnNonce}". Copy it verbatim from the NEWEST [DSH2 sid=… turn=…] header and retry this call.`,
+        text: `Stale turn token (_dsh_turn="${actualNonce}"); expected _dsh_turn="${this.turnNonce}". Copy it verbatim from the NEWEST <dsh-turn sid="…" turn="…" /> header and retry this call.`,
       }],
       isError: true,
     }
@@ -929,7 +929,7 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
         return Promise.resolve({
           content: [{
             type: 'text',
-            text: `Missing _dsh_sid and tool "${toolName}" is not declared in the active DSH turn; pass _dsh_sid verbatim from the [DSH2 sid=...] message header.`,
+            text: `Missing _dsh_sid and tool "${toolName}" is not declared in the active DSH turn; pass _dsh_sid verbatim from the <dsh-turn sid="..."> message header.`,
           }],
           isError: true,
         })

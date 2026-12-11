@@ -119,7 +119,7 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
 
     assert.equal(requests.length, 1)
     assert.equal(requests[0].chatId, undefined)
-    assert.match(requests[0].text, /^\[DSH2 sid=sess_1 turn=[0-9a-f]+ mcp=dsh\]/)
+    assert.match(requests[0].text, /^<dsh-turn sid="sess_1" turn="[0-9a-f]+" mcp="dsh" \/>/)
     assert.match(requests[0].text, /<dsh-user-message>\n[\s\S]*看看这张图[\s\S]*\n<\/dsh-user-message>$/)
     assert.equal(requests[0].images.length, 1)
     assert.ok(requests[0].images[0].endsWith('att_img_1.png'))
@@ -170,7 +170,7 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
 
     assert.equal(requests.length, 2)
     assert.equal(requests[1].chatId, 'chat_1')
-    assert.match(requests[1].text, /^\[DSH2 sid=sess_1 turn=[0-9a-f]+ mcp=dsh\]/)
+    assert.match(requests[1].text, /^<dsh-turn sid="sess_1" turn="[0-9a-f]+" mcp="dsh" \/>/)
     assert.notEqual(requests[0].text.slice(0, 48), requests[1].text.slice(0, 48))
     assert.ok(!requests[1].text.includes('旧消息'))
     assert.match(requests[1].text, /<dsh-user-message>\n第二轮新指令\n<\/dsh-user-message>$/)
@@ -609,8 +609,8 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
       }
     })()
     await new Promise(r => setTimeout(r, 30))
-    // Verify first-turn prompt uses the structured DSH2 header and <dsh-user-message> envelope.
-    assert.match(requests[0].text, /^\[DSH2 sid=sess_partial turn=[0-9a-f]+ mcp=dsh\]/)
+    // Verify first-turn prompt uses the structured <dsh-turn> header and <dsh-user-message> envelope.
+    assert.match(requests[0].text, /^<dsh-turn sid="sess_partial" turn="[0-9a-f]+" mcp="dsh" \/>/)
     assert.match(requests[0].text, /<dsh-user-message>\nrun two tools\n<\/dsh-user-message>$/)
 
     const p1 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'a.ts' })
