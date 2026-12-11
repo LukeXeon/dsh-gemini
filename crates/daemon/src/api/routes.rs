@@ -117,7 +117,7 @@ async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<
             encode_json(&json!({ "chats": chats }))
         }
         "chats_cleanup" => {
-            let deleted = st.gemini.cleanup_inactive_chats().await?;
+            let deleted = st.cleanup_dsh_chats().await?;
             encode_json(&json!({ "ok": true, "deleted": deleted }))
         }
         "chat_stop" => {

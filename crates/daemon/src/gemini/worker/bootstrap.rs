@@ -376,6 +376,7 @@ impl Worker {
             }
             if self.delete_chat_guarded(&cid).is_ok() {
                 job.deleted += 1;
+                self.forget_dsh_chat_id(&cid);
             }
             self.finish_slice(format!("cleanupChat:{cid}"));
             break;
@@ -421,6 +422,8 @@ impl Worker {
                 badge_text: e.badge_text.clone(),
                 selected: e.selected,
                 watched: self.watches.contains_key(&e.chat_id),
+                managed_by_dsh: self.watches.contains_key(&e.chat_id)
+                    || self.cache.dsh_chat_ids.iter().any(|id| id == &e.chat_id),
             })
             .collect();
 
@@ -744,6 +747,33 @@ impl Worker {
         self.last_quota_sync
             .map(|t| t.elapsed() >= QUOTA_IDLE_REFRESH_INTERVAL)
             .unwrap_or(true)
+    }
+
+    pub(super) fn record_dsh_chat_id(&mut self, chat_id: &str) {
+        const MAX_DSH_CHAT_IDS: usize = 200;
+        if chat_id.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.cache.dsh_chat_ids.iter().position(|id| id == chat_id) {
+            if pos + 1 == self.cache.dsh_chat_ids.len() {
+                return;
+            }
+            self.cache.dsh_chat_ids.remove(pos);
+        }
+        self.cache.dsh_chat_ids.push(chat_id.to_string());
+        if self.cache.dsh_chat_ids.len() > MAX_DSH_CHAT_IDS {
+            let excess = self.cache.dsh_chat_ids.len() - MAX_DSH_CHAT_IDS;
+            self.cache.dsh_chat_ids.drain(0..excess);
+        }
+        self.persist_cache();
+    }
+
+    pub(super) fn forget_dsh_chat_id(&mut self, chat_id: &str) {
+        let before = self.cache.dsh_chat_ids.len();
+        self.cache.dsh_chat_ids.retain(|id| id != chat_id);
+        if self.cache.dsh_chat_ids.len() != before {
+            self.persist_cache();
+        }
     }
 
     pub(super) fn maybe_run_idle_background_slices(&mut self) {

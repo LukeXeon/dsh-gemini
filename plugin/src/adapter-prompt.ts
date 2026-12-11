@@ -69,6 +69,31 @@ export function isGeminiReplayState(v: unknown): v is GeminiReplayState {
   )
 }
 
+async function readNormalizedImage(
+  attachments: AttachmentStoreLike,
+  ref: ImageAttachmentRef,
+  signal?: AbortSignal,
+): Promise<{ data: Uint8Array; mediaType: ImageAttachmentRef['mediaType']; width: number; height: number }> {
+  const raw = typeof attachments.readImageRequest === 'function'
+    ? await attachments.readImageRequest(ref, DEFAULT_IMAGE_REQUEST_TARGET, signal)
+    : await attachments.readImage(ref, signal)
+  if ('mediaType' in raw && typeof raw.mediaType === 'string') {
+    return {
+      data: raw.data,
+      mediaType: raw.mediaType,
+      width: typeof raw.width === 'number' ? raw.width : ref.width,
+      height: typeof raw.height === 'number' ? raw.height : ref.height,
+    }
+  }
+  const innerRef = 'ref' in raw && raw.ref ? raw.ref : ref
+  return {
+    data: raw.data,
+    mediaType: innerRef.mediaType ?? ref.mediaType,
+    width: typeof innerRef.width === 'number' ? innerRef.width : ref.width,
+    height: typeof innerRef.height === 'number' ? innerRef.height : ref.height,
+  }
+}
+
 /**
  * Converts DSH tool result blocks (text, image attachments, file references) into
  * MCP 2025-03-26 `content` blocks, reading normalized raster bytes from `AttachmentStoreLike`.
@@ -107,18 +132,16 @@ export async function convertToolContentToMcpBlocks(
       const label = ref.name ?? ref.attachmentId
       if (!block.offloaded && attachments) {
         try {
-          const stored = typeof attachments.readImageRequest === 'function'
-            ? await attachments.readImageRequest(ref, DEFAULT_IMAGE_REQUEST_TARGET, signal)
-            : await attachments.readImage(ref, signal)
+          const loaded = await readNormalizedImage(attachments, ref, signal)
           out.push({
             type: 'image',
-            data: Buffer.from(stored.data).toString('base64'),
-            mimeType: stored.ref.mediaType,
+            data: Buffer.from(loaded.data).toString('base64'),
+            mimeType: loaded.mediaType,
           })
           if (hostPath) {
             out.push({
               type: 'text',
-              text: `[图片附件已加载: ${label} (${stored.ref.mediaType}, ${stored.ref.width}x${stored.ref.height})，本地只读路径: ${hostPath}]`,
+              text: `[图片附件已加载: ${label} (${loaded.mediaType}, ${loaded.width}x${loaded.height})，本地只读路径: ${hostPath}]`,
             })
           }
           continue
@@ -717,12 +740,13 @@ function formatUnsyncedToolResults(
   }
 }
 
-function extForMediaType(mediaType: ImageAttachmentRef['mediaType']): string {
+function extForMediaType(mediaType: ImageAttachmentRef['mediaType'] | undefined): string {
   switch (mediaType) {
     case 'image/png': return 'png'
     case 'image/jpeg': return 'jpg'
     case 'image/webp': return 'webp'
     case 'image/gif': return 'gif'
+    default: return 'png'
   }
 }
 
@@ -738,12 +762,10 @@ export async function materializeImages(
   const paths: string[] = []
   try {
     for (const ref of refs) {
-      const stored = typeof attachments.readImageRequest === 'function'
-        ? await attachments.readImageRequest(ref, DEFAULT_IMAGE_REQUEST_TARGET, signal)
-        : await attachments.readImage(ref, signal)
+      const loaded = await readNormalizedImage(attachments, ref, signal)
       const safeId = ref.attachmentId.replace(/[^a-zA-Z0-9._-]/g, '_')
-      const filePath = join(baseDir, `${nonce}_${safeId}.${extForMediaType(stored.ref.mediaType)}`)
-      await writeFile(filePath, stored.data, { mode: 0o600 })
+      const filePath = join(baseDir, `${nonce}_${safeId}.${extForMediaType(loaded.mediaType)}`)
+      await writeFile(filePath, loaded.data, { mode: 0o600 })
       paths.push(filePath)
     }
     return paths

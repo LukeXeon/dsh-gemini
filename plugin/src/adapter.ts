@@ -180,6 +180,11 @@ export class GeminiDesktopAdapter {
     return this.syncStore.getKnownChatId(sid)
   }
 
+  /** Returns all known non-deleted DSH sessionId <-> Gemini chatId bindings. */
+  getDshSessionBindings(): Array<{ sessionId: string; chatId: string; syncedCount: number }> {
+    return this.syncStore.getAllSyncedBindings()
+  }
+
   /** Returns the formatted authoritative session context for Gemini cloud-compaction recovery. */
   getRestoredSessionContext(sid: string): string | undefined {
     const snap = this.syncStore.getSessionContext(sid)

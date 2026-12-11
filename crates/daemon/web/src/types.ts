@@ -37,6 +37,16 @@ export interface ChatSummary {
   badgeText?: string | null
   selected?: boolean
   watched?: boolean
+  managedByDsh?: boolean
+}
+
+export interface DshSessionBinding {
+  chatId: string
+  sessionId: string
+  title?: string
+  model?: string
+  active?: boolean
+  syncedCount?: number
 }
 
 export interface ConfirmButton {
@@ -188,6 +198,7 @@ export interface McpTelemetry {
 export interface TelemetryPayload {
   tokenUsage?: TokenUsageTelemetry
   mcp?: McpTelemetry
+  dshSessions?: DshSessionBinding[]
   ackResetEpoch?: number
   updatedAt?: number
 }

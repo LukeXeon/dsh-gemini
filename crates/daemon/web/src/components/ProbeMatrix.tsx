@@ -15,6 +15,54 @@ function GroupIcon({ id }: { id: ProbeGroup['id'] }) {
   return <Plug size={13} aria-hidden="true" />
 }
 
+function ProbeCard({ group, wide = false }: { group: ProbeGroup; wide?: boolean }) {
+  const allOk = group.totalCount > 0 && group.okCount === group.totalCount
+  const hasWarn = allOk && group.items.some(i => i.warn)
+  const badgeCls = group.totalCount === 0
+    ? 'neutral'
+    : (allOk ? (hasWarn ? 'warn' : 'ok') : 'err')
+
+  return (
+    <div className={`mon-probe-card${wide ? ' is-wide' : ''}`}>
+      <div className="mon-probe-head">
+        <div className="mon-probe-head-left">
+          <span className="mon-probe-icon">
+            <GroupIcon id={group.id} />
+          </span>
+          <div className="mon-probe-titles">
+            <div className="mon-probe-title">{group.title}</div>
+            <div className="mon-probe-sub">{group.subtitle}</div>
+          </div>
+        </div>
+        <span className={`pill ${badgeCls}`}>
+          {group.totalCount > 0 ? `${group.okCount}/${group.totalCount}` : '检查中'}
+        </span>
+      </div>
+
+      {group.items.length === 0 ? (
+        <div className="mon-probe-empty">等待巡检…</div>
+      ) : (
+        <div className={`mon-probe-list${wide ? ' is-grid' : ''}`}>
+          {group.items.map((it) => {
+            const stateCls = !it.ok ? 'is-err' : (it.warn ? 'is-warn' : 'is-ok')
+            return (
+              <div key={it.id} className={`mon-probe-row ${stateCls}`}>
+                <span className="mon-probe-dot" />
+                <div className="mon-probe-row-body">
+                  <div className="mon-probe-name">{it.name}</div>
+                  <div className="mon-probe-detail" data-no-drag title={it.detail}>
+                    {it.detail}
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function ProbeMatrix({ groups, history }: ProbeMatrixProps) {
   const paddedHistory: Array<ProbeSnapshot | null> = Array.from(
     { length: MAX_HEARTBEAT_TICKS },
@@ -28,6 +76,9 @@ export function ProbeMatrix({ groups, history }: ProbeMatrixProps) {
   const uptimePct = history.length > 0
     ? `${((okSnapshots / history.length) * 100).toFixed(0)}%`
     : '—'
+
+  const compactGroups = groups.filter(g => g.id !== 'driver')
+  const driverGroup = groups.find(g => g.id === 'driver')
 
   return (
     <div className="mon-section">
@@ -55,53 +106,15 @@ export function ProbeMatrix({ groups, history }: ProbeMatrixProps) {
         </div>
       </div>
 
-      <div className="mon-probe-grid">
-        {groups.map((g) => {
-          const allOk = g.totalCount > 0 && g.okCount === g.totalCount
-          const hasWarn = allOk && g.items.some(i => i.warn)
-          const badgeCls = g.totalCount === 0
-            ? 'neutral'
-            : (allOk ? (hasWarn ? 'warn' : 'ok') : 'err')
-          return (
-            <div key={g.id} className="mon-probe-card">
-              <div className="mon-probe-head">
-                <div className="mon-probe-head-left">
-                  <span className="mon-probe-icon">
-                    <GroupIcon id={g.id} />
-                  </span>
-                  <div className="mon-probe-titles">
-                    <div className="mon-probe-title">{g.title}</div>
-                    <div className="mon-probe-sub">{g.subtitle}</div>
-                  </div>
-                </div>
-                <span className={`pill ${badgeCls}`}>
-                  {g.totalCount > 0 ? `${g.okCount}/${g.totalCount}` : '检查中'}
-                </span>
-              </div>
-
-              {g.items.length === 0 ? (
-                <div className="mon-probe-empty">等待巡检…</div>
-              ) : (
-                <div className="mon-probe-list">
-                  {g.items.map((it) => {
-                    const stateCls = !it.ok ? 'is-err' : (it.warn ? 'is-warn' : 'is-ok')
-                    return (
-                      <div key={it.id} className={`mon-probe-row ${stateCls}`}>
-                        <span className="mon-probe-dot" />
-                        <div className="mon-probe-row-body">
-                          <div className="mon-probe-name">{it.name}</div>
-                          <div className="mon-probe-detail" data-no-drag title={it.detail}>
-                            {it.detail}
-                          </div>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          )
-        })}
+      <div className="mon-probe-layout">
+        {compactGroups.length > 0 ? (
+          <div className="mon-probe-top-grid">
+            {compactGroups.map(g => (
+              <ProbeCard key={g.id} group={g} />
+            ))}
+          </div>
+        ) : null}
+        {driverGroup ? <ProbeCard group={driverGroup} wide /> : null}
       </div>
     </div>
   )

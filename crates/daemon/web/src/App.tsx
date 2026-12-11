@@ -297,7 +297,7 @@ export function App() {
     void runAction<number>(
       'cleanupChats',
       () => invokeCommand<number>('cleanup_chats'),
-      cnt => (cnt > 0 ? `已清理 ${cnt} 条历史记录` : '没有需要清理的历史记录'),
+      cnt => (cnt > 0 ? `已清理 ${cnt} 条 DSH 历史记录` : '没有需要清理的 DSH 历史记录'),
     )
   }, [runAction])
 
@@ -350,6 +350,7 @@ export function App() {
           {currentTopic === 'sessions' ? (
             <SessionsView
               status={status}
+              telemetry={telemetry}
               pressingCard={pressingCard}
               busyChats={busyChats}
               cleaningChats={busyActions.has('cleanupChats')}
@@ -357,6 +358,7 @@ export function App() {
               onStopChat={(cid, label) => void handleStopChat(cid, label)}
               onDeleteChat={(cid, label) => void handleDeleteChat(cid, label)}
               onCleanupChats={handleCleanupChats}
+              onToast={showToast}
             />
           ) : null}
 

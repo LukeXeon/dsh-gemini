@@ -289,6 +289,28 @@ impl AppState {
         self.token_reset_epoch.load(Ordering::Relaxed)
     }
 
+    pub fn telemetry_dsh_chat_ids(&self) -> Vec<String> {
+        let tel = self.telemetry.lock();
+        tel.get("dshSessions")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.get("chatId")
+                            .and_then(|c| c.as_str())
+                            .map(str::to_string)
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn cleanup_dsh_chats(&self) -> Result<usize, String> {
+        let extra_ids = self.telemetry_dsh_chat_ids();
+        self.gemini.cleanup_inactive_chats(extra_ids).await
+    }
+
     pub fn reset_token_usage(&self) -> u64 {
         let mut tel = self.telemetry.lock();
         let next_epoch = self.token_reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;

@@ -44,6 +44,8 @@ pub struct RuntimeCache {
     pub quota_details: Option<QuotaDetails>,
     #[serde(default)]
     pub saved_window_pos: Option<(f64, f64)>,
+    #[serde(default)]
+    pub dsh_chat_ids: Vec<String>,
 }
 
 pub fn sanitize_loaded_runtime_cache(mut cache: RuntimeCache) -> RuntimeCache {
@@ -207,6 +209,8 @@ pub struct ChatSummary {
     pub badge_text: Option<String>,
     pub selected: bool,
     pub watched: bool,
+    #[serde(default)]
+    pub managed_by_dsh: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

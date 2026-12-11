@@ -422,6 +422,7 @@ fn runtime_cache_schema_upgrade_clears_polluted_pre_v2_models_preserving_quota()
             error: None,
         }),
         saved_window_pos: None,
+        dsh_chat_ids: vec![],
     };
 
     let sanitized = sanitize_loaded_runtime_cache(legacy);

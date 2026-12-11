@@ -591,14 +591,20 @@
   background: var(--dsw-alias-state-error-primary);
 }
 
-.mon-probe-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+.mon-probe-layout {
+  display: flex;
+  flex-direction: column;
   gap: 10px;
 }
 
-@media (max-width: 780px) {
-  .mon-probe-grid {
+.mon-probe-top-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .mon-probe-top-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -664,6 +670,24 @@
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+
+.mon-probe-list.is-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+@media (max-width: 780px) {
+  .mon-probe-list.is-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .mon-probe-list.is-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .mon-probe-row {

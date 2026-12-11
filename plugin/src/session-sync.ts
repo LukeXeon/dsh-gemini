@@ -184,6 +184,15 @@ export class SessionSyncStore {
     return mem.geminiChatId
   }
 
+  getAllSyncedBindings(): Array<{ sessionId: string; chatId: string; syncedCount: number }> {
+    const out: Array<{ sessionId: string; chatId: string; syncedCount: number }> = []
+    for (const [sessionId, state] of this.sessionSyncState.entries()) {
+      if (!state?.geminiChatId || this.deletedChatIds.has(state.geminiChatId)) continue
+      out.push({ sessionId, chatId: state.geminiChatId, syncedCount: state.syncedCount })
+    }
+    return out
+  }
+
   getSync(sid: string): GeminiReplayState | undefined {
     const mem = this.sessionSyncState.get(sid)
     return mem ? { ...mem } : undefined

@@ -107,6 +107,9 @@ impl Worker {
                 self.set_phase(DriverPhase::Ready, None);
                 match res {
                     Ok(outcome) => {
+                        if let Some(cid) = outcome.chat_id.as_ref().or(chat_id.as_ref()) {
+                            self.record_dsh_chat_id(cid);
+                        }
                         if outcome.submitted && !outcome.stopped {
                             if let Some(ref cid) = outcome.chat_id {
                                 let watch = Watch::new(turn_id, text)
@@ -367,6 +370,9 @@ impl Worker {
                     self.watch_order.retain(|c| c != &chat_id);
                     self.clear_active_card_for_chat(&chat_id);
                     let res = self.delete_chat_guarded(&chat_id);
+                    if res.is_ok() {
+                        self.forget_dsh_chat_id(&chat_id);
+                    }
                     self.finish_slice(format!("deleteChat:{chat_id}"));
                     self.refresh_passive_snapshot();
                     self.emit_status();
@@ -376,18 +382,29 @@ impl Worker {
                 };
                 let _ = reply.send(r);
             }
-            Cmd::CleanupInactiveChats(reply) => {
+            Cmd::CleanupInactiveChats {
+                extra_dsh_chat_ids,
+                reply,
+            } => {
                 if !self.ready {
                     let _ = reply.send(Err(self.not_ready_err()));
                 } else if self.cleanup_job.is_some() {
                     let _ = reply.send(Err("已有批量清理任务正在进行中".into()));
                 } else {
+                    let mut dsh_ids: std::collections::HashSet<&str> =
+                        self.cache.dsh_chat_ids.iter().map(String::as_str).collect();
+                    for cid in &extra_dsh_chat_ids {
+                        if !cid.is_empty() {
+                            dsh_ids.insert(cid.as_str());
+                        }
+                    }
                     let queue: VecDeque<String> = self
                         .d
                         .sidebar()
                         .into_iter()
                         .filter(|e| {
-                            !self.watches.contains_key(&e.chat_id)
+                            dsh_ids.contains(e.chat_id.as_str())
+                                && !self.watches.contains_key(&e.chat_id)
                                 && !matches!(
                                     e.badge,
                                     Some(Badge::InProgress) | Some(Badge::NeedsAttention)

@@ -125,7 +125,10 @@ pub enum Cmd {
         chat_id: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    CleanupInactiveChats(oneshot::Sender<Result<usize, String>>),
+    CleanupInactiveChats {
+        extra_dsh_chat_ids: Vec<String>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
     SelfTest(oneshot::Sender<Vec<SelfTestItem>>),
     Shutdown {
         quit_gemini: bool,
@@ -632,9 +635,15 @@ impl GeminiHandle {
         rx.await.unwrap_or_else(|_| closed())
     }
 
-    pub async fn cleanup_inactive_chats(&self) -> Result<usize, String> {
+    pub async fn cleanup_inactive_chats(
+        &self,
+        extra_dsh_chat_ids: Vec<String>,
+    ) -> Result<usize, String> {
         let (reply, rx) = oneshot::channel();
-        if !self.send(Cmd::CleanupInactiveChats(reply)) {
+        if !self.send(Cmd::CleanupInactiveChats {
+            extra_dsh_chat_ids,
+            reply,
+        }) {
             return closed();
         }
         rx.await.unwrap_or_else(|_| closed())

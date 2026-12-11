@@ -634,7 +634,7 @@ pub(super) fn prioritize_shutdown_and_reject_pending(cmds: &mut VecDeque<Cmd>) -
             Cmd::ListChats(reply) => {
                 let _ = reply.send(closed());
             }
-            Cmd::CleanupInactiveChats(reply) => {
+            Cmd::CleanupInactiveChats { reply, .. } => {
                 let _ = reply.send(closed());
             }
             Cmd::SelfTest(reply) => {

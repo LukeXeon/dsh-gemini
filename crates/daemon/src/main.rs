@@ -288,7 +288,7 @@ async fn delete_chat(state: State<'_, ManagedState>, chat_id: String) -> Result<
 
 #[tauri::command]
 async fn cleanup_chats(state: State<'_, ManagedState>) -> Result<usize, String> {
-    state.app_state.gemini.cleanup_inactive_chats().await
+    state.app_state.cleanup_dsh_chats().await
 }
 
 #[tauri::command]

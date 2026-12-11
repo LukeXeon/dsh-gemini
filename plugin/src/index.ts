@@ -159,12 +159,61 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     })()
   }
 
+  const collectDshSessions = () => {
+    const byChat = new Map<string, {
+      chatId: string
+      sessionId: string
+      title?: string
+      model?: string
+      active: boolean
+      syncedCount?: number
+    }>()
+    const resolveSessionMeta = (sid: string) => {
+      const session = ctx.agents.get(sid)?.session ?? sessionsRef?.get?.(sid)
+      const title = session ? sessionTitleRef?.get?.(session)?.title?.trim() : undefined
+      const model = session?.requestHeader?.()?.config?.model?.trim()
+      return { title: title || undefined, model: model || undefined }
+    }
+    for (const b of adapterRef?.getDshSessionBindings() ?? []) {
+      const activeTurn = turnBridge.getTurn(b.sessionId)
+      const meta = resolveSessionMeta(b.sessionId)
+      byChat.set(b.chatId, {
+        chatId: b.chatId,
+        sessionId: b.sessionId,
+        ...(meta.title ? { title: meta.title } : {}),
+        ...(activeTurn?.requestedModel || meta.model ? { model: activeTurn?.requestedModel ?? meta.model } : {}),
+        active: Boolean(activeTurn),
+        syncedCount: b.syncedCount,
+      })
+    }
+    for (const sid of turnBridge.getActiveSessionIds()) {
+      const turn = turnBridge.getTurn(sid)
+      const cid = turn?.activeChatId
+      if (!cid) continue
+      const existing = byChat.get(cid)
+      const meta = resolveSessionMeta(sid)
+      byChat.set(cid, {
+        chatId: cid,
+        sessionId: sid,
+        ...(meta.title ?? existing?.title ? { title: meta.title ?? existing?.title } : {}),
+        ...(turn.requestedModel ?? meta.model ?? existing?.model
+          ? { model: turn.requestedModel ?? meta.model ?? existing?.model }
+          : {}),
+        active: true,
+        ...(existing?.syncedCount !== undefined ? { syncedCount: existing.syncedCount } : {}),
+      })
+    }
+    return [...byChat.values()]
+  }
+
   const pushTelemetry = () => {
     if (!mcpRef || pluginDisposed) return
     void (async () => {
+      const dshSessions = collectDshSessions()
       const res = await daemon.pushTelemetry({
         mcp: mcpRef.getStats(),
         tokenUsage: tokenTracker.getStats(),
+        dshSessions,
         ackResetEpoch,
         updatedAt: Date.now(),
       })
@@ -174,6 +223,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         await daemon.pushTelemetry({
           mcp: mcpRef.getStats(),
           tokenUsage: tokenTracker.getStats(),
+          dshSessions: collectDshSessions(),
           ackResetEpoch,
           updatedAt: Date.now(),
         })

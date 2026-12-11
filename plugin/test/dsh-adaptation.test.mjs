@@ -6,6 +6,11 @@ import { join } from 'node:path'
 
 import { apply } from '../dist/index.js'
 import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
+import {
+  appendNewInput,
+  convertToolContentToMcpBlocks,
+  materializeImages,
+} from '../dist/adapter-prompt.js'
 import { estimateImageVisualTokens } from '../dist/tokenizer.js'
 import { syncNativeTitleToSession } from '../dist/title-backfill.js'
 import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
@@ -487,4 +492,56 @@ test('P2-3: idle watchdog times out a stalled stream, stops the daemon turn, and
   assert.equal(finish.reason.kind, 'error')
   assert.equal(finish.reason.failure.code, 'TIMEOUT')
   assert.equal(stoppedTurns.length, 1)
+})
+
+test('readImageRequest returning RequestImageAttachment (no .ref) works in materializeImages and mid-turn steer', async () => {
+  const ref = {
+    attachmentId: 'img_req_1',
+    mediaType: 'image/webp',
+    width: 640,
+    height: 480,
+    bytes: 12,
+    name: 'screenshot.webp',
+  }
+  const attachments = {
+    async readImage() {
+      throw new Error('should prefer readImageRequest')
+    },
+    async readImageRequest() {
+      // Matches DSH v0.2.x RequestImageAttachment shape: top-level mediaType/width/height, no .ref property
+      return {
+        variantId: 'var_1',
+        attachment: ref,
+        data: new Uint8Array([0x52, 0x49, 0x46, 0x46]),
+        mediaType: 'image/webp',
+        bytes: 4,
+        width: 320,
+        height: 240,
+      }
+    },
+    imageHostPath: () => '/tmp/readonly/screenshot.webp',
+  }
+
+  const paths = await materializeImages([ref], attachments)
+  assert.equal(paths.length, 1)
+  assert.ok(paths[0].endsWith('.webp'))
+  rmSync(paths[0], { force: true })
+
+  const blocks = await convertToolContentToMcpBlocks([{ type: 'image', attachment: ref }], attachments)
+  assert.equal(blocks[0].type, 'image')
+  assert.equal(blocks[0].mimeType, 'image/webp')
+  assert.equal(blocks[1].type, 'text')
+  assert.match(blocks[1].text, /320x240/)
+
+  const toolResult = { content: [{ type: 'text', text: 'tool ok' }] }
+  const appended = await appendNewInput(
+    toolResult,
+    [
+      { role: 'assistant', content: 'working' },
+      { role: 'user', content: [{ type: 'text', text: '看这张图' }, { type: 'image', attachment: ref }] },
+    ],
+    attachments,
+  )
+  assert.equal(appended.hasUserSteer, true)
+  assert.ok(toolResult.content.some(b => b.type === 'image' && b.mimeType === 'image/webp'))
 })

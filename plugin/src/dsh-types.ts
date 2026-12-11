@@ -20,6 +20,16 @@ export interface StoredImageAttachment {
   data: Uint8Array
 }
 
+export interface RequestImageAttachment {
+  variantId?: string
+  attachment?: ImageAttachmentRef
+  data: Uint8Array
+  mediaType: ImageMediaType
+  bytes?: number
+  width: number
+  height: number
+}
+
 export interface ImageRequestTarget {
   width: number
   height: number
@@ -44,7 +54,11 @@ export interface LlmImageRequestPricing {
 
 export interface AttachmentStoreLike {
   readImage(ref: ImageAttachmentRef, signal?: AbortSignal): Promise<StoredImageAttachment>
-  readImageRequest?(ref: ImageAttachmentRef, target: ImageRequestTarget, signal?: AbortSignal): Promise<StoredImageAttachment>
+  readImageRequest?(
+    ref: ImageAttachmentRef,
+    target: ImageRequestTarget,
+    signal?: AbortSignal,
+  ): Promise<RequestImageAttachment | StoredImageAttachment>
   imageHostPath?(ref: ImageAttachmentRef): string | undefined
 }
 
