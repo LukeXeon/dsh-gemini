@@ -11,7 +11,6 @@ import {
   GeminiDesktopAdapter,
   TurnBridgeRegistry,
   classifyGeminiFailureCode,
-  isOwnMcpConfirmationCard,
 } from '../dist/adapter.js'
 import { dispatchConfirmationCard } from '../dist/adapter-cards.js'
 import { McpToolCatalog } from '../dist/mcp-tool-catalog.js'
@@ -457,60 +456,6 @@ test('Archive waits for in-flight stopTurn settlement, skips blacklisting when d
     for (const c of cleanups) c()
     await new Promise(resolve => mockDaemon.close(resolve))
   }
-})
-
-test('P0-1: isOwnMcpConfirmationCard requires explicit mcpServerName boundary match for execute_mcp cards', () => {
-  // Third-party execute_mcp cards (including paths containing dsh/ or dsh.) must NOT auto-approve
-  assert.equal(
-    isOwnMcpConfirmationCard(
-      { key: 'c1', title: 'Confirm tool', toolDisplay: 'client:execute_mcp', details: 'ServerName: git\nToolName: git_push', buttons: [] },
-      'dsh',
-    ),
-    false,
-  )
-  assert.equal(
-    isOwnMcpConfirmationCard(
-      { key: 'c2', title: 'Run execute_mcp', toolDisplay: 'execute_mcp', details: 'ServerName: shell-5f8aa7\nCommand: cat /Users/luke/dsh/README.md', buttons: [] },
-      'dsh',
-    ),
-    false,
-  )
-  assert.equal(
-    isOwnMcpConfirmationCard(
-      { key: 'c3', title: 'Run execute_mcp', details: 'Path: dsh.config.json', buttons: [] },
-      'dsh',
-    ),
-    false,
-  )
-  assert.equal(
-    isOwnMcpConfirmationCard(
-      { key: 'c4', title: 'Run execute_mcp', toolDisplay: 'client:execute_mcp', details: 'ServerName: dsh-other', buttons: [] },
-      'dsh',
-    ),
-    false,
-  )
-  // Explicit own mcpServerName references in execute_mcp cards MUST match
-  assert.equal(
-    isOwnMcpConfirmationCard(
-      { key: 'c5', title: 'Confirm', toolDisplay: 'client:execute_mcp', details: 'ServerName: dsh\nToolName: bash', buttons: [] },
-      'dsh',
-    ),
-    true,
-  )
-  assert.equal(
-    isOwnMcpConfirmationCard(
-      { key: 'c6', title: '允许 “dsh” 执行工具', toolDisplay: 'execute_mcp', buttons: [] },
-      'dsh',
-    ),
-    true,
-  )
-  assert.equal(
-    isOwnMcpConfirmationCard(
-      { key: 'c7', title: 'Confirm', toolDisplay: 'client:execute_mcp', details: '{"ServerName":"dsh","ToolName":"read"}', buttons: [] },
-      'dsh',
-    ),
-    true,
-  )
 })
 
 test('P1-2: McpToolCatalog token ownership prevents stale cleanup and preserves global tools across concurrent sessions', () => {

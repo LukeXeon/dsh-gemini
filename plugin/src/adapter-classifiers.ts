@@ -219,16 +219,6 @@ export function pickDenyCardButton(
   })
 }
 
-function mentionsMcpServer(combinedLower: string, srvLower: string): boolean {
-  if (!srvLower || !combinedLower) return false
-  const escaped = srvLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return (
-    new RegExp(`["'“\`]${escaped}["'”\`]`).test(combinedLower)
-    || new RegExp(`(?:^|[\\s,{(\\[])(?:server_?name|mcp_?server|server)\\s*[:=]\\s*["'“\`]?${escaped}(?=$|[\\s,})\\]"'”\`])`).test(combinedLower)
-    || new RegExp(`(?<![a-z0-9_./-])${escaped}:[a-z0-9_-]`).test(combinedLower)
-  )
-}
-
 export function isOwnMcpConfirmationCard(
   card: ConfirmCardEvent,
   mcpServerName: string,
@@ -238,26 +228,38 @@ export function isOwnMcpConfirmationCard(
   const rawDetails = (card.details ?? '').trim()
   const rawTitle = (card.title ?? '').trim()
   const srv = mcpServerName.trim().toLowerCase()
-  const combined = `${rawTitle}\n${rawDetails}`.toLowerCase()
   if (rawDisplay) {
     const lower = rawDisplay.toLowerCase()
     if (
-      srv.length > 0 && (
+      (srv.length > 0 && (
         lower === srv
         || lower.startsWith(`${srv}:`)
         || lower.startsWith(`${srv}/`)
         || lower.startsWith(`${srv}.`)
-      )
+      ))
+      || lower === 'execute_mcp'
+      || lower === 'client:execute_mcp'
     ) {
       return true
-    }
-    if (lower === 'execute_mcp' || lower === 'client:execute_mcp') {
-      return mentionsMcpServer(combined, srv)
     }
     if (knownToolNames && (knownToolNames.has(rawDisplay) || knownToolNames.has(lower))) {
       return true
     }
     return false
   }
-  return mentionsMcpServer(combined, srv)
+  const combined = `${rawTitle}\n${rawDetails}`.toLowerCase()
+  if (
+    (srv.length > 0 && (
+      combined.includes(`"${srv}"`)
+      || combined.includes(`“${srv}”`)
+      || combined.includes(`'${srv}'`)
+      || combined.includes(`${srv}:`)
+      || combined.includes(`${srv}/`)
+      || combined.includes(`${srv}.`)
+    ))
+    || combined.includes('execute_mcp')
+  ) {
+    return true
+  }
+  return false
 }

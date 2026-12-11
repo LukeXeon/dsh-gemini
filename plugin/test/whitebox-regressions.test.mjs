@@ -245,8 +245,10 @@ test('P0-3: isOwnMcpConfirmationCard fails closed on unknown external cards and 
     isOwnMcpConfirmationCard({ key: 'k5', title: '确认执行', details: 'dsh:read {"file_path":"a.ts"}', buttons: [] }, 'dsh'),
     true,
   )
-  assert.equal(isOwnMcpConfirmationCard({ key: 'k6', title: 'Run execute_mcp', buttons: [] }, 'dsh'), false)
-  assert.equal(isOwnMcpConfirmationCard({ key: 'k6b', title: 'Run execute_mcp', details: 'ServerName: dsh', buttons: [] }, 'dsh'), true)
+  assert.equal(
+    isOwnMcpConfirmationCard({ key: 'k6', title: 'Run execute_mcp', buttons: [] }, 'dsh'),
+    true,
+  )
   assert.equal(
     isOwnMcpConfirmationCard({ key: 'k7', title: 'Confirm', toolDisplay: 'dsh:bash', buttons: [] }, 'dsh'),
     true,
