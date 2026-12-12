@@ -365,6 +365,7 @@ test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, and r
   setXpcTransportFactoryForTest(() => ({
     ...baseTransport,
     async request(method, payloadJson, timeoutMs) {
+      if (method === 'health') return JSON.stringify({ mcpConfig: { registered: true, configuredUrl: mcpUrl } })
       if (method === 'mcp_register') {
         mcpToken = JSON.parse(payloadJson).token
         return JSON.stringify({ changed: false, restarted: false })

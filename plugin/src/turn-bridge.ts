@@ -267,12 +267,21 @@ export class ActiveTurnController {
   readonly awaitingResults = new Map<string, PendingToolCall>()
   toolNames = new Set(['get_session_context'])
   readonly pressedCards = new Set<string>()
-  private waitingSince = 0
+  private waitingSince?: number
+  private waitingCard?: string
 
-  checkApprovalTimeout(waiting: boolean, now = Date.now()): boolean {
-    if (!waiting) this.waitingSince = 0
-    else if (!this.waitingSince) this.waitingSince = now
-    return waiting && now - this.waitingSince >= 30_000
+  // AX can sample two consecutive approval cards without seeing the gap.
+  // A waiting status can also arrive before Gemini renders the actual card.
+  checkApprovalTimeout(waiting: boolean, key?: string, now = Date.now()): boolean {
+    if (!waiting) {
+      this.waitingSince = this.waitingCard = undefined
+      return false
+    }
+    if (this.waitingSince === undefined || (key && key !== this.waitingCard)) {
+      this.waitingSince = now
+      this.waitingCard = key
+    }
+    return now - this.waitingSince >= 30_000
   }
   readonly requestedModel: string | undefined
   readonly turnNonce: string | undefined
@@ -517,6 +526,10 @@ export class ActiveTurnController {
   }
 
   parkUntilNextStep(signal: AbortSignal | undefined, onAbort: () => void): void {
+    // The validated MCP callback proves the card advanced. The next call
+    // may have the exact same key. Exclude time spent executing in DSH.
+    this.checkApprovalTimeout(false)
+    this.pressedCards.clear()
     this.unpark?.()
     this.parked = true
     this.parkedAt = Date.now()

@@ -7,6 +7,53 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { dataDir, defaultConnectorName, launchAgentLabel } from '../dist/installation.js'
 import { installPackagedDaemon } from '../dist/daemon-launcher.js'
+import { DaemonClient } from '../dist/daemon-client.js'
+
+test('First send waits through a stale lease and pending enrollment, then submits exactly once', async () => {
+  const url = 'http://127.0.0.1:41720/mcp'
+  const probes = [
+    { registered: true, configuredUrl: 'http://127.0.0.1:42000/mcp' },
+    { registered: false, configuredUrl: url },
+    { registered: true, configuredUrl: url },
+  ]
+  let submissions = 0
+  const daemon = new DaemonClient({
+    async request(method) {
+      assert.equal(method, 'health')
+      return JSON.stringify({ mcpConfig: probes.shift() })
+    },
+    async openStream(method) {
+      assert.equal(method, 'send_turn')
+      assert.equal(probes.length, 0)
+      submissions++
+      return { nextEvent: async () => null, close() {} }
+    },
+  })
+  daemon.requireMcpEndpoint(() => url)
+  await Array.fromAsync(daemon.sendTurnStream({ text: '<dsh-turn sid="alpha" />' }))
+  assert.equal(submissions, 1)
+})
+
+test('Cancellation and connector errors during setup never open a turn stream', async () => {
+  const url = 'http://127.0.0.1:41720/mcp'
+  let error
+  let submissions = 0
+  const daemon = new DaemonClient({
+    async request() {
+      return JSON.stringify({ mcpConfig: { registered: false, configuredUrl: url, error } })
+    },
+    async openStream() { submissions++; throw Error('unexpected submission') },
+  })
+  daemon.requireMcpEndpoint(() => url)
+  const payload = { text: '<dsh-turn sid="beta" />' }
+  const abort = new AbortController()
+  const first = Array.fromAsync(daemon.sendTurnStream(payload, abort.signal))
+  abort.abort()
+  await assert.rejects(first, { name: 'AbortError' })
+  error = 'enrollment failed'
+  await assert.rejects(Array.fromAsync(daemon.sendTurnStream(payload)), /enrollment failed/)
+  assert.equal(submissions, 0)
+})
 
 function tempHome(t) {
   const home = mkdtempSync(join(tmpdir(), 'deepgemini test '))

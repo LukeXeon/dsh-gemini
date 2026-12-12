@@ -333,6 +333,7 @@ test('Archive waits for in-flight stopTurn settlement, skips blacklisting when d
   setXpcTransportFactoryForTest(() => ({
     ...baseTransport,
     async request(method, payloadJson, timeoutMs) {
+      if (method === 'health') return JSON.stringify({ mcpConfig: { registered: true, configuredUrl: mcpUrl } })
       if (method === 'mcp_register') {
         mcpToken = JSON.parse(payloadJson).token
         return JSON.stringify({ changed: false, restarted: false })
@@ -678,6 +679,10 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
     let body = ''
     for await (const c of req) body += c.toString('utf8')
 
+    if (req.url === '/health') {
+      res.end(JSON.stringify({ mcpConfig: { registered: true, configuredUrl: mcpUrl } }))
+      return
+    }
     if (req.url === '/turns' && req.method === 'POST') {
       const payload = JSON.parse(body)
       turnPayloads.push(payload)

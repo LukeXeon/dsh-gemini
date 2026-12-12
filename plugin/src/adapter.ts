@@ -759,7 +759,7 @@ export class DeepGeminiAdapter {
               compactionHash: currentCompactionHash,
             })
           }
-          if (turn.checkApprovalTimeout(Boolean(ev.card || ev.waitingInput))) {
+          if (turn.checkApprovalTimeout(Boolean(ev.card || ev.waitingInput), ev.card?.key)) {
             finishedReason = 'error'
             errorMessage = 'Gemini 工具授权未完成，请在 DeepGemini 面板修复本地连接'
             break

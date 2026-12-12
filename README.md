@@ -158,7 +158,9 @@ dsh web
 
 ### 从源码构建
 
-需要 Xcode Command Line Tools、Rust 1.95+ 和 pnpm 11。以下命令从仓库根目录构建本机架构的组合包。
+需要 Xcode Command Line Tools、Rust 1.95+ 和 pnpm 11。在 DSH 插件管理器中输入 `github:LukeXeon/DeepGemini` 即可安装 Git 版本。pnpm 11 会询问是否允许该提交的 `prepare` 脚本，在核对来源后只允许对应提交即可。预编译包无需运行这个构建脚本。
+
+也可从仓库根目录构建本机架构的组合包。
 
 ```bash
 pnpm install --frozen-lockfile
@@ -216,3 +218,9 @@ cargo test --workspace
 # TS 插件 + 原生 XPC addon：编译 + 单元测试（需要 Node 24）
 cd plugin && pnpm build && pnpm test
 ```
+
+### 实机 Agent Team 验收
+
+在本机 DSH Web 中选用 DeepGemini 作为默认模型。将本机 DSH Web 登录链接放入当前 shell 的 `DSH_WEB_URL` 环境变量，勿提交或分享该链接。在仓库根目录运行 `node scripts/test-agent-team.mjs`。这会实际使用 Gemini 额度，在独立临时目录创建一个 DSH 会话和两名成员，保留测试记录供复查。
+
+脚本只向主代理发送一次请求，随后只读检查父子会话。它核对任务版本、负责人、每次调用与结果的 ID、两个源文件和只有成员读文件才能得到的随机码。运行 `node scripts/test-agent-team.mjs --verify /path/to/run.json` 可复查已有结果，不会再次调用模型。

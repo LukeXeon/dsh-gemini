@@ -152,6 +152,7 @@ test('Session lifecycle events stop running chats, clean archived Gemini chats (
   setXpcTransportFactoryForTest(() => ({
     ...baseTransport,
     async request(method, payloadJson, timeoutMs) {
+      if (method === 'health') return JSON.stringify({ mcpConfig: { registered: true, configuredUrl: registeredMcpUrl } })
       if (method === 'mcp_register') {
         const parsed = payloadJson ? JSON.parse(payloadJson) : {}
         negotiatedToken = parsed.token

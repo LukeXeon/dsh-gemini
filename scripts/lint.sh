@@ -44,6 +44,7 @@ echo "[lint] 2/4 Rust (cargo fmt --check + clippy)..."
 
 echo "[lint] 3/4 TypeScript / JavaScript (oxlint + tsc)..."
 (cd "$ROOT/plugin" && pnpm lint)
+(cd "$ROOT" && pnpm exec oxlint --deny-warnings scripts/*.mjs && node --check scripts/test-agent-team.mjs)
 (cd "$ROOT/crates/daemon/web" && pnpm lint)
 
 echo "[lint] 4/4 Shell scripts (bash -n)..."

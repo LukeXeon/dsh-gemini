@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   DEFAULT_XPC_SERVICE_NAME,
   createNativeXpcTransport,
@@ -174,6 +175,7 @@ function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
 export class DaemonClient {
   private readonly serviceName: string
   private transport: XpcTransport | null
+  private expectedEndpoint?: () => string | undefined
 
   constructor(serviceNameOrTransport?: string | XpcTransport) {
     if (typeof serviceNameOrTransport === 'object' && serviceNameOrTransport !== null) {
@@ -187,6 +189,31 @@ export class DaemonClient {
 
   get xpcServiceName(): string {
     return this.serviceName
+  }
+
+  requireMcpEndpoint(endpoint: () => string | undefined): void {
+    this.expectedEndpoint = endpoint
+  }
+
+  // registerMcp publishes the address before the native UI has verified it.
+  // Only poll read-only health. Sending a turn twice can execute tools twice.
+  private async waitForConnector(signal?: AbortSignal): Promise<void> {
+    if (!this.expectedEndpoint) return
+    const deadline = Date.now() + 45_000
+    while (Date.now() < deadline) {
+      const endpoint = this.expectedEndpoint()
+      if (endpoint) {
+        const status = await this.health(signal, 2500)
+        const config = status.mcpConfig
+        if (config?.configuredUrl === endpoint) {
+          if (config.registered) return
+          if (config.error) throw new Error(config.error)
+        }
+        if (status.axTrusted === false) throw new Error('请先授予 DeepGemini 辅助功能权限')
+      }
+      await delay(250, undefined, { signal })
+    }
+    throw new Error('Gemini 连接器尚未就绪，请检查 DeepGemini 控制面板和当前 DSH 实例')
   }
 
   private getTransport(): XpcTransport {
@@ -369,6 +396,7 @@ export class DaemonClient {
   }
 
   async *sendTurnStream(payload: SendTurnPayload, signal?: AbortSignal): AsyncIterable<DaemonStreamEvent> {
+    if (payload.text.startsWith('<dsh-turn sid=')) await this.waitForConnector(signal)
     if (signal?.aborted) {
       throw createAbortError(signal)
     }

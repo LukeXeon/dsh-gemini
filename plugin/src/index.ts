@@ -575,6 +575,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     0,
   )
   mcpRef = mcp
+  let registrationStarted = false
+  if (config.autoRegisterMcp) {
+    daemon.requireMcpEndpoint(() => registrationStarted && mcp.port > 0 ? mcp.serverUrl : undefined)
+  }
 
   const defaultSyncStatePath = process.env.NODE_TEST_CONTEXT
     ? undefined
@@ -775,6 +779,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       }
 
       if (config.autoRegisterMcp) {
+        registrationStarted = true
         try {
           const reg = await daemon.registerMcp({
             serverName: config.mcpServerName,

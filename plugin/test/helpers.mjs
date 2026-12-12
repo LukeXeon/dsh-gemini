@@ -132,7 +132,10 @@ export function createMcpCaptureXpcTransport(overrides = {}) {
           return JSON.stringify({ changed: false, restarted: false })
         }
         if (method === 'health') {
-          return JSON.stringify({ phase: 'ready', models: [] })
+          return JSON.stringify({
+            phase: 'ready', models: [],
+            mcpConfig: { registered: registrations.length > 0, configuredUrl: registrations.at(-1)?.serverUrl },
+          })
         }
         if (method === 'models') {
           return JSON.stringify({ phase: 'ready', models: [], currentModel: null })

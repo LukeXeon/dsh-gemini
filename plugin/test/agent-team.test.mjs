@@ -7,7 +7,8 @@ import { buildDeltaPrompt } from '../dist/adapter-prompt.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { McpToolCatalog } from '../dist/mcp-tool-catalog.js'
 import { projectTeamReceipt } from '../dist/team-receipts.js'
-import { MAX_CONCURRENT_GEMINI_TURNS, TurnConcurrencyGate } from '../dist/turn-bridge.js'
+import { ActiveTurnController, MAX_CONCURRENT_GEMINI_TURNS, TurnConcurrencyGate } from '../dist/turn-bridge.js'
+import { dispatchConfirmationCard } from '../dist/adapter-cards.js'
 
 const task = {
   id: 'task-1', subject: 'Fix arithmetic', description: 'Instructions for a different worker',
@@ -16,6 +17,38 @@ const task = {
 }
 const wrap = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }], isError: false })
 const decode = result => JSON.parse(result.content[0].text)
+
+test('Back-to-back AX approvals each have a deadline, even when consecutive task updates look identical', () => {
+  const pressed = []
+  const daemon = {
+    async *sendTurnStream() { yield { type: 'done', chatId: 'a', reason: 'completed' } },
+    async pressCard(...args) { pressed.push(args); return true },
+  }
+  const turn = new ActiveTurnController(42, 'alpha', daemon, [], 'a', 0, { text: 'test' })
+  const card = {
+    title: 'DeepGemini', key: 'update', toolDisplay: 'team task update', details: '',
+    buttons: [{ id: 'allow_once', title: 'Allow once' }],
+  }
+  const press = () => dispatchConfirmationCard({
+    turn, daemon, mcpServerName: 'DeepGemini', sid: 'alpha', chatId: 'a', card,
+    knownToolNames: new Set(['team_task_update']),
+  })
+  assert.equal(turn.checkApprovalTimeout(true, undefined, 0), false)
+  assert.equal(turn.checkApprovalTimeout(true, 'read', 29000), false)
+  assert.equal(turn.checkApprovalTimeout(true, 'update', 50000), false)
+  press()
+  press()
+  assert.equal(pressed.length, 1)
+  turn.parkUntilNextStep(undefined, () => {})
+  turn.resumeStep()
+  assert.equal(turn.checkApprovalTimeout(true, 'update', 125000), false)
+  press()
+  assert.deepEqual(pressed, Array(2).fill(['a', 'update', 'allow_once', 42]))
+  assert.equal(turn.checkApprovalTimeout(true, 'update', 154999), false)
+  assert.equal(turn.checkApprovalTimeout(true, 'update', 155000), true)
+  assert.equal(turn.checkApprovalTimeout(false, undefined, 155001), false)
+  turn.dispose(false)
+})
 
 test('Team receipts preserve revisions, owners, dependencies, warnings and pagination without duplicating work orders', () => {
   const original = wrap(task)
