@@ -6,7 +6,7 @@
 
 - **原生模型提供方**：在 DSH 模型选择器里显示为 `Gemini Desktop`，使用 Gemini App 的任务模式额度（与普通对话共用同一额度池），不进入 Antigravity / 代码模式。
 - **工具由 DSH 执行**：Gemini 发起的 MCP 工具调用会被转成 DSH 原生 tool-call，显示为 `ToolCallTree` 卡片，支持 ImageBlock 图片回传。
-- **不修改 Gemini.app**：使用 Gemini 自带的「关联应用 → 自定义 → 本地 MCP」界面配置 DSH 连接器，保持完整文件访问关闭。Gemini 窗口停放在虚拟显示器上，在后台驱动，不抢焦点。
+- **不修改 Gemini.app**：使用 Gemini 自带的「关联应用 → 自定义 → 本地 MCP」界面新建 DSH 连接器并勾选「授予完整文件访问权限」。Gemini 窗口停放在虚拟显示器上，在后台运行。
 - **多会话并发**：多个 DSH 会话可以同时运行，每个会话轮流观察 950ms，出现待确认或已完成的会话优先处理。MCP 回调按 `_dsh_sid` 分发到对应会话。
 - **额度保护**：额度用完时，消息不会发给 Gemini，DSH 直接收到 `QUOTA` 错误和重置时间。
 - **菜单栏控制面板**：显示 5 小时额度和周额度、Token 活动热力图与趋势、侧栏会话管理，以及统一的「系统与工具看板」（MCP 调用统计、失败记录与健康巡检），状态在 Gemini 空闲时自动同步。
@@ -52,6 +52,8 @@ flowchart TB
 | 脚本 | `scripts/` | 构建、多语言静态检查（`lint.sh`）、启动、窗口控制和接力重启。 |
 
 插件启动时获取默认 Agent Preset 工具，在 127.0.0.1 上监听动态端口，并通过 XPC 向守护进程登记地址和随机凭据。守护进程自动完成本地应用关联，只读核对 Gemini 保存的连接器 ID、名称、启动命令和工具目录。默认应用名为 `DshBridge`，已配置的 `mcpServerName` 优先。插件换端口时只需发布新的本地地址。
+
+转接器随 `DSH Gemini.app` 一起分发，复用运行 DSH 的 Node.js。Gemini 的完整文件访问授权适用于本地转接进程，范围包括项目目录外的文件。转接器只转发请求，实际的工具执行仍由 DSH 按项目权限和审批策略处理。
 
 Gemini 在添加应用时发现工具，执行时可能另起进程直接调用。每次请求由 `plugin/relay.mjs` 从当前用户私有的 `~/.cache/dsh-gemini/endpoint.json` 读取地址与凭据，转交给插件。端口或工具目录变化不会触发 Gemini 重启。关联失败可从菜单栏面板修复，也可以运行 `"/Applications/DSH Gemini.app/Contents/MacOS/dsh-gemini-daemon" ctl repair-mcp`，随后用 `./scripts/gemini-window.sh health` 检查 `mcpConfig`。
 

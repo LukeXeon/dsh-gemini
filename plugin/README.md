@@ -19,6 +19,7 @@
 
 本插件与 `DSH Gemini.app` 通过 macOS 原生 XPC（`io.dsh.gemini-daemon.xpc`）通信，由内核按同 UID 鉴权，本地 MCP 转接器使用以下运行文件。
 
+- `plugin/relay.mjs` 编译时嵌入 `DSH Gemini.app`，注册时释放到本地，复用 DSH 的 Node.js。新建连接器时启用完整文件访问。此权限作用于转接进程，DSH 继续按项目审批工具调用。
 - `~/.cache/dsh-gemini/` 目录权限为 0700，内含 Node 链接、独立 stdio 转接器和权限为 0600 的 `endpoint.json`。守护进程原子更新地址和凭据。
 - `~/.dsh-gemini/connector-id` 记录已确认的 Gemini 本地连接器。首次启动由守护进程通过辅助功能关联应用。工具卡只自动处理本连接器的已知工具，实际执行仍遵循 DSH 会话权限。
 - Gemini 可以缓存关联时的工具目录。修改插件后，若工具缺失，请检查 Gemini 本地连接器与 DSH 面板中的工具列表。

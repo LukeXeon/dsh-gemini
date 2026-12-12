@@ -6,6 +6,7 @@ const NAME: &str = "custom_mcp_local_name_text_field";
 const DESC: &str = "custom_mcp_local_description_text_field";
 const COMMAND: &str = "custom_mcp_local_command_text_field";
 const FULL_ACCESS: &str = "custom_mcp_allow_full_file_access_toggle";
+const NEXT: &str = "custom_mcp_url_next_button";
 const CONSENT: &str = "custom_mcp_local_consent_checkbox";
 const ACCEPT: &str = "custom_mcp_local_consent_allow_button";
 
@@ -22,12 +23,51 @@ fn checked(node: &Node) -> bool {
     node.selected || matches!(node.value.as_str(), "1" | "true" | "on")
 }
 
+fn local_fields(spec: &Connector) -> [(&'static str, &str); 3] {
+    [
+        (NAME, &spec.name),
+        (DESC, &spec.description),
+        (COMMAND, &spec.command),
+    ]
+}
+
+/// Return the exact toggle to press, or None if full access is already on.
+/// Recheck the local command on every snapshot, including after SwiftUI redraws.
+fn access_toggle<'a>(form: &'a Tree, spec: &Connector) -> Result<Option<&'a El>> {
+    for (id, expected) in local_fields(spec) {
+        anyhow::ensure!(
+            form.by_id(id)
+                .is_some_and(|t| t.node.value.trim() == expected.trim()),
+            "Gemini 未保留 {id}"
+        );
+    }
+    let toggle = form.by_id(FULL_ACCESS).context("缺少完整文件访问开关")?;
+    if checked(&toggle.node) {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        toggle.node.enabled && matches!(toggle.node.value.as_str(), "0" | "false" | "off"),
+        "无法确认完整文件访问开关状态"
+    );
+    Ok(Some(&toggle.el))
+}
+
 impl Driver {
     // Registration runs as one idle driver operation. Quota windows and the
     // generic popup dismissor must not run between staging and consent.
     pub fn ensure_connector(&self, spec: &Connector) -> Result<String> {
         let _focus = app::FocusPreserver::capture_guarded();
-        let existing = spec.installed_id()?;
+        let existing = spec.installed()?.map(|installed| {
+            // Preserve existing IDs and grants. This Gemini build only offers
+            // the access switch on creation, not when reconnecting an app.
+            if !installed.full_file_access {
+                log::warn!(
+                    "Gemini 本地连接器 {} 当前仅有受限文件访问权限，需重新添加才能更新权限",
+                    installed.id
+                );
+            }
+            installed.id
+        });
         let mark = crate::types::data_dir().join("connector-id");
         if let Some(ref id) = existing {
             if std::fs::read_to_string(&mark).ok().as_ref() == Some(id) {
@@ -166,6 +206,7 @@ impl Driver {
     fn configure_connector(&self, spec: &Connector, existing: Option<String>) -> Result<String> {
         let strings = &self.sel()?.strings;
         let is_consent = |n: &Node| n.id == CONSENT;
+        let creating = existing.is_none();
         let mut existing = existing;
         let staged_here = self.connector_tree(false, &is_consent).is_none();
         if staged_here {
@@ -223,12 +264,7 @@ impl Driver {
                 let tree = self.connector_wait("添加自定义应用", |n| n.id == add)?;
                 let _ = tree.by_id(&add).unwrap().el.press();
                 let form = self.connector_wait("本地 MCP 表单", |n| n.id == COMMAND)?;
-                let fields = [
-                    (NAME, &spec.name),
-                    (DESC, &spec.description),
-                    (COMMAND, &spec.command),
-                ];
-                for (id, value) in fields {
+                for (id, value) in local_fields(spec) {
                     let el = &form.by_id(id).context("本地 MCP 字段缺失")?.el;
                     // In a background SwiftUI sheet AXValue can change without
                     // committing the bound model until the field has focus.
@@ -243,27 +279,23 @@ impl Driver {
                     .el
                     .set_bool("AXFocused", true);
                 sleep_ms(300);
-                let check = self.connector_wait("可用的本地 MCP 验证按钮", |n| {
-                    n.id == "custom_mcp_url_next_button" && n.enabled
-                })?;
-                for (id, value) in fields {
-                    anyhow::ensure!(
-                        check
-                            .by_id(id)
-                            .is_some_and(|t| t.node.value.trim() == value.trim()),
-                        "Gemini 未保留 {id}"
-                    );
+                let form =
+                    self.connector_wait("本地 MCP 权限设置", |n| n.id == FULL_ACCESS)?;
+                if let Some(toggle) = access_toggle(&form, spec)? {
+                    press(toggle, "授予完整文件访问权限")?;
                 }
-                anyhow::ensure!(
-                    check.by_id(FULL_ACCESS).is_some_and(|t| !checked(&t.node)),
-                    "本地 MCP 无需完整文件访问权限"
-                );
-                let next = &check
-                    .by_id("custom_mcp_url_next_button")
-                    .context("没有验证按钮")?
-                    .el;
+                // The sheet may replace its controls while committing the change.
+                let next = wait_for(Duration::from_secs(9), Duration::from_millis(140), || {
+                    let ready = self.connector_tree(false, &|n| n.id == NEXT && n.enabled)?;
+                    match access_toggle(&ready, spec) {
+                        Ok(None) => ready.by_id(NEXT).map(|t| Ok(t.el.clone())),
+                        Ok(Some(_)) => None,
+                        Err(e) => Some(Err(e)),
+                    }
+                })
+                .context("Gemini 未启用完整文件访问或验证按钮不可用")??;
                 log::info!("Gemini MCP form validated, requesting tool discovery");
-                press(next, "验证本地 MCP")?;
+                press(&next, "验证本地 MCP")?;
             }
         }
         let consent = self.connector_wait("本地 MCP 安全确认", is_consent)?;
@@ -279,7 +311,7 @@ impl Driver {
         );
         // A modal left behind by a prior attempt must also match the stored command.
         if existing.is_none() {
-            existing = spec.installed_id()?;
+            existing = spec.installed()?.map(|app| app.id);
         }
         anyhow::ensure!(
             staged_here || existing.is_some(),
@@ -302,11 +334,85 @@ impl Driver {
             if self.connector_tree(false, &is_consent).is_some() {
                 return None;
             }
-            spec.installed_id()
-                .ok()
-                .flatten()
-                .filter(|id| existing.as_ref().is_none_or(|old| old == id))
+            let app = spec.installed().ok().flatten()?;
+            if creating && !app.full_file_access {
+                return None;
+            }
+            existing
+                .as_ref()
+                .is_none_or(|old| *old == app.id)
+                .then_some(app.id)
         })
-        .context("Gemini 未确认本地应用或未保存工具目录")
+        .context("Gemini 未确认本地应用、工具目录或完整文件访问权限")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form() -> (Connector, Tree) {
+        let spec = Connector {
+            name: "TestBridge".into(),
+            command: "/example/node /example/relay.mjs".into(),
+            description: "Test bridge".into(),
+            url: "http://127.0.0.1:1234/mcp".into(),
+        };
+        let el = El::app(std::process::id() as i32);
+        let field = |id: &str, value: &str| Tree {
+            el: el.clone(),
+            kids: Vec::new(),
+            node: Node {
+                id: id.into(),
+                value: value.into(),
+                enabled: true,
+                ..Default::default()
+            },
+        };
+        let mut root = field("form", "");
+        root.kids = local_fields(&spec)
+            .into_iter()
+            .map(|(id, v)| field(id, v))
+            .collect();
+        root.kids.push(field(FULL_ACCESS, "0"));
+        (spec, root)
+    }
+
+    #[test]
+    fn full_access_is_enabled_once_and_never_toggled_off() {
+        let (spec, mut form) = form();
+        assert!(access_toggle(&form, &spec).unwrap().is_some());
+        for value in ["1", "true", "on"] {
+            form.kids.last_mut().unwrap().node.value = value.into();
+            assert!(access_toggle(&form, &spec).unwrap().is_none());
+        }
+        let toggle = &mut form.kids.last_mut().unwrap().node;
+        toggle.value.clear();
+        toggle.selected = true;
+        assert!(access_toggle(&form, &spec).unwrap().is_none());
+    }
+
+    #[test]
+    fn no_access_grant_for_unverified_form_or_unknown_toggle_state() {
+        let (spec, mut form) = form();
+        for id in [NAME, DESC, COMMAND] {
+            let mut other = form.clone();
+            other
+                .kids
+                .iter_mut()
+                .find(|t| t.node.id == id)
+                .unwrap()
+                .node
+                .value = "unrelated".into();
+            assert!(access_toggle(&other, &spec).is_err());
+        }
+        form.kids.last_mut().unwrap().node.enabled = false;
+        assert!(access_toggle(&form, &spec).is_err());
+        let toggle = &mut form.kids.last_mut().unwrap().node;
+        toggle.enabled = true;
+        toggle.value.clear();
+        assert!(access_toggle(&form, &spec).is_err());
+        form.kids.pop();
+        assert!(access_toggle(&form, &spec).is_err());
     }
 }

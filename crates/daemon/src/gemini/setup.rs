@@ -173,15 +173,44 @@ pub fn inspect_registration(default: &str) -> McpConfigHealth {
     }
 }
 
+/// Gemini serializes the local MCP sandbox as a JSON blob. The network
+/// permission is independent of the three file permissions.
+fn full_file_access(sandbox: Option<&str>) -> bool {
+    let Some(config) = sandbox.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    else {
+        return false;
+    };
+    [
+        "allowAllFileReads",
+        "allowAllFileWrites",
+        "allowAllFileExecutes",
+    ]
+    .iter()
+    .all(|key| config[*key].as_bool() == Some(true))
+}
+
+pub struct InstalledConnector {
+    pub id: String,
+    pub full_file_access: bool,
+}
+
 impl Connector {
     /// Read-only identity check. The AX list is virtualized and may retain a stale
     /// snapshot even after a successful registration. Never edit the SwiftData store.
-    pub fn installed_id(&self) -> Result<Option<String>> {
-        let store=home_dir().join("Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store");
+    pub fn installed(&self) -> Result<Option<InstalledConnector>> {
+        let store = home_dir()
+            .join("Library/Application Support/com.google.GeminiMacOS/Data")
+            .join("custom-local-mcp-servers.store");
         if !store.try_exists()? {
             return Ok(None);
         }
-        let sql=format!("SELECT ZID AS id,ZCOMMAND AS cmd,length(ZSUPPORTEDOPERATIONSDATA) AS bytes FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZNAME='{}' COLLATE NOCASE",self.name.replace('\'',"''"));
+        let sql = format!(
+            "SELECT ZID AS id, ZCOMMAND AS cmd,
+                    length(ZSUPPORTEDOPERATIONSDATA) AS bytes,
+                    CAST(ZSANDBOXCONFIGDATA AS TEXT) AS sandbox
+             FROM ZPERSISTENTCUSTOMLOCALMCPSERVER WHERE ZNAME='{}' COLLATE NOCASE",
+            self.name.replace('\'', "''")
+        );
         let output = Command::new("/usr/bin/sqlite3")
             .args(["-readonly", "-json", "-cmd", ".timeout 1500"])
             .arg(store)
@@ -214,13 +243,38 @@ impl Connector {
                 && !id.is_empty(),
             "无效的 Gemini 连接器 ID"
         );
-        Ok(Some(id.into()))
+        Ok(Some(InstalledConnector {
+            id: id.into(),
+            full_file_access: full_file_access(entry["sandbox"].as_str()),
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_file_access_requires_all_three_stored_grants() {
+        assert!(!full_file_access(None));
+        assert!(!full_file_access(Some("invalid")));
+        assert!(!full_file_access(Some(r#"{"allowNetwork":true}"#)));
+        let mut grants = json!({
+            "allowAllFileReads": true,
+            "allowAllFileWrites": true,
+            "allowAllFileExecutes": true,
+        });
+        assert!(full_file_access(Some(&grants.to_string())));
+        for key in [
+            "allowAllFileReads",
+            "allowAllFileWrites",
+            "allowAllFileExecutes",
+        ] {
+            grants[key] = json!(false);
+            assert!(!full_file_access(Some(&grants.to_string())));
+            grants[key] = json!(true);
+        }
+    }
+
     #[test]
     fn only_local_endpoint_and_plain_connector_names() {
         let token = "a".repeat(48);
