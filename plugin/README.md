@@ -11,15 +11,17 @@
 ## 核心能力
 
 - **原生模型提供方**：在模型选择器中注册 `Gemini Desktop`（默认路由 `gemini-desktop`），复用 Gemini.app 侧栏对话、思考与回答流式输出及多模态图片输入。
-- **DSH 原生工具桥接**：在本地 `127.0.0.1:0`（OS 动态分配端口）提供纯内存 Bearer Token 认证的 MCP 桥接服务，并通过 XPC 将动态地址与令牌协商给 `DSH Gemini.app` 写入配置，向 Gemini 暴露默认 Agent Preset、活跃 Agent 与全局 `ctx.tools` 工具集，并随 `tools/change` 动态广播更新。
+- **DSH 原生工具桥接**：在本地 `127.0.0.1:0`（OS 动态分配端口）提供随机 Bearer Token 认证的 MCP 桥接服务，并通过 XPC 将动态地址与令牌协商给 `DSH Gemini.app` 写入配置，向 Gemini 暴露默认 Agent Preset、活跃 Agent 与全局 `ctx.tools` 工具集，并随 `tools/change` 动态广播更新。
 - **会话生命周期同步**：随 DSH 会话停止、归档、取消归档自动停止或回收对应的 Gemini 侧栏对话；会话标题直接镜像 Gemini 侧栏生成的原生标题。
 - **配额状态胶囊与提示**：提供 `/dsh-gemini/status` 状态接口，通过 `conversation.composer.dock` 插槽在输入框底部实时显示 5 小时 / 周额度与运行状态，并通过 `shell.quota-notice` 插槽展示额度用尽提示。
 
 ## 凭据与本地文件
 
-本插件与 `DSH Gemini.app` 通过 macOS 原生 XPC（`io.dsh.gemini-daemon.xpc`）通信，由内核按同 UID 鉴权，无需本地共享 HTTP 令牌；本地文件仅用于 MCP 桥接与配置：
+本插件与 `DSH Gemini.app` 通过 macOS 原生 XPC（`io.dsh.gemini-daemon.xpc`）通信，由内核按同 UID 鉴权，本地 MCP 转接器使用以下运行文件。
 
-- `~/.gemini/config/mcp_config.json`（`0600` 权限）：仅维护独立的 `dsh` MCP 服务条目，动态写入当前进程协商的回环端口与纯内存随机 Bearer Token，不修改其他配置。
+- `~/.cache/dsh-gemini/` 目录权限为 0700，内含 Node 链接、独立 stdio 转接器和权限为 0600 的 `endpoint.json`。守护进程原子更新地址和凭据。
+- `~/.dsh-gemini/connector-id` 记录已确认的 Gemini 本地连接器。首次启动由守护进程通过辅助功能关联应用。工具卡只自动处理本连接器的已知工具，实际执行仍遵循 DSH 会话权限。
+- Gemini 可以缓存关联时的工具目录。修改插件后，若工具缺失，请检查 Gemini 本地连接器与 DSH 面板中的工具列表。
 
 ## 已知限制
 

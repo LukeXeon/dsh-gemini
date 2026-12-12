@@ -24,6 +24,7 @@ fn selectors_resolve() {
     };
     assert_eq!(grab("要运行“Edit”吗？").as_deref(), Some("Edit"));
     assert_eq!(grab("Run edit?").as_deref(), Some("edit"));
+    assert_eq!(grab("Let Gemini use read?").as_deref(), Some("read"));
     assert_eq!(grab("Allow Gemini to use “Bash”?").as_deref(), Some("Bash"));
     assert_eq!(
         grab("要允许 Gemini 使用“Apply Patch”吗？").as_deref(),
@@ -815,6 +816,10 @@ fn native_mcp_disclosure_is_separate_from_the_connector_heading() {
     assert_eq!(parsed.tool_display.as_deref(), Some("sample read"));
     assert!(parsed.details.contains("dsh turn: abc"));
     assert_eq!(parsed.buttons.len(), 3);
-    card.kids[1].node.desc = "要允许 Gemini 使用“sample check”吗？".into();
+    card.kids[1].node.desc = "Let Gemini use sample check?".into();
+    assert_eq!(
+        parse_card(&sel, &card).unwrap().tool_display.as_deref(),
+        Some("sample check")
+    );
     assert_ne!(parse_card(&sel, &card).unwrap().key(), parsed.key());
 }

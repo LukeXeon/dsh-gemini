@@ -18,6 +18,23 @@ use objc2_core_graphics::{
 };
 use parking_lot::Mutex;
 
+/// Defer optional window work during typing, scrolling, or mouse use.
+/// Only system idle durations are read. No input events are captured.
+pub fn input_is_idle() -> bool {
+    [
+        CGEventType::KeyDown,
+        CGEventType::MouseMoved,
+        CGEventType::LeftMouseDown,
+        CGEventType::ScrollWheel,
+        CGEventType::FlagsChanged,
+    ]
+    .into_iter()
+    .all(|kind| {
+        CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, kind)
+            >= 12.0
+    })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ProcessSerialNumber {

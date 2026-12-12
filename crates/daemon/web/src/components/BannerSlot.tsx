@@ -1,3 +1,4 @@
+import { isAutomatedCard } from '../utils/format'
 import type { ReactNode } from 'react'
 import { AlertTriangle, Eye, KeyRound, Plug, Power, RotateCw, ShieldAlert } from 'lucide-react'
 import { isTauriRuntime } from '../tauri'
@@ -41,7 +42,7 @@ export function BannerSlot({
   const banners: ReactNode[] = []
 
   // Priority 1: Pending Gemini confirmation card (highest coding blocker)
-  if (showActiveCard && card) {
+  if (showActiveCard && card && !isAutomatedCard(status)) {
     banners.push(
       <div key="active-card" className="banner warn">
         <div className="banner-body">
@@ -216,16 +217,16 @@ export function BannerSlot({
         </div>
       </div>,
     )
-  } else if (status.mcpConfig && status.mcpConfig.registered === false) {
+  } else if (status.mcpConfig && !status.mcpConfig.registered && status.mcpConfig.error) {
     banners.push(
       <div key="mcp-reg" className="banner warn">
         <div className="banner-body">
           <div className="banner-title-row">
             <Plug size={14} className="banner-icon warn" aria-hidden="true" />
-            <div className="banner-title">{status.mcpConfig.error ? '本地工具连接失败' : '正在连接 DSH 工具'}</div>
+            <div className="banner-title">本地工具连接失败</div>
           </div>
           <div className="banner-desc">
-            {status.mcpConfig.error || (status.mcpConfig.configuredUrl ? '正在后台核验 Gemini 关联应用。' : '等待 DSH 插件启动。')}
+            {status.mcpConfig.error}
           </div>
         </div>
         <div className="banner-actions">
@@ -249,19 +250,8 @@ export function BannerSlot({
             <div className="banner-title">本地工具服务未在监听</div>
           </div>
           <div className="banner-desc">
-            DSH 本地 MCP 桥接服务未启动监听，请检查 DSH 插件状态或重启服务。
+            请检查 dsh web 是否已加载 Gemini 插件。
           </div>
-        </div>
-        <div className="banner-actions">
-          <button
-            className="btn btn-warn btn-sm"
-            type="button"
-            disabled={isBusy('restartGemini')}
-            onClick={onRestartGemini}
-          >
-            <RotateCw size={12} aria-hidden="true" />
-            {isBusy('restartGemini') ? '重启中…' : '重启 Gemini 重连'}
-          </button>
         </div>
       </div>,
     )

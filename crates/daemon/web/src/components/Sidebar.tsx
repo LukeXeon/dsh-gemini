@@ -1,3 +1,4 @@
+import { isAutomatedCard } from '../utils/format'
 import {
   Eye,
   EyeOff,
@@ -41,7 +42,7 @@ function computeQuotaBadge(st: GeminiStatus): { text: string; title: string; cls
 function computeSessionsBadge(st: GeminiStatus): { text: string; cls: string } {
   const activeSessions = Number(st.scheduler?.activeSessions || 0)
   const chatsCount = Array.isArray(st.chats) ? st.chats.length : 0
-  if (st.activeCard) return { text: '待确认', cls: 'warn' }
+  if (st.activeCard && !isAutomatedCard(st)) return { text: '待确认', cls: 'warn' }
   if (activeSessions > 0) return { text: `${activeSessions} 进行中`, cls: '' }
   return { text: String(chatsCount), cls: '' }
 }

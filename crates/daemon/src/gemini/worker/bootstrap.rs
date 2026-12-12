@@ -243,11 +243,22 @@ impl Worker {
                 }
             }
         }
+        self.quota_dirty = true;
+        // Honor recent cache timestamps on hot reload. Opening Settings
+        // immediately at startup can activate Gemini over the user's editor.
+        if let Some(q) = &self.status.quota_details {
+            let age = now_ms().saturating_sub(q.synced_at_ms);
+            if q.error.is_none() && age >= 0 && age < QUOTA_IDLE_REFRESH_INTERVAL.as_millis() as i64
+            {
+                self.last_quota_sync =
+                    Instant::now().checked_sub(Duration::from_millis(age as u64));
+                self.quota_dirty = false;
+            }
+        }
         let now = Instant::now();
         self.ready = true;
         self.ready_since = Some(now);
         self.idle_since = Some(now);
-        self.quota_dirty = true;
         self.status.phase = DriverPhase::Ready;
         self.status.message = None;
         self.finish_slice("idle");
@@ -779,7 +790,12 @@ impl Worker {
             return;
         }
 
-        if self.is_quota_slice_due() {
+        // Keep cached usage during active typing. A parked settings window can
+        // be reloaded without opening a new window; exhausted quota is still
+        // checked synchronously by quota_refusal before a send.
+        if self.is_quota_slice_due()
+            && (self.d.settings_window().is_some() || crate::gemini::skylight::input_is_idle())
+        {
             self.run_quota_slice();
             return;
         }
@@ -797,7 +813,10 @@ impl Worker {
             false
         };
 
-        if idle_elapsed >= MODELS_IDLE_GRACE && models_due && self.status.active_card.is_none() {
+        if idle_elapsed >= MODELS_IDLE_GRACE
+            && models_due
+            && crate::gemini::skylight::input_is_idle()
+        {
             self.last_models_attempt = Some(Instant::now());
             if let Ok(models) = self.sync_models_slice() {
                 log::info!("time-sliced model sync completed ({} models)", models.len());

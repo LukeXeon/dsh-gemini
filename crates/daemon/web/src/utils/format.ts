@@ -24,6 +24,11 @@ export const TOPICS: Record<TopicId, { title: string; sub: string }> = {
   settings: { title: '健康与诊断', sub: '检查运行链路、排查工具调用并一键恢复故障' },
 }
 
+export function isAutomatedCard(st: GeminiStatus): boolean {
+  const card = st.activeCard
+  return Boolean(card && st.scheduler?.activeChatIds?.includes(card.chatId))
+}
+
 export function resolvePhaseMeta(st: GeminiStatus, pollDisconnected = false): PhaseMeta {
   if (pollDisconnected) {
     return { label: '连接已中断', tone: 'tone-err', pulse: false }
@@ -33,7 +38,7 @@ export function resolvePhaseMeta(st: GeminiStatus, pollDisconnected = false): Ph
     ? PHASE_MAP[st.phase]!
     : { label: '状态未知', tone: 'tone-muted', pulse: false }
   if (
-    st.activeCard
+    st.activeCard && !isAutomatedCard(st)
     && st.phase !== 'offline'
     && st.phase !== 'needsAccessibility'
     && st.phase !== 'needsLogin'

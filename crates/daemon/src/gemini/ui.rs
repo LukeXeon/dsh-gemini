@@ -319,6 +319,7 @@ impl Selectors {
                     "執行「%@」？",
                     "要執行「%@」嗎？",
                     "Allow Gemini to use %@?",
+                    "Let Gemini use %@?",
                     "要允许 Gemini 使用“%@”吗？",
                     "Use %@?",
                     "要使用“%@”吗？",

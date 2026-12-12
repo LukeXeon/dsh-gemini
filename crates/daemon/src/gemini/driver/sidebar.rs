@@ -470,16 +470,28 @@ impl Driver {
                 stopped: true,
             });
         }
-        self.dismiss_lingering_popups();
-        self.ensure_sidebar_ready();
-        let mut before: HashSet<String> = self
-            .sidebar_fresh()
-            .into_iter()
-            .map(|e| e.chat_id)
-            .collect();
-        self.press_new_chat()?;
-        self.invalidate_sidebar_cache();
-        before.extend(self.sidebar_fresh().into_iter().map(|e| e.chat_id));
+        // The normal case is an already populated sidebar. Keep its pre-send
+        // snapshot, and reserve full filter/scroll repair for an empty outline
+        // or failed ID discovery. Do not open a second empty chat.
+        let mut entries = self.sidebar_fresh();
+        if entries.is_empty() {
+            self.ensure_sidebar_ready();
+            entries = self.sidebar_fresh();
+        }
+        let mut before: HashSet<String> = entries.into_iter().map(|e| e.chat_id).collect();
+        if !self.pane().is_ok_and(|p| {
+            p.mode_task.is_some()
+                && p.input.is_some()
+                && p.input_value.is_empty()
+                && p.composer_attachments == 0
+                && p.stop.is_none()
+                && !p.temporary_chat
+                && Self::pane_has_no_transcript_rows(&p)
+        }) {
+            self.press_new_chat()?;
+            self.invalidate_sidebar_cache();
+            before.extend(self.sidebar_fresh().into_iter().map(|e| e.chat_id));
+        }
         if cancel.load(Ordering::Acquire) {
             return Ok(SendTurnOutcome {
                 submitted: false,
@@ -686,7 +698,8 @@ impl Driver {
             })
             .ok_or_else(|| anyhow!("无法在 Gemini 中打开对话 {chat_id}"))?;
         }
-        self.invalidate_sidebar_cache();
+        // The selected-chat check above already repopulated the sidebar
+        // cache. Invalidate it only if a subsequent mutation warrants it.
         // Wait briefly for the switched chat's transcript table to finish mounting
         // (especially after returning from a zero-state New Chat left by model sync).
         sleep_ms(120);

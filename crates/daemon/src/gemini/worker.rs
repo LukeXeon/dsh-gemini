@@ -174,6 +174,8 @@ pub(super) struct Watch {
     card_seen: Option<String>,
     /// True once a background `Ready` transition has been visited and observed.
     ready_harvested: bool,
+    final_observed: bool,
+    recheck_final: bool,
     /// Timestamp of the last urgent `NeedsAttention` preemption or unresolved visit,
     /// rate-limiting repeated preemptions so sibling chats are never starved.
     last_attention_preempt: Option<Instant>,
@@ -204,6 +206,8 @@ impl Watch {
             last_emit: Instant::now(),
             card_seen: None,
             ready_harvested: false,
+            final_observed: false,
+            recheck_final: false,
             last_attention_preempt: None,
             last_stall_warn: None,
             stall_unseen_since: None,

@@ -18,6 +18,11 @@ const card = { key: 'TestConnector\x01sample read\x01', title: 'TestConnector', 
 const known = new Set(['sample_read'])
 
 test('native AX card uses the connector heading, disclosure and semantic part of tab_stop IDs', () => {
+  const english = ["Don't allow", 'Allow once', 'Always allow'].map(title => ({
+    id: 'tab_stop_' + title, title: title + '，键盘快捷键为 Command Return',
+  }))
+  assert.equal(pickSafeAllowCardButton(english), english[1])
+  assert.equal(pickDenyCardButton(english), english[0])
   assert.equal(pickSafeAllowCardButton(buttons), buttons[1])
   assert.equal(pickDenyCardButton(buttons.slice(1)), undefined)
   assert.equal(pickDenyCardButton(buttons.toReversed()), buttons[0])

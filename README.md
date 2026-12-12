@@ -6,7 +6,7 @@
 
 - **原生模型提供方**：在 DSH 模型选择器里显示为 `Gemini Desktop`，使用 Gemini App 的任务模式额度（与普通对话共用同一额度池），不进入 Antigravity / 代码模式。
 - **工具由 DSH 执行**：Gemini 发起的 MCP 工具调用会被转成 DSH 原生 tool-call，显示为 `ToolCallTree` 卡片，支持 ImageBlock 图片回传。
-- **不修改 Gemini.app**：只在 `~/.gemini/config/mcp_config.json` 里维护一个独立的 `dsh` 条目，不动其他 MCP 配置。Gemini 窗口停放在虚拟显示器上，在后台驱动，不抢焦点。
+- **不修改 Gemini.app**：使用 Gemini 自带的「关联应用 → 自定义 → 本地 MCP」界面配置 DSH 连接器，保持完整文件访问关闭。Gemini 窗口停放在虚拟显示器上，在后台驱动，不抢焦点。
 - **多会话并发**：多个 DSH 会话可以同时运行，每个会话轮流观察 950ms，出现待确认或已完成的会话优先处理。MCP 回调按 `_dsh_sid` 分发到对应会话。
 - **额度保护**：额度用完时，消息不会发给 Gemini，DSH 直接收到 `QUOTA` 错误和重置时间。
 - **菜单栏控制面板**：显示 5 小时额度和周额度、Token 活动热力图与趋势、侧栏会话管理，以及统一的「系统与工具看板」（MCP 调用统计、失败记录与健康巡检），状态在 Gemini 空闲时自动同步。
@@ -27,15 +27,16 @@ flowchart TB
   daemon@{ shape: procs, label: "DSH Gemini.app<br/>XPC LaunchAgent" }
   gemini@{ shape: rounded, label: "Gemini.app<br/>任务模式" }
   vd@{ shape: display, label: "虚拟显示器" }
-  cfg@{ shape: doc, label: "mcp_config.json" }
+  relay["本地 MCP 连接器<br/>Node.js stdio 转接器"]
 
   loop <-->|ctx.llm| adapter
   bridge -->|tool-call| loop
   adapter e1@-->|macOS XPC + napi-rs| daemon
   daemon -.->|停放窗口| vd
-  daemon -.->|dsh 条目| cfg
+  daemon -.->|发布当前回环地址| relay
   daemon e2@-->|Accessibility API| gemini
-  gemini e3@-->|MCP| bridge
+  gemini e3@-->|stdio| relay
+  relay -->|HTTP| bridge
 
   e1@{ animate: true }
   e2@{ animate: true }
@@ -47,10 +48,12 @@ flowchart TB
 | `dsh-gemini-xpc` | `crates/xpc/` | 共享 macOS 原生 XPC 传输库（基于 `rama-net-apple-xpc`），实现 Mach 服务 RPC、同 UID 鉴权、对端断连检测与反向匿名端点事件流。 |
 | `DSH Gemini.app` | `crates/daemon/` | Tauri 菜单栏应用与 LaunchAgent XPC 守护进程（`io.dsh.gemini-daemon.xpc`），前端控制面板位于 `crates/daemon/web/`（React + TypeScript）。通过 macOS Accessibility API 操作 Gemini.app，读取额度和模型列表。 |
 | `dsh-gemini-xpc-napi` | `crates/napi/` | 面向 Node.js 的 `napi-rs` 原生 XPC 客户端绑定（编译产物拷贝至 `plugin/native/dsh-gemini-xpc.node`）。 |
-| `@dsh-gemini/plugin` | `plugin/` | DSH Cordis 插件。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 纯内存 Bearer Token），提供 `/dsh-gemini/status` 状态接口并在输入框底部显示 5 小时 / 周额度胶囊及额度用尽提示。运行时不依赖 `@deepseek-ai/*` 包。 |
+| `@dsh-gemini/plugin` | `plugin/` | DSH Cordis 插件。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 随机 Bearer Token），提供 `/dsh-gemini/status` 状态接口并在输入框底部显示 5 小时 / 周额度胶囊及额度用尽提示。运行时不依赖 `@deepseek-ai/*` 包。 |
 | 脚本 | `scripts/` | 构建、多语言静态检查（`lint.sh`）、启动、窗口控制和接力重启。 |
 
-插件启动时先读取默认 Agent Preset 的工具作用域，在 `127.0.0.1:0` 绑定 OS 分配的动态回环端口并生成纯内存随机 Bearer Token（不落盘），按需拉起 `DSH Gemini.app` 后通过 XPC 将 `{ serverUrl, token }` 协商给 daemon 写入 `mcp_config.json`（`0600`）的 `dsh` 条目，最后注册模型提供方。MCP 桥向 Gemini 暴露的工具是默认 Agent Preset、当前活跃 Agent 和全局 `ctx.tools` 的合集；DSH 的工具列表变化（`tools/change`）时，桥会推送 `notifications/tools/list_changed`。
+插件启动时获取默认 Agent Preset 工具，在 127.0.0.1 上监听动态端口，并通过 XPC 向守护进程登记地址和随机凭据。守护进程自动完成本地应用关联，只读核对 Gemini 保存的连接器 ID、名称、启动命令和工具目录。默认应用名为 `DshBridge`，已配置的 `mcpServerName` 优先。插件换端口时只需发布新的本地地址。
+
+Gemini 在添加应用时发现工具，执行时可能另起进程直接调用。每次请求由 `plugin/relay.mjs` 从当前用户私有的 `~/.cache/dsh-gemini/endpoint.json` 读取地址与凭据，转交给插件。端口或工具目录变化不会触发 Gemini 重启。关联失败可从菜单栏面板修复，也可以运行 `"/Applications/DSH Gemini.app/Contents/MacOS/dsh-gemini-daemon" ctl repair-mcp`，随后用 `./scripts/gemini-window.sh health` 检查 `mcpConfig`。
 
 ### 一轮对话
 
@@ -70,6 +73,8 @@ sequenceDiagram
     M-->>P: XPC 反向端点流
     P-->>D: 增量输出
     opt Gemini 调用 DSH 工具
+      G-->>M: DSH 连接器授权卡（如有）
+      M->>G: 自动允许本次 DSH 请求
       G->>P: MCP 调用（_dsh_sid / _dsh_turn）
       P->>D: yield tool-call
       D->>D: 审批、执行
@@ -81,7 +86,8 @@ sequenceDiagram
 ```
 
 - 同一个 DSH 会话的后续轮次复用同一个 Gemini 对话（`replayState`），`subagent_fork` 使用独立对话。
-- 工具执行期间到达的新输入（子代理 `send_message`、子代理完成通知、用户追加的消息、运行时提示）会放进 `<dsh-new-input>` 块，附在这次工具结果末尾，因为任务进行中 Gemini 只能收到工具结果。
+- 后台通知随工具结果传递。用户追加输入或运行策略变化会先停止旧轮次，再以新用户消息续跑并携带已完成的工具结果。
+- 仅当授权卡的应用名和当前工具匹配时，才自动处理 Gemini 的一次性确认。实际执行必须匹配活动会话与轮次，交由 DSH 审批和沙箱处理。没有活动轮次的请求不会直接调用宿主工具。
 - DSH 在工具执行期间取消这一轮（用户停止、`interrupt_agent`、父会话取消）时，插件会立即停止对应的 Gemini 任务。
 - DSH 会话停止、归档或取消归档（`workspace/session-stop`、`session-archived`、`session-unarchiving`）时，插件会停止并回收对应的 Gemini 侧栏对话。
 - 会话标题直接使用 Gemini.app 首轮回复后在侧栏生成的标题；中断或离线时，插件在本地按词边界截取一个标题。
@@ -161,7 +167,7 @@ dsh plugin --profile web add "link:$PWD/plugin"
 
 | 分区 | 内容 |
 | --- | --- |
-| 额度与用量 | 在虚拟显示器上读取 5 小时额度、周额度、重置时间和剩余点数；持久化的 Token 活动面板（GitHub 风格每日热力图、24h/7d/30d/全部用量趋势与活跃时段图表、上下文复用率、连续活跃天数及模型占比），自动回填 DSH 历史会话并支持一键清零 |
+| 额度与用量 | 空闲时在虚拟显示器上读取 5 小时额度、周额度、重置时间和剩余点数；持久化的 Token 活动面板（GitHub 风格每日热力图、24h/7d/30d/全部用量趋势与活跃时段图表、上下文复用率、连续活跃天数及模型占比），自动回填 DSH 历史会话并支持一键清零 |
 | 会话管理 | 多会话轮流处理的后台队列与侧栏对话列表；在面板内直接审批 Gemini 确认卡；停止、删除单个对话，或一键清理不活跃的临时会话 |
 | 设置与状态 | 运行状态与窗口控制（在主屏显示 / 隐藏回后台、重启 Gemini、辅助功能授权入口、一键修复本地 MCP 连接）；统一的「系统与工具看板」（本地 MCP 连接与就绪工具数、调用成功率与失败次数、最近调用失败记录、系统环境自动健康巡检） |
 

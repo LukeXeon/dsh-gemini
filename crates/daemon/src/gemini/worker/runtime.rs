@@ -303,7 +303,10 @@ impl Worker {
                     if let Some(shutdown) = prioritize_shutdown_and_reject_pending(&mut cmds) {
                         return self.handle(shutdown);
                     }
-                    if self.ready
+                    // Leave the last tick to the end of this batch. Running it
+                    // twice can switch away before the card reply arrives.
+                    if !cmds.is_empty()
+                        && self.ready
                         && !self.watches.is_empty()
                         && self.last_obs_tick.elapsed() >= Duration::from_millis(450)
                     {
@@ -398,7 +401,19 @@ impl Worker {
         self.quota_dirty = true;
 
         let mut entries = self.d.sidebar();
-        let slice_elapsed = self.slice_started_at.elapsed();
+        // One extra in-place observation lets the API stabilize final Markdown
+        // without a costly round trip through every other chat. Urgent card
+        // preemption still wins. Never keep a slot for a third observation.
+        let settle = self
+            .watch_order
+            .front()
+            .and_then(|id| self.watches.get_mut(id))
+            .is_some_and(|w| std::mem::take(&mut w.recheck_final));
+        let slice_elapsed = if settle {
+            Duration::ZERO
+        } else {
+            self.slice_started_at.elapsed()
+        };
         let Some((target_cid, rotated)) = pick_round_robin_chat(
             &mut self.watch_order,
             &mut self.watches,
@@ -693,7 +708,12 @@ impl Worker {
         } else {
             w.last_attention_preempt = None;
         }
-        let finished_settling = !running && row.as_ref().is_some_and(|r| r.finished);
+        let finished_settling = !running
+            && row
+                .as_ref()
+                .is_some_and(|r| r.finished && !r.waiting_input && r.card.is_none());
+        w.recheck_final = finished_settling && !w.final_observed;
+        w.final_observed = finished_settling;
         let min_reemit = if finished_settling {
             Duration::from_millis(250)
         } else {

@@ -73,6 +73,15 @@ impl Driver {
                 wins.insert(0, focused);
             }
         }
+        for sheet in wins
+            .iter()
+            .flat_map(|w| w.els_attr("AXSheets"))
+            .collect::<Vec<_>>()
+        {
+            if !wins.contains(&sheet) {
+                wins.insert(0, sheet);
+            }
+        }
         for w in wins {
             let mut budget = 1500;
             let tree = w.tree(24, &mut budget, &|n| {
@@ -120,18 +129,25 @@ impl Driver {
                 .connector_tree(true, &|n| direct(n) || open(n))
                 .context("Gemini 边栏没有自定义或更多入口")?;
             if let Some(btn) = side.find(&direct) {
-                press(&btn.el, "自定义")?;
+                let _ = btn.el.press();
             } else {
                 let btn = side.find(&open).context("没有更多入口")?;
                 btn.el.set_timeout(0.35);
                 let _ = btn.el.press();
                 sleep_ms(150);
-                let item = wait_for(Duration::from_secs(4), Duration::from_millis(120), || {
-                    let tree = self.connector_tree(true, &direct)?;
-                    tree.find(&direct).map(|n| n.el.clone())
+                let item = wait_for(Duration::from_secs(5), Duration::from_millis(120), || {
+                    let t = self.connector_tree(true, &|n| direct(n) || nav(n))?;
+                    if t.find(&nav).is_some() {
+                        return Some(None);
+                    }
+                    t.find(&direct).map(|n| Some(n.el.clone()))
                 })
                 .context("更多菜单中找不到自定义")?;
-                press(&item, "自定义")?;
+                // The popover may be invalidated by successful navigation
+                // before AXPress returns. Verify the destination below.
+                if let Some(item) = item {
+                    let _ = item.press();
+                }
             }
         }
         let mut tree = self.connector_wait("自定义页", nav)?;
@@ -141,7 +157,7 @@ impl Driver {
         }
         if tree.find(&is_add).is_none() {
             let btn = tree.find(&is_tab).context("未找到关联应用")?;
-            press(&btn.el, "关联应用")?;
+            let _ = btn.el.press();
         }
         self.connector_wait("连接器列表", is_add)?;
         Ok(())
@@ -205,7 +221,7 @@ impl Driver {
                     strings.t("JANUS_CUSTOMIZE_CREATE_CUSTOM_APP_BUTTON_TITLE", "Custom")
                 );
                 let tree = self.connector_wait("添加自定义应用", |n| n.id == add)?;
-                press(&tree.by_id(&add).unwrap().el, "添加自定义应用")?;
+                let _ = tree.by_id(&add).unwrap().el.press();
                 let form = self.connector_wait("本地 MCP 表单", |n| n.id == COMMAND)?;
                 let fields = [
                     (NAME, &spec.name),
@@ -214,11 +230,22 @@ impl Driver {
                 ];
                 for (id, value) in fields {
                     let el = &form.by_id(id).context("本地 MCP 字段缺失")?.el;
+                    // In a background SwiftUI sheet AXValue can change without
+                    // committing the bound model until the field has focus.
+                    let _ = el.set_bool("AXFocused", true);
+                    sleep_ms(90);
                     el.set_str("AXValue", value)
                         .map_err(|e| anyhow!("写入 {id} 失败 (AX {e})"))?;
                 }
-                sleep_ms(180);
-                let check = self.connector_wait("核验本地 MCP 命令", |n| n.id == COMMAND)?;
+                let _ = form
+                    .by_id(NAME)
+                    .context("缺少连接器名称")?
+                    .el
+                    .set_bool("AXFocused", true);
+                sleep_ms(300);
+                let check = self.connector_wait("可用的本地 MCP 验证按钮", |n| {
+                    n.id == "custom_mcp_url_next_button" && n.enabled
+                })?;
                 for (id, value) in fields {
                     anyhow::ensure!(
                         check
@@ -231,16 +258,16 @@ impl Driver {
                     check.by_id(FULL_ACCESS).is_some_and(|t| !checked(&t.node)),
                     "本地 MCP 无需完整文件访问权限"
                 );
-                press(
-                    &check
-                        .by_id("custom_mcp_url_next_button")
-                        .context("没有验证按钮")?
-                        .el,
-                    "验证本地 MCP",
-                )?;
+                let next = &check
+                    .by_id("custom_mcp_url_next_button")
+                    .context("没有验证按钮")?
+                    .el;
+                log::info!("Gemini MCP form validated, requesting tool discovery");
+                press(next, "验证本地 MCP")?;
             }
         }
         let consent = self.connector_wait("本地 MCP 安全确认", is_consent)?;
+        log::info!("Gemini MCP local consent panel detected");
         let identity = |n: &Node| {
             [&n.desc, &n.title, &n.value]
                 .iter()
@@ -261,6 +288,7 @@ impl Driver {
         let toggle = consent.by_id(CONSENT).unwrap();
         if !checked(&toggle.node) {
             press(&toggle.el, "同意关联 DSH")?;
+            sleep_ms(180);
         }
         let verified =
             self.connector_wait("已勾选 DSH 确认框", |n| is_consent(n) && checked(n))?;
@@ -269,6 +297,7 @@ impl Driver {
             &verified.by_id(ACCEPT).context("没有关联按钮")?.el,
             "关联 DSH",
         )?;
+        log::info!("Gemini MCP sent consent, verifying registration");
         wait_for(Duration::from_secs(15), Duration::from_millis(200), || {
             if self.connector_tree(false, &is_consent).is_some() {
                 return None;

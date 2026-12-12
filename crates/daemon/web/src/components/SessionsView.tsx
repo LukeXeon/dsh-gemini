@@ -98,7 +98,7 @@ export function SessionsView({
     return chats.map((c) => {
       const binding = bindingsByChatId.get(c.chatId)
       const isDsh = Boolean(c.managedByDsh || c.watched || binding)
-      const geminiTitle = (c.title || '').trim() || '未命名对话'
+      const geminiTitle = /<dsh-turn\b/.test(c.title || '') ? '正在生成标题' : (c.title || '').trim() || '未命名对话'
       const boundTitle = binding?.title?.trim()
       const displayTitle = boundTitle || geminiTitle
       const isRunning = Boolean(c.watched || binding?.active || c.badge === 'inProgress')
@@ -158,7 +158,7 @@ export function SessionsView({
 
   const renderRow = (item: EnrichedChat) => {
     const { chat: c, isDsh, binding, displayTitle, geminiTitle, isRunning } = item
-    const bp = c.badge
+    const bp = c.watched && c.badge === 'needsAttention' ? { cls: 'info', text: '处理工具请求' } : c.badge
       ? (Object.hasOwn(BADGE_PILL, c.badge)
         ? BADGE_PILL[c.badge]!
         : { cls: 'neutral', text: c.badgeText || c.badge })

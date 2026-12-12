@@ -100,31 +100,32 @@ export function SettingsView({
         ? `${status.version ? `v${status.version} · ` : ''}${status.showWindow ? '桌面可见' : '后台静默'}`
         : (status.message || '尚未运行'))
 
-  const mcpTone = !regOk || mcpBridgeDown
+  const configuring = Boolean(status.mcpConfig && !regOk && !status.mcpConfig.error)
+  const mcpTone = configuring ? 'tone-accent' : !regOk || mcpBridgeDown
     ? 'tone-err'
     : (mcpConnected || mcpListening ? 'tone-ok' : '')
   const mcpVal = !regOk
-    ? '配置失效'
+    ? (configuring ? '正在连接' : '连接异常')
     : (mcpBridgeDown
         ? '未在监听'
         : (mcpConnected
             ? '已连接'
             : (mcpListening ? '待机就绪' : '等待状态')))
   const mcpSub = !regOk
-    ? '需修复本地 MCP 配置'
+    ? (status.mcpConfig?.error || '等待 DSH 与 Gemini 关联')
     : (mcpBridgeDown
         ? '本地 MCP 桥接服务未监听'
         : (mcp
             ? `${Number(mcp.toolCount ?? 0)} 个工具就绪${inFlightCalls > 0 ? ` · ${inFlightCalls} 执行中` : ''}`
             : '等待插件上报通道状态'))
 
-  const issueCount = failedItems.length + (regOk ? 0 : 1) + (mcpBridgeDown ? 1 : 0)
+  const issueCount = failedItems.length + (regOk || configuring ? 0 : 1) + (mcpBridgeDown ? 1 : 0)
   const summaryPillCls = isOffline
     ? 'err'
-    : (failedItems.length > 0 || !regOk
+    : (issueCount > 0
         ? 'err'
         : (mcpWarn ? 'warn' : (items.length > 0 ? 'ok' : 'neutral')))
-  const summaryPillText = isOffline
+  const summaryPillText = configuring && !isOffline && !issueCount ? '正在连接' : isOffline
     ? '服务离线'
     : (issueCount > 0
         ? `${issueCount} 项待处理`
