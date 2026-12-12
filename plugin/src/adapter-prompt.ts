@@ -284,6 +284,11 @@ function isEphemeralTimeReminder(msg: RequestMessage): boolean {
   return /^<system-reminder>\s*Time sampled while preparing turn \d+, step \d+:/i.test(trimmed)
 }
 
+export function isDeferredSubdirInstructionsReminder(msg: RequestMessage): boolean {
+  if (!isTurnTrailingSystemReminder(msg)) return false
+  return /^<system-reminder>\s*Additional instructions from:/i.test(extractTextFromMessage(msg))
+}
+
 function isPinnedWorkspaceReminder(msg: RequestMessage): boolean {
   if (!isTurnTrailingSystemReminder(msg) || isEphemeralTimeReminder(msg)) return false
   return true
@@ -350,20 +355,7 @@ function isSafeMcpPiggybackNotice(msg: RequestMessage): boolean {
 
 export type StepInterruptReason = 'user-steer' | 'context-injection'
 
-/**
- * Returns true when DSH spliced a direct human steer or a context/policy injection
- * (e.g. `user`, `runtime-context`, `user-approval`, `<system-reminder>`, `agent-instructions`,
- * `skill-catalog`) after the last assistant message.
- *
- * Those messages MUST interrupt the parked Gemini turn and be sent through a real user turn
- * (`buildDeltaPrompt`) rather than piggybacked on a 3P MCP tool response, because Gemini's
- * 3P tool prompt-injection guard (`3p_tool_sybill_policy`) rejects MCP tool outputs containing
- * directive user steers or `<system-reminder>` context blocks, causing both the tool result
- * and the injected message to be silently dropped.
- *
- * Lightweight background event notices (`tool-jobs`, `agent-message`) and ephemeral time/retry/
- * compaction markers do NOT interrupt the parked turn.
- */
+/** Classifies mid-turn user messages that must interrupt the parked Gemini turn. */
 export function classifyMidTurnInterruptingUserMessage(
   messages: readonly RequestMessage[],
 ): StepInterruptReason | undefined {
@@ -374,7 +366,7 @@ export function classifyMidTurnInterruptingUserMessage(
   for (let i = start; i < messages.length; i++) {
     const m = messages[i]
     if (!m || m.role !== 'user') continue
-    if (isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m) || isEmptyRetryMarker(m)) {
+    if (isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m) || isEmptyRetryMarker(m) || isDeferredSubdirInstructionsReminder(m)) {
       continue
     }
     if (isSafeMcpPiggybackNotice(m)) {
@@ -676,14 +668,10 @@ function isDirectUserSteer(msg: RequestMessage): boolean {
 export interface AppendNewInputResult {
   hasUserSteer: boolean
   firstUserSteerIndex?: number
+  deferredReminders?: string[]
 }
 
-/**
- * Appends `user` messages spliced into a multi-step turn while tools ran:
- * - ambient runtime reminders -> `<dsh-runtime-context>`
- * - direct human steers -> `<dsh-user-steer priority="high">`
- * - non-human notices (subagent relays, background-job completions) -> `<dsh-new-input>`
- */
+/** Appends `user` messages spliced into a multi-step turn while tools ran. */
 export async function appendNewInput(
   result: McpToolResult,
   messages: readonly RequestMessage[],
@@ -698,10 +686,16 @@ export async function appendNewInput(
   const noticeTexts: string[] = []
   const noticeImages: McpToolContentBlock[] = []
   const runtimeReminders: string[] = []
+  const deferredReminders: string[] = []
   let firstUserSteerIndex: number | undefined
   for (let i = start; i < messages.length; i++) {
     const m = messages[i]
     if (!m || m.role !== 'user' || isCompactionCheckpointMessage(m) || isEphemeralTimeReminder(m)) continue
+    if (isDeferredSubdirInstructionsReminder(m)) {
+      const reminderText = extractTextFromMessage(m, attachments)
+      if (reminderText) deferredReminders.push(reminderText)
+      continue
+    }
     if (isAmbientRuntimeReminder(m)) {
       const reminderText = extractTextFromMessage(m, attachments)
       if (reminderText) runtimeReminders.push(reminderText)
@@ -754,7 +748,11 @@ export async function appendNewInput(
       ...steerImages,
     )
   }
-  return { hasUserSteer, ...(firstUserSteerIndex !== undefined ? { firstUserSteerIndex } : {}) }
+  return {
+    hasUserSteer,
+    ...(firstUserSteerIndex !== undefined ? { firstUserSteerIndex } : {}),
+    ...(deferredReminders.length > 0 ? { deferredReminders } : {}),
+  }
 }
 
 function extractImageRefs(messages: readonly RequestMessage[]): ImageAttachmentRef[] {
@@ -865,6 +863,7 @@ export function buildDeltaPrompt(
   attachments?: AttachmentStoreLike,
   prevSystemParagraphs?: ReadonlySet<string>,
   interruptedPreviousTurn = false,
+  extraRuntimeReminders?: readonly string[],
 ): { text: string; imageRefs: ImageAttachmentRef[]; chatId?: string; systemHash: string; turnNonce: string } {
   const messages = options.messages
   const sysInfo = extractSystemAndDeveloperInstructions(options)
@@ -962,9 +961,12 @@ export function buildDeltaPrompt(
     },
     attachments,
   )
+  const mergedReminders = extraRuntimeReminders?.length
+    ? [...extraRuntimeReminders.filter(r => !reminders.includes(r)), ...reminders]
+    : reminders
 
   const sid = options.sessionId ? String(options.sessionId) : 'default'
-  const nonce = randomBytes(4).toString('hex')
+  const nonce = randomBytes(12).toString('hex')
   const text = formatStructuredPrompt({
     sid,
     nonce,
@@ -972,7 +974,7 @@ export function buildDeltaPrompt(
     systemBlock: systemPrefix,
     historyBlock: historyPrefix,
     toolResultsBlock: toolResultsPrefix,
-    reminders,
+    reminders: mergedReminders,
     userTexts,
     hasImages: imageRefs.length > 0,
     hasTurnTrigger: activeUsers.some(isTurnTriggerUserPrompt),

@@ -69,6 +69,8 @@ export interface McpConfigHealth {
   serverName?: string
   registered: boolean
   configuredUrl?: string | null
+  serverId?: string | null
+  error?: string | null
 }
 
 export interface AxSchedulerStatus {

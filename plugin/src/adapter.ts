@@ -114,7 +114,7 @@ export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
     warn(message: string): void
     debug?(message: string): void
   }
-  getInFlightMcpCalls?: () => number
+  getInFlightMcpCalls?: (sid?: string) => number
   onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined, token?: symbol) => void
   decideExternalCardApproval?: (ctx: ExternalCardApprovalContext) => Promise<'allow' | 'deny' | 'ignore'>
 }
@@ -125,7 +125,6 @@ export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
 export class GeminiDesktopAdapter {
   private cachedModels: string[] = []
   private lastKnownModel: string | null = null
-  private readonly knownToolNames = new Set<string>()
   private readonly syncStore: SessionSyncStore
   private readonly titleTracker: SessionTitleTracker
   private readonly sessionQueue = new SessionTurnQueue()
@@ -135,7 +134,8 @@ export class GeminiDesktopAdapter {
   private readonly streamIdleTimeoutMs: number
   private readonly freeAuxClient?: FreeAuxClient
   private readonly logger?: AdapterExtraOptions['logger']
-  private readonly getInFlightMcpCalls?: () => number
+  private readonly getInFlightMcpCalls?: (sid?: string) => number
+  private readonly pendingDeferredReminders = new Map<string, string[]>()
   private readonly onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined, token?: symbol) => void
   private readonly decideExternalCardApproval?: (
     ctx: ExternalCardApprovalContext,
@@ -195,6 +195,7 @@ export class GeminiDesktopAdapter {
   forgetSessionChat(sid: string, chatId?: string): void {
     this.syncStore.forgetSessionChat(sid, chatId)
     this.titleTracker.forgetSession(sid)
+    this.pendingDeferredReminders.delete(sid)
   }
 
   flushSyncState(): void {
@@ -203,6 +204,7 @@ export class GeminiDesktopAdapter {
 
   dispose(): void {
     this.titleTracker.dispose()
+    this.pendingDeferredReminders.clear()
   }
 
   hasPendingTitleRequest(sid: string): boolean {
@@ -279,9 +281,6 @@ export class GeminiDesktopAdapter {
     }
 
     if (options.tools && options.tools.length > 0) {
-      for (const t of options.tools) {
-        if (t?.name) this.knownToolNames.add(t.name)
-      }
       this.onToolsObserved?.(options.tools)
     }
 
@@ -363,6 +362,7 @@ export class GeminiDesktopAdapter {
     let interruptedPreviousTurn = false
     const bindTurnTools = (targetTurn: ActiveTurnController) => {
       if (!hasExplicitTools) return
+      targetTurn.toolNames = new Set(['get_session_context', ...(options.tools ?? []).map(t => t.name)])
       const token = Symbol('turn-tools')
       this.onActiveToolsChange?.(turnToolsKey, options.tools, token)
       targetTurn.attachOnDispose(() => { this.onActiveToolsChange?.(turnToolsKey, undefined, token) })
@@ -393,6 +393,11 @@ export class GeminiDesktopAdapter {
             options.messages,
             attachments,
             options.signal,
+            (reminders) => {
+              const cur = this.pendingDeferredReminders.get(sid) ?? []
+              for (const r of reminders) if (!cur.includes(r)) cur.push(r)
+              this.pendingDeferredReminders.set(sid, cur)
+            },
           )
           if (delivered > 0) {
             turn = existing
@@ -456,6 +461,7 @@ export class GeminiDesktopAdapter {
         replay = resolved.replay
         deliveredCount = resolved.deliveredCount
         const prevSystemParagraphs = this.syncStore.getChatSystemParagraphs(replay?.geminiChatId)
+        const deferredReminders = sid ? this.pendingDeferredReminders.get(sid) : undefined
         const built = buildDeltaPrompt(
           options,
           replay,
@@ -464,7 +470,9 @@ export class GeminiDesktopAdapter {
           attachments,
           prevSystemParagraphs,
           interruptedPreviousTurn,
+          deferredReminders,
         )
+        if (sid && deferredReminders?.length) this.pendingDeferredReminders.delete(sid)
         currentSystemHash = built.systemHash
         reusedChatId = built.chatId
 
@@ -751,22 +759,25 @@ export class GeminiDesktopAdapter {
               compactionHash: currentCompactionHash,
             })
           }
-          if (ev.card) {
-            const cardSignal = options.signal
-              ? AbortSignal.any([options.signal, turn.abortSignal])
-              : turn.abortSignal
-            dispatchConfirmationCard({
-              daemon: this.daemon,
-              mcpServerName: this.mcpServerName,
-              knownToolNames: this.knownToolNames,
-              decideExternalCardApproval: this.decideExternalCardApproval,
-              turn,
-              sid,
-              chatId: ev.chatId,
-              card: ev.card,
-              signal: cardSignal,
-            })
+          if (turn.checkApprovalTimeout(Boolean(ev.card || ev.waitingInput))) {
+            finishedReason = 'error'
+            errorMessage = 'Gemini 工具授权未完成，请在 DSH Gemini 面板修复本地连接'
+            break
           }
+          const cardSignal = ev.card && options.signal
+            ? AbortSignal.any([options.signal, turn.abortSignal])
+            : turn.abortSignal
+          dispatchConfirmationCard({
+            daemon: this.daemon,
+            mcpServerName: this.mcpServerName,
+            knownToolNames: turn.toolNames,
+            decideExternalCardApproval: this.decideExternalCardApproval,
+            turn,
+            sid,
+            chatId: ev.chatId,
+            card: ev.card,
+            signal: cardSignal,
+          })
 
           if (!reasoningClosed) {
             const parts: string[] = []

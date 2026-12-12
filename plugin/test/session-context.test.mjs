@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildCanonicalMcpDescription } from '../dist/adapter-classifiers.js'
@@ -244,14 +243,9 @@ test('buildDeltaPrompt separates <system-reminder> into <dsh-runtime-reminders> 
   )
 })
 
-test('canonical MCP description stays in sync between plugin TS and daemon Rust setup.rs', () => {
-  const setupRs = readFileSync(new URL('../../crates/daemon/src/gemini/setup.rs', import.meta.url), 'utf8')
-  const m = setupRs.match(/pub fn canonical_mcp_description\(server_name: &str\) -> String \{\s*format!\(\s*"([\s\S]*?)"\s*\)\s*\}/)
-  assert.ok(m, 'canonical_mcp_description format string must exist in setup.rs')
-  const rustTemplate = m[1]
-    .replace(/\\\n\s*/g, '')
-    .replace(/\\n/g, '\n')
-    .replace(/\\"/g, '"')
-    .replace(/\{server_name\}/g, 'dsh')
-  assert.equal(buildCanonicalMcpDescription('dsh'), rustTemplate)
+test('only named Gemini tools are advertised to new and resumed sessions', () => {
+  const desc = buildCanonicalMcpDescription('DshBridge')
+  assert.match(desc, /DshBridge/)
+  assert.doesNotMatch(desc, /execute_mcp|list_mcp/)
+  assert.match(desc, /_dsh_sid and _dsh_turn/)
 })

@@ -140,7 +140,7 @@ export function buildProbeGroups(status: GeminiStatus, mcp?: McpTelemetry): Prob
       ok: regOk,
       detail: regOk
         ? (status.mcpConfig?.serverName ? `已注册 (${status.mcpConfig.serverName})` : '已注册')
-        : '配置缺失或地址失效',
+        : status.mcpConfig?.error || '等待关联应用就绪',
       ...(regOk ? {} : { action: 'repairMcp' as const, actionLabel: '一键修复' }),
     })
   }

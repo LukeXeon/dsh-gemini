@@ -17,10 +17,23 @@ fn selectors_resolve() {
         s.run_tool_title
             .iter()
             .find_map(|r| r.captures(t))
-            .map(|c| c[1].to_string())
+            .map(|c| {
+                c[1].trim_matches(|ch| matches!(ch, '“' | '”' | '"' | '\'' | '「' | '」'))
+                    .to_string()
+            })
     };
     assert_eq!(grab("要运行“Edit”吗？").as_deref(), Some("Edit"));
     assert_eq!(grab("Run edit?").as_deref(), Some("edit"));
+    assert_eq!(grab("Allow Gemini to use “Bash”?").as_deref(), Some("Bash"));
+    assert_eq!(
+        grab("要允许 Gemini 使用“Apply Patch”吗？").as_deref(),
+        Some("Apply Patch")
+    );
+    assert_eq!(grab("執行「Job Output」？").as_deref(), Some("Job Output"));
+    assert_eq!(
+        grab("要使用“custom_local_mcp__dsh:bash”吗？").as_deref(),
+        Some("custom_local_mcp__dsh:bash")
+    );
     assert!(s.processing_headers.iter().any(|h| h == "正在深入思考"));
     assert_eq!(s.badge_needs_attention, "需要注意");
     assert_eq!(s.waiting_input, "正在等待输入");
@@ -761,4 +774,47 @@ fn parse_assistant_cleans_plain_ax_spans_detects_copy_btn_and_preserves_dsh_md_c
     };
     assert!(a_md.has_dsh_md_envelope);
     assert_eq!(a_md.markdown.as_deref(), Some("示例 `span_0` 和 `span_0`"));
+}
+
+#[test]
+fn native_mcp_disclosure_is_separate_from_the_connector_heading() {
+    let Some(sel) = sel_lang("zh_CN") else { return };
+    let el = El::app(std::process::id() as i32);
+    let leaf = |role: &str, id: &str, desc: &str, value: &str| Tree {
+        node: Node {
+            role: role.into(),
+            id: id.into(),
+            desc: desc.into(),
+            value: value.into(),
+            ..Default::default()
+        },
+        el: el.clone(),
+        kids: vec![],
+    };
+    let mut card = leaf("AXGroup", "", "TestConnector", "");
+    card.kids = vec![
+        leaf("AXHeading", "", "TestConnector", ""),
+        leaf("AXButton", "", "要允许 Gemini 使用“sample read”吗？", ""),
+        leaf("AXStaticText", "", "", "• dsh sid: diag\n• dsh turn: abc"),
+        leaf(
+            "AXButton",
+            "tab_stop_不允许",
+            "不允许，键盘快捷键为 Escape",
+            "",
+        ),
+        leaf(
+            "AXButton",
+            "tab_stop_允许一次",
+            "允许一次，键盘快捷键为 Command Return",
+            "",
+        ),
+        leaf("AXButton", "tab_stop_始终允许", "始终允许", ""),
+    ];
+    let parsed = parse_card(&sel, &card).unwrap();
+    assert_eq!(parsed.title, "TestConnector");
+    assert_eq!(parsed.tool_display.as_deref(), Some("sample read"));
+    assert!(parsed.details.contains("dsh turn: abc"));
+    assert_eq!(parsed.buttons.len(), 3);
+    card.kids[1].node.desc = "要允许 Gemini 使用“sample check”吗？".into();
+    assert_ne!(parse_card(&sel, &card).unwrap().key(), parsed.key());
 }

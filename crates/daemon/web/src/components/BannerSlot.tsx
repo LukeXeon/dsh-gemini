@@ -222,10 +222,10 @@ export function BannerSlot({
         <div className="banner-body">
           <div className="banner-title-row">
             <Plug size={14} className="banner-icon warn" aria-hidden="true" />
-            <div className="banner-title">本地工具通道（MCP）配置缺失</div>
+            <div className="banner-title">{status.mcpConfig.error ? '本地工具连接失败' : '正在连接 DSH 工具'}</div>
           </div>
           <div className="banner-desc">
-            检测到 Gemini 的本地工具注册失效，点击一键修复即可恢复读写文件与终端工具调用。
+            {status.mcpConfig.error || (status.mcpConfig.configuredUrl ? '正在后台核验 Gemini 关联应用。' : '等待 DSH 插件启动。')}
           </div>
         </div>
         <div className="banner-actions">

@@ -376,6 +376,19 @@ impl Worker {
 
         if self.watches.is_empty() {
             self.idle_since.get_or_insert_with(Instant::now);
+            if let Some(spec) = setup::pending_connector() {
+                self.set_phase(
+                    DriverPhase::Busy,
+                    Some("正在核验 Gemini 本地连接器…".into()),
+                );
+                let result = self.d.ensure_connector(&spec);
+                setup::complete(&spec, result);
+                self.status.mcp_config = Some(setup::inspect_registration(&spec.name));
+                self.park_and_hide_if_needed();
+                self.set_phase(DriverPhase::Ready, None);
+                self.emit_status();
+                return;
+            }
             self.maybe_run_idle_background_slices();
             return;
         }
@@ -399,17 +412,8 @@ impl Worker {
         let quantum_boundary = rotated || slice_elapsed >= OBSERVE_SLICE_QUANTUM;
         if quantum_boundary {
             self.slice_started_at = Instant::now();
-            // Interleave 1 non-session slice (1 pending chat cleanup OR 1 due quota read) cleanly
-            // at quantum boundaries (even when only 1 session is active) so neither starves.
-            let did_side_slice = if self.step_cleanup_slice() {
-                true
-            } else if self.is_quota_slice_due(true) {
-                self.run_quota_slice();
-                true
-            } else {
-                false
-            };
-            if did_side_slice {
+            // Never open Settings over an active turn or an approval.
+            if self.step_cleanup_slice() {
                 let fresh = self.d.sidebar_fresh();
                 if !fresh.is_empty() {
                     entries = fresh;
@@ -534,18 +538,21 @@ impl Worker {
         let (user_seen, mut row) = match user_idx {
             Some(i) => (
                 true,
-                crate::gemini::ui::merge_assistant_rows(rows[i + 1..].iter().filter_map(
-                    |r| match r {
-                        Row::Assistant(a) => Some(a),
-                        _ => None,
-                    },
-                )),
+                crate::gemini::ui::merge_assistant_rows(
+                    rows[i + 1..]
+                        .iter()
+                        .take_while(|r| !matches!(r, Row::User(_)))
+                        .filter_map(|r| match r {
+                            Row::Assistant(a) => Some(a),
+                            _ => None,
+                        }),
+                ),
             ),
             None => (false, None),
         };
         if !running {
             if let Some(ref mut r) = row {
-                if r.finished && !r.has_dsh_md_envelope {
+                if r.finished && r.card.is_none() && !r.waiting_input && !r.has_dsh_md_envelope {
                     let (already_copied, copy_attempted) = self
                         .watches
                         .get(chat_id)
@@ -590,6 +597,55 @@ impl Worker {
                     rows.len(),
                     watch_age.as_secs_f32()
                 );
+            }
+        }
+        let stall_action = if let Some(wm) = self.watches.get_mut(chat_id) {
+            evaluate_watch_stall_recovery(
+                Instant::now(),
+                user_seen,
+                running,
+                last_raw_row_count,
+                &mut wm.stall_unseen_since,
+                &mut wm.stall_last_raw_rows,
+                &mut wm.stall_reopen_attempted,
+            )
+        } else {
+            WatchStallAction::None
+        };
+        match stall_action {
+            WatchStallAction::None => {}
+            WatchStallAction::ReopenChat => {
+                log::warn!(
+                    "watch stall recovery (chat={chat_id}, turn={turn_id}): forcing sidebar_fresh + open_chat after stalled !user_seen && !running (raw_rows={last_raw_row_count}, age={:.1}s)",
+                    watch_age.as_secs_f32()
+                );
+                let _ = self.d.sidebar_fresh();
+                let _ = self.d.open_chat(chat_id);
+                return;
+            }
+            WatchStallAction::AbortZombie => {
+                log::warn!(
+                    "watch stall abort (chat={chat_id}, turn={turn_id}): releasing zombie watch slot after {:.1}s without user row (raw_rows={last_raw_row_count})",
+                    watch_age.as_secs_f32()
+                );
+                self.watches.remove(chat_id);
+                self.watch_order.retain(|c| c != chat_id);
+                if self
+                    .status
+                    .active_card
+                    .as_ref()
+                    .is_some_and(|c| c.chat_id == chat_id)
+                {
+                    self.status.active_card = None;
+                }
+                self.emit_status();
+                let _ = self.tx.send(Event::WatchStalled {
+                    turn_id,
+                    reason: format!(
+                        "Gemini 对话 ({chat_id}) 长时间未出现目标消息且已停止生成，已释放观察槽位，请重试"
+                    ),
+                });
+                return;
             }
         }
         // Gemini's refusal error and banner arrive as rows after the user's message.
@@ -729,10 +785,51 @@ pub(super) fn prioritize_shutdown_and_reject_pending(cmds: &mut VecDeque<Cmd>) -
 
 const WATCH_STALL_WARN_GRACE: Duration = Duration::from_secs(6);
 const WATCH_STALL_WARN_INTERVAL: Duration = Duration::from_secs(10);
+const WATCH_STALL_REOPEN_AFTER: Duration = Duration::from_secs(25);
+const WATCH_STALL_ABORT_AFTER: Duration = Duration::from_secs(35);
 
 pub(super) fn should_log_watch_stall(age: Duration, last_warn: Option<Instant>) -> bool {
     age >= WATCH_STALL_WARN_GRACE
         && last_warn.is_none_or(|t| t.elapsed() >= WATCH_STALL_WARN_INTERVAL)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchStallAction {
+    None,
+    ReopenChat,
+    AbortZombie,
+}
+
+pub(super) fn evaluate_watch_stall_recovery(
+    now: Instant,
+    user_seen: bool,
+    running: bool,
+    raw_row_count: usize,
+    stall_unseen_since: &mut Option<Instant>,
+    stall_last_raw_rows: &mut Option<usize>,
+    stall_reopen_attempted: &mut bool,
+) -> WatchStallAction {
+    if user_seen || running {
+        *stall_unseen_since = None;
+        *stall_last_raw_rows = None;
+        *stall_reopen_attempted = false;
+        return WatchStallAction::None;
+    }
+    if *stall_last_raw_rows != Some(raw_row_count) {
+        *stall_unseen_since = Some(now);
+        *stall_last_raw_rows = Some(raw_row_count);
+        return WatchStallAction::None;
+    }
+    let started = *stall_unseen_since.get_or_insert(now);
+    let stalled_for = now.saturating_duration_since(started);
+    if !*stall_reopen_attempted && stalled_for >= WATCH_STALL_REOPEN_AFTER {
+        *stall_reopen_attempted = true;
+        return WatchStallAction::ReopenChat;
+    }
+    if *stall_reopen_attempted && stalled_for >= WATCH_STALL_ABORT_AFTER {
+        return WatchStallAction::AbortZombie;
+    }
+    WatchStallAction::None
 }
 
 /// Extract the unique `turn="..."` nonce from a `<dsh-turn ... />` header line when present.

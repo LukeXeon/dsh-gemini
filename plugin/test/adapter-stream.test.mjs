@@ -822,8 +822,8 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
         markdown: 'ok',
         card: {
           key: 'own_dsh_1',
-          title: 'Allow MCP tool',
-          toolDisplay: 'dsh:custom_plugin_read',
+          title: 'Dsh',
+          toolDisplay: 'custom plugin read',
           buttons: [
             { id: 'dsh_allow', title: 'Allow once' },
             { id: 'dsh_cancel', title: 'Cancel' },
@@ -899,6 +899,7 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
       provider: 'gemini-desktop',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_cards',
+      tools: [{ name: 'custom_plugin_read' }],
       messages: [{ role: 'user', content: 'test card ownership' }],
     })) {
       // drain

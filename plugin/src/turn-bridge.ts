@@ -264,7 +264,15 @@ export class ActiveTurnController {
   private deferredCancelReason: NonErrorCancelReason | undefined
 
   readonly awaitingResults = new Map<string, PendingToolCall>()
+  toolNames = new Set(['get_session_context'])
   readonly pressedCards = new Set<string>()
+  private waitingSince = 0
+
+  checkApprovalTimeout(waiting: boolean, now = Date.now()): boolean {
+    if (!waiting) this.waitingSince = 0
+    else if (!this.waitingSince) this.waitingSince = now
+    return waiting && now - this.waitingSince >= 30_000
+  }
   readonly requestedModel: string | undefined
   readonly turnNonce: string | undefined
   activeChatId: string | undefined
@@ -495,6 +503,7 @@ export class ActiveTurnController {
         wrappedResolve({
           content: [{ type: 'text', text: 'Tool call cancelled because MCP client disconnected' }],
           isError: true,
+          ...(this.disposed && this.deferredCancelReason ? { nonErrorCancelReason: this.deferredCancelReason } : {}),
         })
       }
       signal?.addEventListener('abort', onClientAbort, { once: true })
@@ -536,6 +545,7 @@ export class ActiveTurnController {
     messages: readonly RequestMessage[],
     attachments?: AttachmentStoreLike,
     signal?: AbortSignal,
+    onDeferredReminders?: (reminders: readonly string[]) => void,
   ): Promise<number> {
     if (this.awaitingResults.size === 0) return 0
     const resolved: Array<{ pending: PendingToolCall; result: McpToolResult }> = []
@@ -560,6 +570,9 @@ export class ActiveTurnController {
     let delivered = 0
     if (resolved.length > 0) {
       const inputInfo = await appendNewInput(resolved[resolved.length - 1]!.result, messages, attachments, signal)
+      if (inputInfo.deferredReminders?.length) {
+        onDeferredReminders?.(inputInfo.deferredReminders)
+      }
       for (const { pending, result } of resolved) {
         if (pending.aborted) continue
         if (pending.resolve(result) !== false) {

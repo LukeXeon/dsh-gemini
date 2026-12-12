@@ -169,29 +169,35 @@ pub(super) fn on_window_server_notify(event: u32) {
     {
         return;
     }
-    objc2::rc::autoreleasepool(|_| {
-        let Some(front_pid) = crate::gemini::skylight::frontmost_pid() else {
-            return;
-        };
-        let gemini_pid = pid();
-        if Some(front_pid) == gemini_pid {
-            if is_background_guard_active() && !is_menu_interaction_in_flight() {
-                let _ = force_restore_focus(None);
+    // No AX calls, proc scans, mutexes or AppKit on the WindowServer thread.
+    // Window IDs are refreshed on ordinary driver operations. Never reactivate
+    // a stale snapshot once the user has already switched to another app.
+    let Some(front_pid) = crate::gemini::skylight::frontmost_pid() else {
+        return;
+    };
+    let gemini = LAST_PID.load(Ordering::Acquire);
+    if gemini <= 0 {
+        return;
+    }
+    let own = std::process::id() as i32;
+    if front_pid == gemini {
+        if is_background_guard_active() && !is_menu_interaction_in_flight() {
+            if let Some(target) = load_front_target()
+                .filter(|t| is_eligible_front_pid(t.pid, Some(gemini), own, is_own_panel_visible()))
+            {
+                crate::gemini::skylight::activate_window_or_process(target.pid, target.wid);
             }
-        } else if is_eligible_front_pid(
-            front_pid,
-            gemini_pid,
-            std::process::id() as i32,
-            is_own_panel_visible(),
-        ) {
-            let fresh_wid = resolve_window_id_for_pid(front_pid).or_else(|| {
-                load_front_target()
-                    .filter(|t| t.pid == front_pid)
-                    .and_then(|t| t.wid)
-            });
-            store_front_target(front_pid, fresh_wid);
         }
-    });
+    } else if is_eligible_front_pid(front_pid, Some(gemini), own, is_own_panel_visible()) {
+        let wid = if front_pid == own {
+            own_panel_window_id()
+        } else {
+            load_front_target()
+                .filter(|t| t.pid == front_pid)
+                .and_then(|t| t.wid)
+        };
+        store_front_target(front_pid, wid);
+    }
 }
 
 /// Install a persistent main-thread `NSWorkspaceDidActivateApplicationNotification` +
@@ -254,8 +260,8 @@ pub fn install_workspace_focus_tracker() {
 }
 
 pub fn set_background_guard_active(active: bool) {
-    BACKGROUND_GUARD_ACTIVE.store(active, Ordering::Release);
-    if active {
+    let was_active = BACKGROUND_GUARD_ACTIVE.swap(active, Ordering::AcqRel);
+    if active && !was_active {
         let _ = record_frontmost_non_gemini();
     }
 }
@@ -448,7 +454,14 @@ pub(super) fn force_restore_focus_target(preferred: Option<FocusTarget>) -> bool
         return false;
     }
     let gemini_pid = pid();
+    if crate::gemini::skylight::frontmost_pid().is_some_and(|front| Some(front) != gemini_pid) {
+        return false;
+    }
     let cached = load_front_target();
+    let preferred = match (preferred, cached) {
+        (Some(old), Some(current)) if old.pid != current.pid => Some(current),
+        _ => preferred,
+    };
     let target_pid = resolve_restore_target_pid(
         preferred.map(|t| t.pid),
         cached.map(|t| t.pid).unwrap_or(0),
@@ -485,7 +498,6 @@ pub(super) fn restore_focus_target_if_gemini_active(preferred: Option<FocusTarge
         return false;
     }
     if !is_gemini_frontmost() {
-        let _ = record_frontmost_non_gemini_target();
         return false;
     }
     force_restore_focus_target(preferred)

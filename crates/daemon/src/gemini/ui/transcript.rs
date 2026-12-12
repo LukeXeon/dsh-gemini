@@ -20,7 +20,12 @@ pub struct Card {
 
 impl Card {
     pub fn key(&self) -> String {
-        format!("{}\u{1}{}", self.title, self.details)
+        format!(
+            "{}\u{1}{}\u{1}{}",
+            self.title,
+            self.tool_display.as_deref().unwrap_or_default(),
+            self.details
+        )
     }
 }
 
@@ -295,6 +300,28 @@ pub fn unwrap_dsh_markdown_envelope_checked(raw: &str, finished: bool) -> (Strin
     }
     (out.join("\n"), true)
 }
+fn tool_question(sel: &Selectors, node: &Node) -> Option<String> {
+    if !matches!(
+        node.role.as_str(),
+        "AXButton" | "AXDisclosureTriangle" | "AXHeading"
+    ) {
+        return None;
+    }
+    [node.desc.trim(), node.title.trim(), node.value.trim()]
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .find_map(|label| {
+            sel.run_tool_title
+                .iter()
+                .find_map(|r| r.captures(label))
+                .map(|c| {
+                    c[1].trim_matches(|ch| matches!(ch, '“' | '”' | '"' | '\'' | '「' | '」'))
+                        .trim()
+                        .to_string()
+                })
+        })
+}
+
 pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
     let buttons: Vec<CardButton> = group
         .all(&|n| {
@@ -320,31 +347,35 @@ pub fn parse_card(sel: &Selectors, group: &Tree) -> Option<Card> {
     if buttons.is_empty() {
         return None;
     }
+    // Gemini 1.153 puts the connector in a heading and its action in
+    // a separate disclosure button. The first text is the argument list
+    // when expanded, or the permissions footer when collapsed.
     let title = group
         .find(&|n| n.role == "AXHeading")
-        .map(|h| h.node.desc.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| group.node.desc.clone());
-    let texts: Vec<String> = group
-        .all(&|n| n.role == "AXStaticText" && !n.value.is_empty())
+        .and_then(|h| {
+            [&h.node.desc, &h.node.title, &h.node.value]
+                .into_iter()
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or(&group.node.desc)
+        .trim()
+        .to_string();
+    let tool_display = group
+        .all(&|n| {
+            matches!(
+                n.role.as_str(),
+                "AXButton" | "AXDisclosureTriangle" | "AXHeading"
+            )
+        })
         .into_iter()
-        .map(|t| t.node.value.clone())
-        .collect();
-    let details = match texts
-        .iter()
-        .position(|t| sel.details_labels.iter().any(|l| l == t))
-    {
-        Some(i) => texts[i + 1..].join("\n"),
-        None => texts.iter().skip(1).cloned().collect::<Vec<_>>().join("\n"),
-    };
-    let tool_display = sel
-        .run_tool_title
-        .iter()
-        .find_map(|r| r.captures(&title))
-        .map(|c| {
-            c[1].trim_matches(|ch| ch == '“' || ch == '”' || ch == '"')
-                .to_string()
-        });
+        .find_map(|t| tool_question(sel, &t.node));
+    let details = group
+        .all(&|n| n.role == "AXStaticText")
+        .into_iter()
+        .map(|t| t.node.value.trim())
+        .filter(|s| !s.is_empty() && *s != title && !sel.details_labels.iter().any(|l| l == s))
+        .collect::<Vec<_>>()
+        .join("\n");
     Some(Card {
         title,
         tool_display,

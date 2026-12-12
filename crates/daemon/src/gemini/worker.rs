@@ -34,10 +34,8 @@ const PASSIVE_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 const MISSING_WINDOW_GRACE: Duration = Duration::from_secs(2);
 /// Minimum spacing between reopen attempts.
 const WINDOW_REOPEN_BACKOFF: Duration = Duration::from_secs(10);
-const QUOTA_IDLE_GRACE: Duration = Duration::from_secs(4);
+const QUOTA_IDLE_GRACE: Duration = Duration::from_secs(15);
 const QUOTA_IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
-const QUOTA_BUSY_REFRESH_INTERVAL: Duration = Duration::from_secs(240);
-const QUOTA_INITIAL_BUSY_DELAY: Duration = Duration::from_secs(25);
 const QUOTA_RETRY_BACKOFF: Duration = Duration::from_secs(25);
 /// A send is refused on exhausted pools only if they were read this recently; older reads are
 /// refreshed first.
@@ -46,7 +44,6 @@ const QUOTA_REFUSAL_MAX_AGE: Duration = Duration::from_secs(60);
 /// left over from before a reset can't fail the turn before Gemini starts running.
 const USAGE_LIMIT_NOTICE_GRACE: Duration = Duration::from_secs(2);
 const MODELS_IDLE_GRACE: Duration = Duration::from_secs(10);
-const MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MODELS_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 /// Grace period during cold launch/restart while Gemini's SwiftUI window has mounted its frame
 /// (`AXStandardWindow`) without a Sign-In button, before treating a missing composer `AXTextArea`
@@ -111,6 +108,7 @@ pub enum Cmd {
         chat_id: String,
         card_key: String,
         button_id: String,
+        expected_turn: Option<i64>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     ShowWindow(bool),
@@ -153,6 +151,10 @@ pub enum Event {
         chat_id: String,
         turn_id: i64,
     },
+    WatchStalled {
+        turn_id: i64,
+        reason: String,
+    },
     DriverReset {
         reason: String,
     },
@@ -177,6 +179,12 @@ pub(super) struct Watch {
     last_attention_preempt: Option<Instant>,
     /// Timestamp of the last stall diagnostic warning emitted for this watch.
     last_stall_warn: Option<Instant>,
+    /// Start of the current continuous `!user_seen && !running` stall window with unchanged `raw_rows`.
+    stall_unseen_since: Option<Instant>,
+    /// Last `raw_row_count` observed during a `!user_seen && !running` stall window.
+    stall_last_raw_rows: Option<usize>,
+    /// True once a forced sidebar refresh + `open_chat` recovery has been attempted for this stall.
+    stall_reopen_attempted: bool,
     /// Authoritative full Markdown harvested once via Gemini's response Copy button when a turn
     /// finished as plain rich text (without a `~~~~dsh-md` envelope).
     copied_markdown: Option<String>,
@@ -198,6 +206,9 @@ impl Watch {
             ready_harvested: false,
             last_attention_preempt: None,
             last_stall_warn: None,
+            stall_unseen_since: None,
+            stall_last_raw_rows: None,
+            stall_reopen_attempted: false,
             copied_markdown: None,
             copy_attempted: false,
         }
@@ -376,7 +387,6 @@ pub struct Worker {
     last_obs_tick: Instant,
     last_quota_sync: Option<Instant>,
     last_quota_attempt: Option<Instant>,
-    last_models_sync: Option<Instant>,
     last_models_attempt: Option<Instant>,
     last_launch_attempt: Option<Instant>,
     last_error_at: Option<Instant>,
@@ -519,7 +529,6 @@ impl GeminiHandle {
                     last_obs_tick: now,
                     last_quota_sync: None,
                     last_quota_attempt: None,
-                    last_models_sync: None,
                     last_models_attempt: None,
                     last_launch_attempt: None,
                     last_error_at: None,
@@ -586,9 +595,11 @@ impl GeminiHandle {
         chat_id: &str,
         card_key: &str,
         button_id: &str,
+        expected_turn: Option<i64>,
     ) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         if !self.send(Cmd::PressCard {
+            expected_turn,
             chat_id: chat_id.into(),
             card_key: card_key.into(),
             button_id: button_id.into(),

@@ -221,7 +221,7 @@ export function App() {
   }, [runAction])
 
   const handleRepairMcp = useCallback(() => {
-    void runAction('repairMcp', () => invokeCommand('repair_mcp_config'), '已修复本地工具通道配置')
+    void runAction('repairMcp', () => invokeCommand('repair_mcp_config'), '已安排后台核验本地工具连接')
   }, [runAction])
 
   const handleToggleWindow = useCallback(() => {

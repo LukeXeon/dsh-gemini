@@ -236,23 +236,24 @@ test('P0-3: isOwnMcpConfirmationCard fails closed on unknown external cards and 
     false,
   )
 
-  // Explicit own MCP server references in title/details/toolDisplay must return true
+  // Free-form text cannot establish ownership of an external connector.
   assert.equal(
     isOwnMcpConfirmationCard({ key: 'k4', title: 'Allow tool from "dsh"?', buttons: [] }, 'dsh'),
-    true,
+    false,
   )
   assert.equal(
     isOwnMcpConfirmationCard({ key: 'k5', title: '确认执行', details: 'dsh:read {"file_path":"a.ts"}', buttons: [] }, 'dsh'),
-    true,
+    false,
   )
   assert.equal(
     isOwnMcpConfirmationCard({ key: 'k6', title: 'Run execute_mcp', buttons: [] }, 'dsh'),
-    true,
+    false,
   )
   assert.equal(
     isOwnMcpConfirmationCard({ key: 'k7', title: 'Confirm', toolDisplay: 'dsh:bash', buttons: [] }, 'dsh'),
-    true,
+    false,
   )
+  assert.equal(isOwnMcpConfirmationCard({ title: 'Dsh', toolDisplay: 'job list' }, 'dsh', new Set(['job_list'])), true)
 })
 
 test('P1-4a: McpBridgeServer trims _dsh_sid, rejects non-object arguments, returns 413 cleanly, and stops with open connections', async () => {
@@ -338,7 +339,7 @@ test('P1-4a: McpBridgeServer trims _dsh_sid, rejects non-object arguments, retur
   }
 })
 
-test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, while allowing bare fallback when idle', async () => {
+test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, and rejects bare calls while idle', async () => {
   let registeredAdapter = null
   let mcpUrl = ''
   let mcpToken = ''
@@ -410,7 +411,7 @@ test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, while
 
   const turnAbort = new AbortController()
   try {
-    // 1. With NO active turns, bare call without _dsh_sid/_dsh_turn allows fallback to ctx.tools.execute
+    // Bare calls may come from an ordinary Gemini chat and must never execute.
     const idleRes = await fetch(mcpUrl, {
       method: 'POST',
       headers: { authorization: `Bearer ${mcpToken}`, 'content-type': 'application/json' },
@@ -421,8 +422,8 @@ test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, while
         params: { name: 'read', arguments: { path: 'a.txt' } },
       }),
     }).then(r => r.json())
-    assert.equal(idleRes.result.isError, false)
-    assert.equal(fallbackCount, 1)
+    assert.equal(idleRes.result.isError, true)
+    assert.equal(fallbackCount, 0)
 
     // 1b. With NO active turns, calls carrying _dsh_sid must be rejected without fallback
     const idleSidRes = await fetch(mcpUrl, {
@@ -431,7 +432,7 @@ test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, while
       body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'read', arguments: { _dsh_sid: 'sess_idle_unit_test' } } }),
     }).then(r => r.json())
     assert.equal(idleSidRes.result.isError, true)
-    assert.equal(fallbackCount, 1)
+    assert.equal(fallbackCount, 0)
 
     // 2. Start an active turn on sess_active_1; call with unknown non-empty _dsh_sid must be rejected
     const activeTurn = drainStream(registeredAdapter, {
@@ -450,12 +451,12 @@ test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, while
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
-        params: { name: 'read', arguments: { _dsh_sid: 'sess_unknown_stale' } },
+        params: { name: 'read', arguments: { _dsh_sid: 'sess_unknown_stale', _dsh_turn: '11002233' } },
       }),
     }).then(r => r.json())
     assert.equal(rogueRes.result.isError, true)
     assert.match(rogueRes.result.content[0].text, /No active DSH turn found/)
-    assert.equal(fallbackCount, 1, 'Must NOT fall back to ctx.tools.execute when active turns exist')
+    assert.equal(fallbackCount, 0, 'Must NOT fall back to ctx.tools.execute when active turns exist')
 
     turnAbort.abort()
     await activeTurn

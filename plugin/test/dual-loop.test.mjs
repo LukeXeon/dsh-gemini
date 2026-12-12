@@ -194,7 +194,7 @@ test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn whil
   })
   await new Promise(r => setTimeout(r, 25))
   const oldNonce = registry.getTurn('sess_l2')?.turnNonce
-  assert.ok(oldNonce && /^[0-9a-f]{8}$/.test(oldNonce), 'turn 1 must have an 8-hex turnNonce')
+  assert.ok(oldNonce && /^[0-9a-f]{24}$/.test(oldNonce), 'turn 1 must have a 96-bit turnNonce')
   assert.match(sentPrompts[0], new RegExp(`^<dsh-turn sid="sess_l2" turn="${oldNonce}" mcp="dsh" \\/>`))
 
   const call1Promise = registry.dispatchMcpToolCall('sess_l2', 'read', { file_path: 'a.ts' }, undefined, oldNonce)
@@ -384,7 +384,9 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
   const { registrations, transport } = createMcpCaptureXpcTransport({
     stop_turn: () => ({ stopped: true, submitted: true, chatId: 'chat_l45' }),
   })
-  transport.openStream = async () => {
+  let nonce
+  transport.openStream = async (_, payload) => {
+    nonce = JSON.parse(payload).text.match(/turn="([a-f0-9]+)"/)[1]
     let closed = false
     let wakeClose
     const initial = [
@@ -464,7 +466,7 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
       }),
     }).then(r => r.json())
     assert.equal(badRes.result.isError, true)
-    assert.match(badRes.result.content[0].text, /not declared in the active DSH turn/)
+    assert.match(badRes.result.content[0].text, /Missing _dsh_sid/)
 
     // Valid call parks the turn.
     const goodCallPromise = fetch(reg.serverUrl, {
@@ -474,7 +476,7 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
-        params: { name: 'read', arguments: { _dsh_sid: 'sess_l5' } },
+        params: { name: 'read', arguments: { _dsh_sid: 'sess_l5', _dsh_turn: nonce } },
       }),
     }).then(r => r.json())
 
@@ -504,7 +506,7 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
         jsonrpc: '2.0',
         id: 3,
         method: 'tools/call',
-        params: { name: 'read', arguments: { _dsh_sid: 'sess_l4_end' } },
+        params: { name: 'read', arguments: { _dsh_sid: 'sess_l4_end', _dsh_turn: nonce } },
       }),
     }).then(r => r.json())
     await step2
@@ -693,8 +695,8 @@ test('L10: context-injection stops Gemini BEFORE settling parked MCP tool calls 
     { role: 'tool', toolCallId: toolBlock.id, content: [{ type: 'text', text: 'data class ExecSessionRef(val binder: IBinder)' }], isError: false },
     {
       role: 'user',
-      content: '<system-reminder>\nAdditional instructions from: runtime/core/AGENTS.md\n</system-reminder>',
-      source: { kind: 'agent-instructions' },
+      content: '<system-reminder>\nThe user changed the approval policy to never ask.\n</system-reminder>',
+      source: { kind: 'runtime-context' },
     },
   ]
   const step2Chunks = await drain(adapter, {
@@ -716,4 +718,160 @@ test('L10: context-injection stops Gemini BEFORE settling parked MCP tool calls 
   assert.match(sentPrompts[1], /<dsh-tool-results>/)
   assert.match(sentPrompts[1], /均未展示给用户/, 'follow-up prompt must explicitly tell Gemini that any reply from the interrupted turn was discarded')
   assert.equal(step2Chunks.at(-1).reason.kind, 'stop')
+})
+
+test('subdir Additional instructions from: reminder defers to next user turn instead of killing parked turn', async () => {
+  const sentPrompts = []
+  const stopTurnCalls = []
+  let turnCounter = 0
+  const daemon = {
+    sendTurnStream(payload) {
+      sentPrompts.push(payload.text)
+      const myTurn = ++turnCounter
+      return (async function* () {
+        yield { type: 'started', chatId: 'chat_subdir', turnId: payload.turnId }
+        if (myTurn === 1) {
+          await new Promise(r => setTimeout(r, 90))
+        }
+        yield { type: 'done', chatId: 'chat_subdir', turnId: payload.turnId, reason: 'completed', markdown: `reply-${myTurn}` }
+      })()
+    },
+    async stopTurn(turnId) {
+      stopTurnCalls.push(turnId)
+      return { ok: true, submitted: true, chatId: 'chat_subdir', stopped: true }
+    },
+    async stopChat() {},
+  }
+
+  const registry = new TurnBridgeRegistry()
+  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const msg1 = { role: 'user', content: 'read runtime/core/ExecSessionRef.kt' }
+
+  const step1Promise = drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Neon',
+    sessionId: 'sess_subdir',
+    messages: [msg1],
+  })
+  await new Promise(r => setTimeout(r, 25))
+  const mcpPromise = registry.dispatchMcpToolCall('sess_subdir', 'read', { file_path: 'runtime/core/ExecSessionRef.kt' })
+  const step1Chunks = await step1Promise
+  const toolBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
+
+  const subdirReminder = '<system-reminder>\nAdditional instructions from: runtime/core/AGENTS.md\nUse binder safely.\n</system-reminder>'
+  const step2Messages = [
+    msg1,
+    { role: 'assistant', content: [toolBlock], source: { replayState: step1Chunks.at(-1).replayState } },
+    { role: 'tool', toolCallId: toolBlock.id, content: [{ type: 'text', text: 'data class ExecSessionRef(val binder: IBinder)' }], isError: false },
+    { role: 'user', content: subdirReminder, source: { kind: 'agent-instructions' } },
+  ]
+  const step2Chunks = await drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Neon',
+    sessionId: 'sess_subdir',
+    messages: step2Messages,
+  })
+  const mcpRes = await mcpPromise
+  assert.equal(mcpRes.isError, false, 'parked turn must resume without aborting')
+  assert.equal(stopTurnCalls.length, 0, 'subdir AGENTS.md reminder must not trigger stopTurn')
+  assert.equal(sentPrompts.length, 1, 'must reuse parked turn without starting a new Gemini turn')
+  assert.ok(
+    !mcpRes.content.some(b => b.type === 'text' && b.text.includes('Additional instructions from:')),
+    'subdir AGENTS.md reminder must not piggyback onto 3P MCP tool output',
+  )
+  assert.equal(step2Chunks.at(-1).reason.kind, 'stop')
+
+  // Next real user turn must receive the deferred subdir AGENTS.md reminder in <dsh-runtime-reminders>.
+  const step3Messages = [
+    ...step2Messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'reply-1' }], source: { replayState: step2Chunks.at(-1).replayState } },
+    { role: 'user', content: 'now summarize it' },
+  ]
+  await drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Neon',
+    sessionId: 'sess_subdir',
+    messages: step3Messages,
+  })
+  assert.equal(sentPrompts.length, 2)
+  assert.match(sentPrompts[1], /Additional instructions from: runtime\/core\/AGENTS\.md/)
+})
+
+test('TurnBridgeRegistry rejects prior normally-settled _dsh_turn nonce once active turn is delivered, and stopTurn timeout does not chain stopChat', async () => {
+  let stopChatCalls = 0
+  const daemon = {
+    sendTurnStream(payload) {
+      return (async function* () {
+        yield { type: 'started', chatId: 'chat_nonce', turnId: payload.turnId }
+        await new Promise(r => setTimeout(r, 80))
+        yield { type: 'done', chatId: 'chat_nonce', turnId: payload.turnId, reason: 'completed', markdown: 'ok' }
+      })()
+    },
+    async stopTurn() {
+      return { ok: false, stopped: false, submitted: false, timedOut: true }
+    },
+    async stopChat() {
+      stopChatCalls++
+    },
+  }
+
+  const registry = new TurnBridgeRegistry()
+  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const step1 = await drain(adapter, {
+    provider: 'gemini-desktop',
+    model: 'Neon',
+    sessionId: 'sess_nonce',
+    messages: [{ role: 'user', content: 'turn 1' }],
+  })
+  assert.equal(step1.at(-1).reason.kind, 'stop')
+
+  const turn2 = new (await import('../dist/turn-bridge.js')).ActiveTurnController(
+    200,
+    'sess_nonce',
+    daemon,
+    [],
+    'chat_nonce',
+    1,
+    { turnId: 200, chatId: 'chat_nonce', text: 't2', images: [] },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    'Neon',
+    'aaaa1111',
+  )
+  turn2.deliveredToGemini = true
+  registry.registerTurn('sess_nonce', turn2)
+  registry.deleteTurn('sess_nonce', turn2)
+
+  const turn3 = new (await import('../dist/turn-bridge.js')).ActiveTurnController(
+    201,
+    'sess_nonce',
+    daemon,
+    [],
+    'chat_nonce',
+    2,
+    { turnId: 201, chatId: 'chat_nonce', text: 't3', images: [] },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    'Neon',
+    'bbbb2222',
+  )
+  turn3.deliveredToGemini = true
+  registry.registerTurn('sess_nonce', turn3)
+
+  const stale = await registry.dispatchMcpToolCall('sess_nonce', 'read', { path: 'a.ts' }, undefined, 'aaaa1111')
+  assert.equal(stale.isError, true)
+  assert.equal(turn3.drainQueuedToolCalls().length, 0)
+
+  // Unknown nonce 'deadbeef' is still strictly rejected.
+  const rejected = await registry.dispatchMcpToolCall('sess_nonce', 'read', { path: 'a.ts' }, undefined, 'deadbeef')
+  assert.equal(rejected.isError, true)
+  assert.match(rejected.content[0].text, /Stale turn token/)
+
+  // stopTurn returning { timedOut: true, submitted: false } must NOT serially fall back to stopChat.
+  await turn3.disposeAndSettle(true, true)
+  assert.equal(stopChatCalls, 0)
 })

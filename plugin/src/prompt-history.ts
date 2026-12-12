@@ -87,6 +87,14 @@ export function formatStructuredPrompt(parts: StructuredPromptParts): string {
   const sections: string[] = [
     `<dsh-turn sid="${parts.sid}" turn="${parts.nonce}" mcp="${parts.mcpServerName}" />`,
   ]
+  sections.push([
+    '<dsh-tools>',
+    'For this turn use only the connected ' + parts.mcpServerName + ' app for local commands, files, questions and agents.',
+    'Use its named tools directly. Copy the latest header sid and turn into _dsh_sid and _dsh_turn on EVERY call.',
+    'Do not substitute Shell, Computer or other local connectors. Public web search may use Gemini search.',
+    'Follow the final user message. Wrap the complete final Markdown answer in a single ~~~~dsh-md fence ending in ~~~~.',
+    '</dsh-tools>',
+  ].join('\n'))
   if (parts.systemBlock?.trim()) sections.push(parts.systemBlock.trim())
   if (parts.historyBlock?.trim()) sections.push(parts.historyBlock.trim())
   if (parts.toolResultsBlock?.trim()) sections.push(parts.toolResultsBlock.trim())

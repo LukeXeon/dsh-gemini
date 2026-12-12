@@ -304,8 +304,25 @@ impl Selectors {
             badge_ready: t("SIDEBAR_TASK_BADGE_READY", "Ready"),
             menu_delete: t("CONVERSATION_CONTEXT_MENU_DELETE_TITLE", "Delete"),
             run_tool_title: {
-                let mut v = vec![s.pattern("MCPConfirmationRunToolTitleFormat", "Run %@?")];
-                for f in ["Run %@?", "Run “%@”?", "要运行“%@”吗？"] {
+                let mut v = vec![
+                    s.pattern("MCPConfirmationRunToolTitleFormat", "Run %@?"),
+                    s.pattern(
+                        "InlineConfirmationToolAuthorizationTitleFormat",
+                        "Allow Gemini to use %@?",
+                    ),
+                    s.pattern("MessagesConfirmationUseToolTitleFormat", "Use %@?"),
+                ];
+                for f in [
+                    "Run %@?",
+                    "Run “%@”?",
+                    "要运行“%@”吗？",
+                    "執行「%@」？",
+                    "要執行「%@」嗎？",
+                    "Allow Gemini to use %@?",
+                    "要允许 Gemini 使用“%@”吗？",
+                    "Use %@?",
+                    "要使用“%@”吗？",
+                ] {
                     if let Ok(r) = Regex::new(&super::strings::format_to_regex(f)) {
                         v.push(r);
                     }

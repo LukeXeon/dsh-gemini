@@ -37,6 +37,17 @@ impl Worker {
                     let _ = reply.send(Err(self.not_ready_err()));
                     return false;
                 }
+                let connection = setup::inspect_registration(DEFAULT_SERVER_NAME);
+                if text.starts_with("<dsh-turn sid=")
+                    && !connection.registered
+                    && connection.configured_url.is_some()
+                {
+                    let message = connection
+                        .error
+                        .unwrap_or_else(|| "正在关联 Gemini 本地 MCP，请稍后重试".into());
+                    let _ = reply.send(Err(message));
+                    return false;
+                }
                 if let Some(message) = self.quota_refusal() {
                     log::warn!("refusing send: Gemini usage limit reached");
                     let _ = reply.send(Err(message));
@@ -225,8 +236,19 @@ impl Worker {
                 chat_id,
                 card_key,
                 button_id,
+                expected_turn,
                 reply,
             } => {
+                if let Some(tid) = expected_turn {
+                    if card_key.is_empty()
+                        || !self.watches.get(&chat_id).is_some_and(|w| {
+                            w.turn_id == tid && w.card_seen.as_ref() == Some(&card_key)
+                        })
+                    {
+                        let _ = reply.send(Err("Gemini 确认卡所属轮次已变化".into()));
+                        return false;
+                    }
+                }
                 let r = if self.ready {
                     let res = self
                         .d

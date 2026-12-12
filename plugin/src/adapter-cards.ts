@@ -21,7 +21,7 @@ export function dispatchConfirmationCard(params: {
   turn: ActiveTurnController
   sid: string | undefined
   chatId: string
-  card: ConfirmCardEvent
+  card: ConfirmCardEvent | null | undefined
   signal?: AbortSignal
 }): void {
   const {
@@ -35,6 +35,13 @@ export function dispatchConfirmationCard(params: {
     card,
     signal,
   } = params
+  if (!card) {
+    // The card is gone: identical cards later in the turn must be handled again.
+    if (turn.pressedCards.size > 0) {
+      turn.pressedCards.clear()
+    }
+    return
+  }
   if (card.buttons.length === 0 || turn.pressedCards.has(card.key)) {
     return
   }
@@ -43,11 +50,11 @@ export function dispatchConfirmationCard(params: {
     return
   }
   const cardKey = card.key
-  if (isOwnMcpConfirmationCard(card, mcpServerName, knownToolNames)) {
+  if (isOwnMcpConfirmationCard(card, mcpServerName, knownToolNames, sid, turn.turnNonce)) {
     const allowBtn = pickSafeAllowCardButton(card.buttons)
     if (!allowBtn || isAborted()) return
     turn.pressedCards.add(cardKey)
-    void daemon.pressCard(chatId, cardKey, allowBtn.id).then((ok) => {
+    void daemon.pressCard(chatId, cardKey, allowBtn.id, turn.turnId).then((ok) => {
       if (!ok) turn.pressedCards.delete(cardKey)
     })
     return
@@ -79,7 +86,7 @@ export function dispatchConfirmationCard(params: {
         turn.pressedCards.delete(cardKey)
         return
       }
-      const ok = await daemon.pressCard(chatId, cardKey, targetBtn.id)
+      const ok = await daemon.pressCard(chatId, cardKey, targetBtn.id, turn.turnId)
       if (!ok) turn.pressedCards.delete(cardKey)
     } catch {
       turn.pressedCards.delete(cardKey)
@@ -90,7 +97,7 @@ export function dispatchConfirmationCard(params: {
 export async function coalesceIncomingToolCalls(
   turn: ActiveTurnController,
   firstCall: PendingToolCall,
-  getInFlightMcpCalls?: () => number,
+  getInFlightMcpCalls?: (sid?: string) => number,
   signal?: AbortSignal,
 ): Promise<PendingToolCall[]> {
   const batch: PendingToolCall[] = firstCall.aborted ? [] : [firstCall]
@@ -100,7 +107,7 @@ export async function coalesceIncomingToolCalls(
 
   while (!signal?.aborted && Date.now() < deadline) {
     const liveCount = batch.reduce((acc, c) => acc + (c.aborted ? 0 : 1), 0)
-    const inFlight = getInFlightMcpCalls?.() ?? 0
+    const inFlight = getInFlightMcpCalls?.(turn.sessionId) ?? 0
     const quietMs = Date.now() - turn.lastToolCallArrivedAt
     const awaitingMore = inFlight > (turn.awaitingResults.size + liveCount)
       || (liveCount > 1 && quietMs < 45)

@@ -55,6 +55,8 @@ export interface McpConfigHealth {
   serverName: string
   registered: boolean
   configuredUrl?: string | null
+  serverId?: string | null
+  error?: string | null
 }
 
 export interface GeminiStatus {
@@ -105,6 +107,7 @@ export interface StopTurnResponse {
   submitted?: boolean
   chatId?: string | null
   stopped?: boolean
+  timedOut?: boolean
 }
 
 export interface ConfirmCardEvent {
@@ -261,7 +264,7 @@ export class DaemonClient {
     serverUrl: string
     token: string
     description: string
-    restartIfChanged?: boolean
+    nodePath: string
   }): Promise<{ changed: boolean; restarted: boolean }> {
     return await this.callJson<{ changed: boolean; restarted: boolean }>('mcp_register', params, undefined, 15_000)
   }
@@ -277,7 +280,12 @@ export class DaemonClient {
         return data
       }
       return undefined
-    } catch {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // Do not trigger a serial 10s stopChat fallback after an 8s stopTurn timeout.
+      if (/timed?\s*out|abort/i.test(msg)) {
+        return { ok: false, stopped: false, submitted: false, timedOut: true }
+      }
       return undefined
     }
   }
@@ -335,9 +343,9 @@ export class DaemonClient {
     return Array.isArray(data.items) ? data.items : []
   }
 
-  async pressCard(chatId: string, cardKey: string, buttonId: string): Promise<boolean> {
+  async pressCard(chatId: string, cardKey: string, buttonId: string, turnId?: number): Promise<boolean> {
     try {
-      await this.callJson('chat_press_card', { chatId, cardKey, buttonId }, undefined, 10_000)
+      await this.callJson('chat_press_card', { chatId, cardKey, buttonId, turnId }, undefined, 10_000)
       return true
     } catch {
       return false

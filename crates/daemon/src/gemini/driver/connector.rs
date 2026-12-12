@@ -1,0 +1,283 @@
+use super::*;
+use crate::gemini::ax::Node;
+use crate::gemini::setup::Connector;
+
+const NAME: &str = "custom_mcp_local_name_text_field";
+const DESC: &str = "custom_mcp_local_description_text_field";
+const COMMAND: &str = "custom_mcp_local_command_text_field";
+const FULL_ACCESS: &str = "custom_mcp_allow_full_file_access_toggle";
+const CONSENT: &str = "custom_mcp_local_consent_checkbox";
+const ACCEPT: &str = "custom_mcp_local_consent_allow_button";
+
+fn matches(n: &Node, label: &str) -> bool {
+    [n.title.trim(), n.desc.trim(), n.value.trim(), n.help.trim()].contains(&label)
+}
+
+fn press(el: &El, what: &str) -> Result<()> {
+    el.press()
+        .map_err(|err| anyhow!("无法点击 {what} (AX {err})"))
+}
+
+fn checked(node: &Node) -> bool {
+    node.selected || matches!(node.value.as_str(), "1" | "true" | "on")
+}
+
+impl Driver {
+    // Registration runs as one idle driver operation. Quota windows and the
+    // generic popup dismissor must not run between staging and consent.
+    pub fn ensure_connector(&self, spec: &Connector) -> Result<String> {
+        let _focus = app::FocusPreserver::capture_guarded();
+        let existing = spec.installed_id()?;
+        let mark = crate::types::data_dir().join("connector-id");
+        if let Some(ref id) = existing {
+            if std::fs::read_to_string(&mark).ok().as_ref() == Some(id) {
+                return Ok(id.clone());
+            }
+        }
+        let was = self.selected_chat_fresh();
+        let result = self.configure_connector(spec, existing);
+        if let Err(ref err) = result {
+            log::warn!("Gemini setup stage failed: {err:#}");
+            // Never record AX values, arguments or conversation text.
+            let _ = self.connector_tree(true, &|n| {
+                if (n.id.starts_with("custom_mcp_")
+                    || n.id.starts_with("gemini_sidebar_rail")
+                    || n.id.contains("customize")
+                    || n.id.contains("sidebar_more"))
+                    && n.id.len() < 80
+                {
+                    log::info!("MCP setup: {} {}", n.role, n.id);
+                }
+                false
+            });
+        }
+        if result.is_ok() || self.pane().is_ok_and(|p| p.input.is_none()) {
+            if let Some(cid) = was {
+                let _ = self.open_chat(&cid);
+            }
+            if self.pane().is_ok_and(|p| p.input.is_none()) {
+                let _ = self.press_menu(&self.sel()?.menu_new_chat);
+            }
+        }
+        let id = result?;
+        std::fs::create_dir_all(crate::types::data_dir())?;
+        std::fs::write(mark, &id)?;
+        Ok(id)
+    }
+
+    fn connector_tree(&self, side: bool, find: &dyn Fn(&Node) -> bool) -> Option<Tree> {
+        let app = self.app_el().ok()?;
+        let mut wins = app.windows();
+        if let Some(focused) = app.el_attr("AXFocusedWindow") {
+            if !wins.contains(&focused) {
+                wins.insert(0, focused);
+            }
+        }
+        for w in wins {
+            let mut budget = 1500;
+            let tree = w.tree(24, &mut budget, &|n| {
+                n.role == "AXTable"
+                    || ui::is_sidebar_row_id(&n.id)
+                    || (!side && (n.role == "AXOutline" || n.id == ids::SHARED_SIDEBAR_LIST))
+            });
+            if tree.find(find).is_some() {
+                return Some(tree);
+            }
+        }
+        None
+    }
+
+    fn connector_wait(&self, what: &str, find: impl Fn(&Node) -> bool) -> Result<Tree> {
+        wait_for(Duration::from_secs(9), Duration::from_millis(140), || {
+            self.connector_tree(false, &find)
+        })
+        .ok_or_else(|| anyhow!("Gemini 连接器缺少 {what}"))
+    }
+
+    fn open_connectors(&self) -> Result<()> {
+        let strings = &self.sel()?.strings;
+        let customize = strings.t("JANUS_SIDEBAR_CUSTOMIZE_TITLE", "Customize");
+        let more = strings.t("SIDEBAR_MORE_TITLE", "More");
+        let tab = strings.t("CUSTOMIZE_CATEGORY_CONNECTORS", "Connectors");
+        let add = strings.t("JANUS_CUSTOMIZE_CREATE_CUSTOM_APP_BUTTON_TITLE", "Custom");
+        let row = |n: &Node| {
+            matches!(
+                n.role.as_str(),
+                "AXButton" | "AXMenuButton" | "AXMenuItem" | "AXRadioButton"
+            )
+        };
+        let is_add = |n: &Node| {
+            n.id == format!("tab_stop_{add}") || n.id == "customize_connectors_reset_mcp_button"
+        };
+        let is_tab = |n: &Node| row(n) && matches(n, &tab);
+        let is_back = |n: &Node| n.id.starts_with("tab_stop_back_header_");
+        let nav = |n: &Node| is_tab(n) || is_back(n) || is_add(n);
+        if self.connector_tree(false, &nav).is_none() {
+            self.ensure_sidebar_ready();
+            let direct = |n: &Node| row(n) && matches(n, &customize);
+            let open = |n: &Node| row(n) && matches(n, &more);
+            let side = self
+                .connector_tree(true, &|n| direct(n) || open(n))
+                .context("Gemini 边栏没有自定义或更多入口")?;
+            if let Some(btn) = side.find(&direct) {
+                press(&btn.el, "自定义")?;
+            } else {
+                let btn = side.find(&open).context("没有更多入口")?;
+                btn.el.set_timeout(0.35);
+                let _ = btn.el.press();
+                sleep_ms(150);
+                let item = wait_for(Duration::from_secs(4), Duration::from_millis(120), || {
+                    let tree = self.connector_tree(true, &direct)?;
+                    tree.find(&direct).map(|n| n.el.clone())
+                })
+                .context("更多菜单中找不到自定义")?;
+                press(&item, "自定义")?;
+            }
+        }
+        let mut tree = self.connector_wait("自定义页", nav)?;
+        if let Some(back) = tree.find(&is_back) {
+            press(&back.el, "返回")?;
+            tree = self.connector_wait("关联应用页签", |n| is_add(n) || is_tab(n))?;
+        }
+        if tree.find(&is_add).is_none() {
+            let btn = tree.find(&is_tab).context("未找到关联应用")?;
+            press(&btn.el, "关联应用")?;
+        }
+        self.connector_wait("连接器列表", is_add)?;
+        Ok(())
+    }
+
+    fn configure_connector(&self, spec: &Connector, existing: Option<String>) -> Result<String> {
+        let strings = &self.sel()?.strings;
+        let is_consent = |n: &Node| n.id == CONSENT;
+        let mut existing = existing;
+        let staged_here = self.connector_tree(false, &is_consent).is_none();
+        if staged_here {
+            self.open_connectors()?;
+            if let Some(ref id) = existing {
+                let row_id = format!("tab_stop_item_row_{id}");
+                let section = self.connector_wait("自定义应用", |n| {
+                    n.id == "customize_connectors_reset_mcp_button"
+                })?;
+                if section.by_id(&row_id).is_none() {
+                    let reset = section
+                        .by_id("customize_connectors_reset_mcp_button")
+                        .context("找不到自定义分区")?;
+                    let _ = reset.el.perform("AXScrollToVisible");
+                    let mut cur = reset.el.parent();
+                    for _ in 0..10 {
+                        let Some(el) = cur else { break };
+                        if el.str_attr("AXRole").as_deref() == Some("AXScrollArea") {
+                            if let Some(sb) = el.el_attr("AXVerticalScrollBar") {
+                                let _ = sb.set_num("AXValue", 1.0);
+                            }
+                            break;
+                        }
+                        cur = el.parent();
+                    }
+                }
+                let details =
+                    self.connector_wait("已安装的 DSH 连接器", |n| n.id == row_id)?;
+                press(&details.by_id(&row_id).unwrap().el, "DSH 连接器")?;
+                let tree = self.connector_wait("关联状态", |n| {
+                    matches!(
+                        n.id.as_str(),
+                        "CustomizeAppDetails.ConnectButton"
+                            | "CustomizeAppDetails.DisconnectButton"
+                    )
+                })?;
+                if tree.by_id("CustomizeAppDetails.DisconnectButton").is_some() {
+                    return Ok(id.clone());
+                }
+                press(
+                    &tree.by_id("CustomizeAppDetails.ConnectButton").unwrap().el,
+                    "关联",
+                )?;
+                let next = self.connector_wait("关联结果", |n| {
+                    is_consent(n) || n.id == "CustomizeAppDetails.DisconnectButton"
+                })?;
+                if next.by_id(CONSENT).is_none() {
+                    return Ok(id.clone());
+                }
+            } else {
+                let add = format!(
+                    "tab_stop_{}",
+                    strings.t("JANUS_CUSTOMIZE_CREATE_CUSTOM_APP_BUTTON_TITLE", "Custom")
+                );
+                let tree = self.connector_wait("添加自定义应用", |n| n.id == add)?;
+                press(&tree.by_id(&add).unwrap().el, "添加自定义应用")?;
+                let form = self.connector_wait("本地 MCP 表单", |n| n.id == COMMAND)?;
+                let fields = [
+                    (NAME, &spec.name),
+                    (DESC, &spec.description),
+                    (COMMAND, &spec.command),
+                ];
+                for (id, value) in fields {
+                    let el = &form.by_id(id).context("本地 MCP 字段缺失")?.el;
+                    el.set_str("AXValue", value)
+                        .map_err(|e| anyhow!("写入 {id} 失败 (AX {e})"))?;
+                }
+                sleep_ms(180);
+                let check = self.connector_wait("核验本地 MCP 命令", |n| n.id == COMMAND)?;
+                for (id, value) in fields {
+                    anyhow::ensure!(
+                        check
+                            .by_id(id)
+                            .is_some_and(|t| t.node.value.trim() == value.trim()),
+                        "Gemini 未保留 {id}"
+                    );
+                }
+                anyhow::ensure!(
+                    check.by_id(FULL_ACCESS).is_some_and(|t| !checked(&t.node)),
+                    "本地 MCP 无需完整文件访问权限"
+                );
+                press(
+                    &check
+                        .by_id("custom_mcp_url_next_button")
+                        .context("没有验证按钮")?
+                        .el,
+                    "验证本地 MCP",
+                )?;
+            }
+        }
+        let consent = self.connector_wait("本地 MCP 安全确认", is_consent)?;
+        let identity = |n: &Node| {
+            [&n.desc, &n.title, &n.value]
+                .iter()
+                .any(|v| v.split_whitespace().next() == Some(spec.name.as_str()))
+        };
+        anyhow::ensure!(
+            consent.find(&identity).is_some(),
+            "关联目标与 DSH 名称不一致"
+        );
+        // A modal left behind by a prior attempt must also match the stored command.
+        if existing.is_none() {
+            existing = spec.installed_id()?;
+        }
+        anyhow::ensure!(
+            staged_here || existing.is_some(),
+            "未能核验已有确认窗口的来源"
+        );
+        let toggle = consent.by_id(CONSENT).unwrap();
+        if !checked(&toggle.node) {
+            press(&toggle.el, "同意关联 DSH")?;
+        }
+        let verified =
+            self.connector_wait("已勾选 DSH 确认框", |n| is_consent(n) && checked(n))?;
+        anyhow::ensure!(verified.find(&identity).is_some(), "关联目标已变化");
+        press(
+            &verified.by_id(ACCEPT).context("没有关联按钮")?.el,
+            "关联 DSH",
+        )?;
+        wait_for(Duration::from_secs(15), Duration::from_millis(200), || {
+            if self.connector_tree(false, &is_consent).is_some() {
+                return None;
+            }
+            spec.installed_id()
+                .ok()
+                .flatten()
+                .filter(|id| existing.as_ref().is_none_or(|old| old == id))
+        })
+        .context("Gemini 未确认本地应用或未保存工具目录")
+    }
+}

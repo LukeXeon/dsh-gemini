@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -6,7 +6,6 @@ import type {
   AgentDefaultModelLike,
   AgentPresetRegistryLike,
   AgentPresetScopeLease,
-  ApprovalServiceLike,
   AttachmentStoreLike,
   DshContext,
   JobRegistryLike,
@@ -25,7 +24,6 @@ import { buildCanonicalMcpDescription } from './adapter-prompt.js'
 import {
   GeminiDesktopAdapter,
   TurnBridgeRegistry,
-  convertToolContentToMcpBlocks,
 } from './adapter.js'
 import { extractChatIdFromSessionEvents, syncNativeTitleToSession } from './title-backfill.js'
 import { backfillFromSessionPersistence } from './token-activity.js'
@@ -64,7 +62,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let presetLeases: AgentPresetScopeLease[] = []
   let presetAcquirePromise: Promise<void> | null = null
   let pluginDisposed = false
-  let restartedForPresetTools = false
   let reregisteringMcp = false
   let backfillStarted = false
   let ackResetEpoch = tokenTracker.resetEpoch
@@ -81,7 +78,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   let sessionPersistenceRef: SessionPersistenceLike | undefined
   let sessionTitleRef: SessionTitleServiceLike | undefined
   let agentDefaultModelRef: AgentDefaultModelLike | undefined
-  let approvalRef: ApprovalServiceLike | undefined
   let webServerRef: WebServerLike | undefined
   let webRouteOwnedByInject = false
   let fallbackJobWatchdogDispose: (() => void) | null = null
@@ -206,12 +202,20 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     return [...byChat.values()]
   }
 
+  const currentMcpStats = (bridge: McpBridgeServer) => ({
+    ...bridge.getStats(),
+    inFlightTurnIds: turnBridge.getActiveSessionIds().flatMap(sid => {
+      const turn = turnBridge.getTurn(sid)
+      return turn && (bridge.inFlightCallsForSession(sid) > 0 || turn.hasAwaitingResults()) ? [turn.turnId] : []
+    }),
+  })
+
   const pushTelemetry = () => {
     if (!mcpRef || pluginDisposed) return
     void (async () => {
       const dshSessions = collectDshSessions()
       const res = await daemon.pushTelemetry({
-        mcp: mcpRef.getStats(),
+        mcp: currentMcpStats(mcpRef),
         tokenUsage: tokenTracker.getStats(),
         dshSessions,
         ackResetEpoch,
@@ -221,7 +225,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         ackResetEpoch = res.resetEpoch
         tokenTracker.reset(ackResetEpoch)
         await daemon.pushTelemetry({
-          mcp: mcpRef.getStats(),
+          mcp: currentMcpStats(mcpRef),
           tokenUsage: tokenTracker.getStats(),
           dshSessions: collectDshSessions(),
           ackResetEpoch,
@@ -243,7 +247,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             serverUrl: mcpRef.serverUrl,
             token,
             description: mcpDescription,
-            restartIfChanged: true,
+            nodePath: process.execPath,
           })
           ctx.logger.info(
             `dsh-gemini re-registered MCP with restarted daemon (changed=${reg.changed}, restarted=${reg.restarted})`,
@@ -310,16 +314,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         )
         mcpRef?.notifyToolsListChanged()
         pushTelemetry()
-        if (
-          !restartedForPresetTools
-          && mcpRef?.hasClientConnected
-          && afterCount > beforeCount
-          && !turnBridge.hasActiveTurns()
-        ) {
-          restartedForPresetTools = true
-          ctx.logger.info('dsh-gemini tool catalog expanded after Gemini connected; restarting idle Gemini to reload tools/list')
-          void daemon.restartGemini().catch(() => undefined)
-        }
       } catch (err: unknown) {
         ctx.logger.warn(`dsh-gemini could not acquire preset scopes: ${String(err)}`)
       } finally {
@@ -466,9 +460,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     ctx.inject(['agentDefaultModel'], (modelCtx) => {
       agentDefaultModelRef = modelCtx.agentDefaultModel
     })
-    ctx.inject(['approval'], (appCtx) => {
-      approvalRef = appCtx.approval
-    })
     ctx.inject(['webServer'], (webCtx) => {
       webServerRef = webCtx.webServer
       if (typeof webCtx.effect === 'function') {
@@ -494,7 +485,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     startHistoricalBackfill(sessionPersistenceRef)
     sessionTitleRef = (ctx.get?.('sessionTitle') as SessionTitleServiceLike | undefined) ?? ctx.sessionTitle
     agentDefaultModelRef = (ctx.get?.('agentDefaultModel') as AgentDefaultModelLike | undefined) ?? ctx.agentDefaultModel
-    approvalRef = (ctx.get?.('approval') as ApprovalServiceLike | undefined) ?? ctx.approval
     webServerRef = (ctx.get?.('webServer') as WebServerLike | undefined) ?? ctx.webServer
     const jobsService = (ctx.get?.('jobs') as JobRegistryLike | undefined) ?? ctx.jobs
     if (jobsService) {
@@ -509,18 +499,19 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       listTools(): McpToolSchema[] {
         return toolCatalog.collectTools()
       },
-      getSessionContext(rawSid) {
-        const trimmed = typeof rawSid === 'string' ? rawSid.trim() : ''
-        const resolvedSid = trimmed || turnBridge.getSingleActiveSessionId()
-        if (!resolvedSid) return undefined
+      getSessionContext(sid, nonce) {
+        if (!sid || !nonce || turnBridge.getTurn(sid)?.turnNonce !== nonce) return undefined
         setTimeout(pushTelemetry, 0)
-        return adapterRef?.getRestoredSessionContext(resolvedSid)
+        return adapterRef?.getRestoredSessionContext(sid)
       },
       async executeTool(rawSid, toolName, args, signal, turnNonce) {
         const trimmedSid = typeof rawSid === 'string' ? rawSid.trim() : ''
         const sid = trimmedSid.length > 0 ? trimmedSid : undefined
         const trimmedTurnNonce = typeof turnNonce === 'string' ? turnNonce.trim() : ''
-        const hasTurnNonce = trimmedTurnNonce.length > 0
+        if (!sid || !trimmedTurnNonce) {
+          setTimeout(pushTelemetry, 0)
+          return { content: [{ type: 'text', text: 'Missing _dsh_sid or _dsh_turn. Copy both from the newest <dsh-turn> header.' }], isError: true }
+        }
         const agent = sid ? ctx.agents.get(sid) : undefined
         if (agent && typeof ctx.tools.get === 'function') {
           const globalTool = ctx.tools.get(toolName)
@@ -555,6 +546,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           (activeSid, name) => toolCatalog.isToolAllowedForTurn(activeSid, name),
         )
         if (bridged) {
+          pushTelemetry()
           const result = await bridged
           setTimeout(pushTelemetry, 0)
           return result
@@ -577,52 +569,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           }
         }
 
-        if (sid || hasTurnNonce) {
-          setTimeout(pushTelemetry, 0)
-          return {
-            content: [{
-              type: 'text',
-              text: sid
-                ? `No active DSH turn found for _dsh_sid="${sid}"; pass the exact _dsh_sid from the current <dsh-turn sid="..."> message header.`
-                : `No active DSH turn found for _dsh_turn="${trimmedTurnNonce}"; pass the exact _dsh_sid and _dsh_turn from the current <dsh-turn sid="..." turn="..."> message header.`,
-            }],
-            isError: true,
-          }
-        }
-
-        if (!sid && turnBridge.activeTurnCount > 1) {
-          setTimeout(pushTelemetry, 0)
-          return {
-            content: [{
-              type: 'text',
-              text: 'Missing _dsh_sid while multiple DSH sessions are active; pass _dsh_sid verbatim from the <dsh-turn sid="..."> message header.',
-            }],
-            isError: true,
-          }
-        }
-
-        const callId = `gemini-mcp-${randomUUID()}`
-        const execSignal = signal ?? new AbortController().signal
-        const batch = await ctx.tools.execute({
-          calls: [{
-            type: 'tool-call',
-            id: callId,
-            name: toolName,
-            arguments: JSON.stringify(args),
-          }],
-          signal: execSignal,
-          ...(agent ? { agent } : {}),
-        })
-
-        const first = batch.results[0]?.result
         setTimeout(pushTelemetry, 0)
-        if (!first) {
-          return { content: [{ type: 'text', text: 'Tool returned no result' }], isError: true }
-        }
-        const content = await convertToolContentToMcpBlocks(first.content, attachmentsRef, execSignal)
         return {
-          content,
-          isError: Boolean(first.isError),
+          content: [{ type: 'text', text: 'No active DSH turn found. Check the current session and turn identifiers.' }],
+          isError: true,
         }
       },
     },
@@ -650,25 +600,12 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       modelCatalogPath: defaultModelCatalogPath,
       hostLlm: ctx.llm,
       logger: ctx.logger,
-      getInFlightMcpCalls: () => mcpRef?.inFlightCalls ?? 0,
+      getInFlightMcpCalls: (sid?: string) => mcpRef?.inFlightCallsForSession(sid) ?? 0,
       onActiveToolsChange: (sessionKey, tools, token) => {
         toolCatalog.setActiveTurnTools(sessionKey, tools, token)
       },
-      decideExternalCardApproval: async ({ sessionId, card, signal }) => {
-        const agent = sessionId ? ctx.agents.get(sessionId) : undefined
-        if (!approvalRef?.request || !agent) {
-          return sessionId ? 'deny' : 'ignore'
-        }
-        const label = card.toolDisplay?.trim() || card.title?.trim() || 'gemini_native_action'
-        const verdict = await approvalRef.request({
-          agent,
-          toolName: `gemini:${label}`,
-          summary: card.title ?? label,
-          reason: 'Gemini Desktop requested confirmation for a built-in app action outside DSH MCP',
-          signal,
-        })
-        return verdict === 'allowed-once' ? 'allow' : 'deny'
-      },
+      // Non-DSH actions cannot be executed through the host sandbox.
+      decideExternalCardApproval: async () => 'deny',
       onSessionTitle: (sid, cleanTitle, model) => {
         const session = ctx.agents.get(sid)?.session ?? sessionsRef?.get?.(sid)
         void syncNativeTitleToSession(
@@ -699,7 +636,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     const eventDisposers: Array<() => void> = []
     let disposed = false
     let startupPresetTimer: ReturnType<typeof setTimeout> | null = null
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let telemetryTimer: ReturnType<typeof setInterval> | null = null
     let reaperTimer: ReturnType<typeof setInterval> | null = null
 
@@ -842,7 +778,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         if (disposed) return
       }
 
-      let restartedForMcp = false
       if (config.autoRegisterMcp) {
         try {
           const reg = await daemon.registerMcp({
@@ -850,37 +785,13 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             serverUrl: mcp.serverUrl,
             token,
             description: mcpDescription,
-            restartIfChanged: true,
+            nodePath: process.execPath,
           })
-          restartedForMcp = reg.restarted
           ctx.logger.info(`dsh-gemini MCP registered (changed=${reg.changed}, restarted=${reg.restarted})`)
         } catch (err: unknown) {
           ctx.logger.warn(`dsh-gemini failed to register MCP with daemon via XPC (${daemon.xpcServiceName}): ${String(err)}`)
         }
 
-        if (!restartedForMcp && !disposed) {
-          reconnectTimer = setTimeout(() => {
-            if (disposed || mcp.hasClientConnected || turnBridge.hasActiveTurns()) return
-            void (async () => {
-              try {
-                const st = await daemon.health()
-                if (
-                  !disposed
-                  && !mcp.hasClientConnected
-                  && !turnBridge.hasActiveTurns()
-                  && st.phase === 'ready'
-                  && (st.scheduler?.activeSessions ?? 0) === 0
-                ) {
-                  ctx.logger.info('dsh-gemini MCP bridge has no Gemini client yet; restarting idle Gemini to load tools/list')
-                  await daemon.restartGemini()
-                }
-              } catch {
-                // Ignore if daemon is not reachable yet.
-              }
-            })()
-          }, 2500)
-          reconnectTimer.unref?.()
-        }
       }
 
       pushTelemetry()
@@ -921,7 +832,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       disposed = true
       pluginDisposed = true
       if (startupPresetTimer) clearTimeout(startupPresetTimer)
-      if (reconnectTimer) clearTimeout(reconnectTimer)
       if (telemetryTimer) clearInterval(telemetryTimer)
       if (reaperTimer) clearInterval(reaperTimer)
       if (fallbackJobWatchdogDispose) {

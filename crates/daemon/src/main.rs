@@ -53,6 +53,7 @@ struct CtlCli {
 #[derive(Subcommand)]
 enum CtlCommand {
     Health,
+    RepairMcp,
     Panel,
     Restart,
     Window {
@@ -104,6 +105,10 @@ fn run_ctl_cli(args: &[String]) -> i32 {
         let cmd = parsed.command.unwrap_or(CtlCommand::Health);
 
         let res: Result<Vec<u8>, String> = match cmd {
+            CtlCommand::RepairMcp => client
+                .request("mcp_repair", b"{}", timeout)
+                .await
+                .map_err(|e| e.to_string()),
             CtlCommand::Health => client
                 .request("health", b"{}", timeout)
                 .await
@@ -277,7 +282,7 @@ async fn press_card(
     state
         .app_state
         .gemini
-        .press_card(&chat_id, &card_key, &button_id)
+        .press_card(&chat_id, &card_key, &button_id, None)
         .await
 }
 

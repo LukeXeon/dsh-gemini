@@ -277,13 +277,13 @@ impl AppState {
         }
     }
 
-    pub(super) fn has_in_flight_mcp_calls(&self) -> bool {
+    pub(super) fn has_in_flight_mcp_calls(&self, turn_id: i64) -> bool {
         self.telemetry
             .lock()
             .get("mcp")
-            .and_then(|m| m.get("inFlightCalls"))
-            .and_then(|v| v.as_u64())
-            .is_some_and(|n| n > 0)
+            .and_then(|m| m.get("inFlightTurnIds"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|ids| ids.iter().any(|id| id.as_i64() == Some(turn_id)))
     }
 
     pub fn current_reset_epoch(&self) -> u64 {
@@ -514,6 +514,9 @@ impl AppState {
         let matched = {
             let mut lease = self.mcp_lease.lock();
             if lease.active_peer == Some(peer_id) {
+                if let Some(req) = &lease.last_reg {
+                    setup::disconnect(&req.server_url);
+                }
                 lease.active_peer = None;
                 lease.peer_pid = None;
                 lease.last_reg = None;
@@ -536,8 +539,9 @@ impl AppState {
         peer_id: Option<u64>,
         peer_pid: Option<i32>,
     ) -> Result<RegisterMcpResponse, String> {
+        let node = req.node_path.clone();
         self.apply_mcp_registration_with(req, peer_id, peer_pid, |name, url, token, desc| {
-            setup::ensure_registered(name, url, token, desc).map_err(|e| e.to_string())
+            setup::ensure_registered(name, url, token, desc, &node).map_err(|e| e.to_string())
         })
     }
 
@@ -590,18 +594,15 @@ impl AppState {
             changed
         };
         self.status.lock().mcp_config = Some(setup::inspect_registration(&name));
-        let restarted = changed && req.restart_if_changed;
-        if restarted {
-            self.gemini.restart();
-        }
+        let restarted = false;
         Ok(RegisterMcpResponse { changed, restarted })
     }
 
     pub fn repair_mcp_registration(&self) -> Result<RegisterMcpResponse, String> {
-        let mut req = self.mcp_lease.lock().last_reg.clone().ok_or_else(|| {
+        let _ = std::fs::remove_file(crate::types::data_dir().join("connector-id"));
+        let req = self.mcp_lease.lock().last_reg.clone().ok_or_else(|| {
             "尚未收到 DSH 插件的 MCP 端口协商，请确保 dsh web 正在运行".to_string()
         })?;
-        req.restart_if_changed = true;
         self.apply_mcp_registration(req, None, None)
     }
 
@@ -621,6 +622,12 @@ impl AppState {
                         markdown: active.last_markdown,
                         authoritative: active.last_markdown_authoritative,
                     });
+                }
+            }
+            DriverEvent::WatchStalled { turn_id, reason } => {
+                self.mark_turn_finished(turn_id, true);
+                if let Some(active) = self.active_turns.lock().remove(&turn_id) {
+                    let _ = active.tx.send(StreamEvent::Error { message: reason });
                 }
             }
             DriverEvent::DriverReset { reason } => {
@@ -648,7 +655,7 @@ impl AppState {
                 let mut done_was_stopped = false;
                 let mut disconnected_chat: Option<String> = None;
                 let mut orphan_watch_chat: Option<String> = None;
-                let mcp_in_flight = self.has_in_flight_mcp_calls();
+                let mcp_in_flight = self.has_in_flight_mcp_calls(turn_id);
                 {
                     let mut map = self.active_turns.lock();
                     if let Some(active) = map.get_mut(&turn_id) {
@@ -745,7 +752,12 @@ impl AppState {
                                 });
                                 done_chat = Some(chat_id.clone());
                                 done_was_stopped = true;
-                            } else if r.finished && !running {
+                            } else if r.finished
+                                && !running
+                                && !waiting_input
+                                && !has_card
+                                && !mcp_in_flight
+                            {
                                 active.idle_since = None;
                                 if md_changed {
                                     active.finished_since = Some(Instant::now());

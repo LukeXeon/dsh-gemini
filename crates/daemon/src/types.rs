@@ -219,6 +219,8 @@ pub struct McpConfigHealth {
     pub server_name: String,
     pub registered: bool,
     pub configured_url: Option<String>,
+    pub server_id: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,12 +329,7 @@ pub struct RegisterMcpRequest {
     pub server_url: String,
     pub token: String,
     pub description: String,
-    #[serde(default = "default_true")]
-    pub restart_if_changed: bool,
-}
-
-fn default_true() -> bool {
-    true
+    pub node_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

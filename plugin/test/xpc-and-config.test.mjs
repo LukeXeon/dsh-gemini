@@ -142,7 +142,7 @@ test('Config exports zero-knob native Schemastery AST for cordis_inspect and Sta
   const defaults = Config['~standard'].validate(undefined)
   assert.equal(defaults.issues, undefined)
   assert.equal(defaults.value.provider, 'gemini-desktop')
-  assert.equal(defaults.value.mcpServerName, 'dsh')
+  assert.equal(defaults.value.mcpServerName, 'DshBridge')
   assert.equal(defaults.value.cleanupChatOnArchive, true)
   assert.equal(defaults.value.autoRegisterMcp, true)
 

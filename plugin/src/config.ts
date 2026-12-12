@@ -11,9 +11,9 @@ export interface PluginConfig {
   autoStartDaemon?: boolean
   /** Provider route key exposed to DSH's model selector. */
   provider?: string
-  /** Server name written into `~/.gemini/config/mcp_config.json`. */
+  /** Unique display name of the Gemini local connector. */
   mcpServerName?: string
-  /** Whether to automatically register the MCP server in `~/.gemini/config/mcp_config.json` on startup. */
+  /** Whether to automatically register the MCP server in Gemini on startup. */
   autoRegisterMcp?: boolean
   /** Whether archiving a DSH session automatically deletes its bound Gemini sidebar chat. */
   cleanupChatOnArchive?: boolean
@@ -72,7 +72,7 @@ export function resolvePluginConfig(raw: PluginConfig = {}): ResolvedPluginConfi
     ...(raw.daemonAppPath !== undefined ? { daemonAppPath: raw.daemonAppPath } : {}),
     autoStartDaemon: raw.autoStartDaemon ?? true,
     provider: raw.provider ?? 'gemini-desktop',
-    mcpServerName: raw.mcpServerName ?? 'dsh',
+    mcpServerName: raw.mcpServerName ?? 'DshBridge',
     autoRegisterMcp: raw.autoRegisterMcp ?? true,
     cleanupChatOnArchive: raw.cleanupChatOnArchive ?? true,
   }

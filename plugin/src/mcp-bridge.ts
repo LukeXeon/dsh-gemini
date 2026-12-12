@@ -21,6 +21,15 @@ export type McpToolContentBlock =
 
 export type McpInterruptReason = 'user-steer' | 'context-injection' | 'compaction'
 
+export type McpCallErrorKind =
+  | 'client_disconnect'
+  | 'stale_nonce'
+  | 'no_active_turn'
+  | 'tool_restricted'
+  | 'invalid_args'
+  | 'turn_ended'
+  | 'tool_error'
+
 export interface McpExecuteToolResult {
   content: McpToolContentBlock[]
   isError?: boolean
@@ -36,7 +45,7 @@ export interface McpBridgeHooks {
     signal?: AbortSignal,
     turnNonce?: string,
   ) => Promise<McpExecuteToolResult>
-  getSessionContext?: (sessionId: string | undefined) => string | undefined
+  getSessionContext?: (sessionId: string | undefined, turnNonce?: string) => string | undefined
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
@@ -57,7 +66,9 @@ export interface McpToolCallRecord {
   argsSummary: string
   ok: boolean
   durationMs: number
+  sessionId?: string
   error?: string
+  errorKind?: McpCallErrorKind
   interruptReason?: McpInterruptReason
   timestamp: number
 }
@@ -95,11 +106,16 @@ export interface McpBridgeStats {
   failedCalls: number
   inFlightCalls: number
   recentCalls: McpToolCallRecord[]
+  recentFailures: McpToolCallRecord[]
+  errorCounts: Partial<Record<McpCallErrorKind, number>>
   minuteBuckets: McpMinuteBucket[]
   toolMetrics: McpToolMetric[]
 }
 
 const MAX_RECENT_CALLS = 100
+const MAX_RECENT_FAILURES = 100
+const SSE_HEARTBEAT_INTERVAL_MS = 25_000
+const HTTP_KEEP_ALIVE_TIMEOUT_MS = 65_000
 const MINUTE_MS = 60_000
 const MAX_MINUTE_BUCKETS = 30
 const MAX_BUCKET_DURATIONS = 256
@@ -132,6 +148,19 @@ function computePercentile(values: number[], p: number): number {
   return Math.round(sorted[idx] ?? 0)
 }
 
+export function classifyMcpErrorKind(errorText: string | undefined): McpCallErrorKind {
+  const text = (errorText ?? '').trim()
+  if (/^Stale turn token\b/i.test(text)) return 'stale_nonce'
+  if (/^No active DSH turn found\b|^Missing _dsh_sid\b/i.test(text)) return 'no_active_turn'
+  if (/MCP client disconnected/i.test(text)) return 'client_disconnect'
+  if (/is restricted in session\b|is not declared in the active DSH turn\b/i.test(text)) return 'tool_restricted'
+  if (/^Invalid tool arguments\b|^Missing tool name\b/i.test(text)) return 'invalid_args'
+  if (/Turn already ended|DSH turn (?:ended|was already stopped)|did not receive a result from DSH/i.test(text)) {
+    return 'turn_ended'
+  }
+  return 'tool_error'
+}
+
 /**
  * Streamable HTTP MCP Server embedded directly in the DSH plugin process, backed by
  * `@modelcontextprotocol/sdk` (`Server` + `StreamableHTTPServerTransport`).
@@ -151,6 +180,10 @@ export class McpBridgeServer {
   private _listChangedCount = 0
   private _bashPromotesToJob: boolean | null = null
   private _recentCalls: McpToolCallRecord[] = []
+  private _recentFailures: McpToolCallRecord[] = []
+  private readonly _errorCounts = new Map<McpCallErrorKind, number>()
+  private readonly _inFlightBySid = new Map<string, number>()
+  private sseHeartbeatTimer: ReturnType<typeof setInterval> | null = null
   private readonly _minuteBuckets = new Map<number, MutableMinuteBucket>()
   private readonly _toolMetrics = new Map<string, MutableToolMetric>()
   private readonly sseClients = new Set<ServerResponse>()
@@ -177,6 +210,11 @@ export class McpBridgeServer {
 
   get inFlightCalls(): number {
     return this._inFlightCalls
+  }
+
+  inFlightCallsForSession(sid: string | undefined): number {
+    if (!sid) return this._inFlightCalls
+    return this._inFlightBySid.get(sid) ?? 0
   }
 
   getStats(): McpBridgeStats {
@@ -224,6 +262,8 @@ export class McpBridgeServer {
       failedCalls: this._failedCalls,
       inFlightCalls: this._inFlightCalls,
       recentCalls: this._recentCalls.slice(),
+      recentFailures: this._recentFailures.slice(),
+      errorCounts: Object.fromEntries(this._errorCounts.entries()) as Partial<Record<McpCallErrorKind, number>>,
       minuteBuckets,
       toolMetrics,
     }
@@ -260,6 +300,15 @@ export class McpBridgeServer {
     this._recentCalls.unshift(rec)
     if (this._recentCalls.length > MAX_RECENT_CALLS) {
       this._recentCalls.length = MAX_RECENT_CALLS
+    }
+    if (!rec.ok) {
+      const kind = rec.errorKind ?? classifyMcpErrorKind(rec.error)
+      const failureRec: McpToolCallRecord = rec.errorKind ? rec : { ...rec, errorKind: kind }
+      this._recentFailures.unshift(failureRec)
+      if (this._recentFailures.length > MAX_RECENT_FAILURES) {
+        this._recentFailures.length = MAX_RECENT_FAILURES
+      }
+      this._errorCounts.set(kind, (this._errorCounts.get(kind) ?? 0) + 1)
     }
     const dur = Math.max(0, Number(rec.durationMs || 0))
     const ts = rec.timestamp || Date.now()
@@ -324,13 +373,39 @@ export class McpBridgeServer {
         resolve()
       })
     })
+    // Prevent Node's default 5-minute requestTimeout from dropping long-lived Streamable HTTP
+    // SSE streams (`GET /mcp`) or causing `Client stream disconnected` in Gemini Desktop.
+    srv.requestTimeout = 0
+    srv.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS
+    srv.headersTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS + 1_000
     this.server = srv
     this._startedAt = Date.now()
+    if (!this.sseHeartbeatTimer) {
+      this.sseHeartbeatTimer = setInterval(() => {
+        if (this.sseClients.size === 0) return
+        for (const client of Array.from(this.sseClients)) {
+          if (client.writableEnded || client.destroyed) {
+            this.sseClients.delete(client)
+            continue
+          }
+          try {
+            client.write(': keepalive\n\n')
+          } catch {
+            this.sseClients.delete(client)
+          }
+        }
+      }, SSE_HEARTBEAT_INTERVAL_MS)
+      this.sseHeartbeatTimer.unref?.()
+    }
   }
 
   async stop(): Promise<void> {
     const srv = this.server
     this.server = null
+    if (this.sseHeartbeatTimer) {
+      clearInterval(this.sseHeartbeatTimer)
+      this.sseHeartbeatTimer = null
+    }
     for (const ac of this.activeRequestAborts) {
       ac.abort()
     }
@@ -401,6 +476,7 @@ export class McpBridgeServer {
           ok: false,
           durationMs: 0,
           error: 'Invalid tool arguments: expected a JSON object',
+          errorKind: 'invalid_args',
           timestamp: Date.now(),
         })
         return {
@@ -420,13 +496,14 @@ export class McpBridgeServer {
       delete rawArgs._dsh_turn
       if (name === SESSION_CONTEXT_TOOL_NAME && this.hooks.getSessionContext) {
         const started = Date.now()
-        const restored = this.hooks.getSessionContext(sid)
+        const restored = this.hooks.getSessionContext(sid, turnNonce)
         const durationMs = Date.now() - started
         this.recordCall({
           toolName: name,
           argsSummary: sid ? `{"_dsh_sid":"${sid}"}` : '{}',
           ok: true,
           durationMs,
+          ...(sid ? { sessionId: sid } : {}),
           timestamp: Date.now(),
         })
         return {
@@ -447,7 +524,9 @@ export class McpBridgeServer {
           argsSummary: '',
           ok: false,
           durationMs: 0,
+          ...(sid ? { sessionId: sid } : {}),
           error: 'Missing tool name',
+          errorKind: 'invalid_args',
           timestamp: Date.now(),
         })
         return { content: [{ type: 'text' as const, text: 'Missing tool name' }], isError: true }
@@ -460,11 +539,19 @@ export class McpBridgeServer {
         ? AbortSignal.any([requestSignal, extra.signal])
         : requestSignal
       this._inFlightCalls++
+      if (sid) {
+        this._inFlightBySid.set(sid, (this._inFlightBySid.get(sid) ?? 0) + 1)
+      }
       let res: McpExecuteToolResult
       try {
         res = await this.hooks.executeTool(sid, name, rawArgs, signal, turnNonce)
       } finally {
         this._inFlightCalls = Math.max(0, this._inFlightCalls - 1)
+        if (sid) {
+          const next = (this._inFlightBySid.get(sid) ?? 1) - 1
+          if (next <= 0) this._inFlightBySid.delete(sid)
+          else this._inFlightBySid.set(sid, next)
+        }
       }
       const durationMs = Date.now() - started
       const interruptReason = res.nonErrorCancelReason
@@ -476,12 +563,15 @@ export class McpBridgeServer {
       const errText = !ok
         ? res.content.map(c => (c.type === 'text' ? c.text : `[image:${c.mimeType}]`)).join(' ').slice(0, 120)
         : undefined
+      const errorKind = !ok ? classifyMcpErrorKind(errText) : undefined
       this.recordCall({
         toolName: name,
         argsSummary,
         ok,
         durationMs,
+        ...(sid ? { sessionId: sid } : {}),
         ...(errText ? { error: errText } : {}),
+        ...(errorKind ? { errorKind } : {}),
         ...(interruptReason ? { interruptReason } : {}),
         timestamp: Date.now(),
       })
@@ -532,6 +622,8 @@ export class McpBridgeServer {
       if (req.method === 'GET' && (req.headers.accept ?? '').includes('text/event-stream')) {
         const sessionHeader = (req.headers['mcp-session-id'] as string | undefined) ?? randomUUID()
         this._clientConnected = true
+        req.setTimeout(0)
+        res.setTimeout(0)
         res.writeHead(200, {
           'content-type': 'text/event-stream',
           'cache-control': 'no-cache',
@@ -811,9 +903,7 @@ function decorateToolSchema(
   const existingReq = Array.isArray(base.required)
     ? base.required.filter((k): k is string => typeof k === 'string')
     : []
-  const required = existingReq.includes('_dsh_sid')
-    ? existingReq
-    : ['_dsh_sid', ...existingReq]
+  const required = [...new Set(['_dsh_sid', '_dsh_turn', ...existingReq])]
   const inputSchema = {
     ...base,
     type: 'object' as const,

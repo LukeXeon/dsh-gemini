@@ -228,7 +228,6 @@ impl Worker {
                     .or_else(|| self.status.models.first().cloned());
                 self.status.task_mode_available = Some(true);
                 self.models_loaded = true;
-                self.last_models_sync = Some(Instant::now());
             } else {
                 self.set_phase(
                     DriverPhase::Starting,
@@ -286,7 +285,6 @@ impl Worker {
         self.status.models_synced_at_ms = Some(now_ms());
         self.models_loaded = true;
         self.models_dirty = false;
-        self.last_models_sync = Some(Instant::now());
         self.finish_slice("modelSync");
         self.persist_cache();
         Ok(())
@@ -707,7 +705,7 @@ impl Worker {
         v
     }
 
-    pub(super) fn is_quota_slice_due(&self, busy_with_sessions: bool) -> bool {
+    pub(super) fn is_quota_slice_due(&self) -> bool {
         if self.status.show_window {
             return false;
         }
@@ -718,21 +716,6 @@ impl Worker {
         if !backoff_ok {
             return false;
         }
-        if busy_with_sessions {
-            // Even when multiple long-running sessions are active, allocate a periodic ~0.8s
-            // SettingsWindow quota slice between chat rotations (SettingsWindow does not disturb OmnichatWindow).
-            if self.status.quota_details.is_none() {
-                return self
-                    .ready_since
-                    .map(|t| t.elapsed() >= QUOTA_INITIAL_BUSY_DELAY)
-                    .unwrap_or(false);
-            }
-            return self
-                .last_quota_sync
-                .map(|t| t.elapsed() >= QUOTA_BUSY_REFRESH_INTERVAL)
-                .unwrap_or(true);
-        }
-
         let idle_elapsed = self
             .idle_since
             .map(|t| t.elapsed())
@@ -783,14 +766,20 @@ impl Worker {
             return;
         }
         if let Ok(p) = self.d.pane() {
-            if p.stop.is_some() || p.login_needed {
+            if p.stop.is_some()
+                || p.login_needed
+                || p.input.is_none()
+                || !p.input_value.is_empty()
+                || p.composer_attachments > 0
+                || self.status.active_card.is_some()
+            {
                 return;
             }
         } else {
             return;
         }
 
-        if self.is_quota_slice_due(false) {
+        if self.is_quota_slice_due() {
             self.run_quota_slice();
             return;
         }
@@ -804,9 +793,8 @@ impl Worker {
                 .map(|t| t.elapsed() >= MODELS_RETRY_BACKOFF)
                 .unwrap_or(true)
         } else {
-            self.last_models_sync
-                .map(|t| t.elapsed() >= MODELS_REFRESH_INTERVAL)
-                .unwrap_or(false)
+            // Refresh on observed changes, startup and explicit requests only.
+            false
         };
 
         if idle_elapsed >= MODELS_IDLE_GRACE && models_due && self.status.active_card.is_none() {

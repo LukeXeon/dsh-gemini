@@ -343,7 +343,6 @@ fn active_card_cleanup_and_login_lost_reset_worker_state() {
         last_obs_tick: now,
         last_quota_sync: None,
         last_quota_attempt: None,
-        last_models_sync: None,
         last_models_attempt: None,
         last_launch_attempt: None,
         last_error_at: None,
@@ -555,4 +554,97 @@ fn shutdown_command_in_batch_takes_priority_and_rejects_pending_commands() {
     assert!(cmds.is_empty());
     assert!(list_rx.try_recv().unwrap().is_err());
     assert!(sel_rx.try_recv().unwrap().is_err());
+}
+
+#[test]
+fn evaluate_watch_stall_recovery_reopens_then_aborts_zombie_and_resets_on_progress() {
+    use crate::gemini::worker::runtime::{evaluate_watch_stall_recovery, WatchStallAction};
+
+    let t0 = Instant::now();
+    let mut unseen_since = None;
+    let mut last_raw = None;
+    let mut reopen_attempted = false;
+
+    // First observation records baseline raw_rows=3 without triggering action.
+    assert_eq!(
+        evaluate_watch_stall_recovery(
+            t0,
+            false,
+            false,
+            3,
+            &mut unseen_since,
+            &mut last_raw,
+            &mut reopen_attempted,
+        ),
+        WatchStallAction::None
+    );
+    // Still below 25s -> None.
+    assert_eq!(
+        evaluate_watch_stall_recovery(
+            t0 + Duration::from_secs(20),
+            false,
+            false,
+            3,
+            &mut unseen_since,
+            &mut last_raw,
+            &mut reopen_attempted,
+        ),
+        WatchStallAction::None
+    );
+    // At 25s unchanged raw_rows with !user_seen && !running -> ReopenChat once.
+    assert_eq!(
+        evaluate_watch_stall_recovery(
+            t0 + Duration::from_secs(25),
+            false,
+            false,
+            3,
+            &mut unseen_since,
+            &mut last_raw,
+            &mut reopen_attempted,
+        ),
+        WatchStallAction::ReopenChat
+    );
+    assert!(reopen_attempted);
+    // Between 25s and 35s -> None (wait for reopen to take effect).
+    assert_eq!(
+        evaluate_watch_stall_recovery(
+            t0 + Duration::from_secs(30),
+            false,
+            false,
+            3,
+            &mut unseen_since,
+            &mut last_raw,
+            &mut reopen_attempted,
+        ),
+        WatchStallAction::None
+    );
+    // At 35s still !user_seen && !running -> AbortZombie to release RR slot.
+    assert_eq!(
+        evaluate_watch_stall_recovery(
+            t0 + Duration::from_secs(35),
+            false,
+            false,
+            3,
+            &mut unseen_since,
+            &mut last_raw,
+            &mut reopen_attempted,
+        ),
+        WatchStallAction::AbortZombie
+    );
+    // When running=true or user_seen=true resumes, stall state resets cleanly.
+    assert_eq!(
+        evaluate_watch_stall_recovery(
+            t0 + Duration::from_secs(36),
+            true,
+            false,
+            4,
+            &mut unseen_since,
+            &mut last_raw,
+            &mut reopen_attempted,
+        ),
+        WatchStallAction::None
+    );
+    assert!(unseen_since.is_none());
+    assert!(last_raw.is_none());
+    assert!(!reopen_attempted);
 }

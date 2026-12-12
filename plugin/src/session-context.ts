@@ -250,12 +250,13 @@ export function buildSessionContextToolSchema(): McpToolSchema {
     inputSchema: {
       type: 'object',
       properties: {
+        _dsh_turn: { type: 'string', description: 'Copy turn from the newest dsh-turn header.' },
         _dsh_sid: {
           type: 'string',
           description: 'DSH session ID copied verbatim from the <dsh-turn sid="..."> message header.',
         },
       },
-      required: ['_dsh_sid'],
+      required: ['_dsh_sid', '_dsh_turn'],
     },
   }
 }

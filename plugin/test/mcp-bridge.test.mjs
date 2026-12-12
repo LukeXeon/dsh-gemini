@@ -223,7 +223,7 @@ test('McpBridgeServer preserves split multi-byte UTF-8 chunks, query string URLs
   }
 })
 
-test('apply() omits orphan session log on MCP tools/call to keep Session Log v4 valid and records call stats', async () => {
+test('apply() blocks unbound MCP calls before host execution', async () => {
   let executeInput = null
   let registeredMcpUrl = ''
   const cleanups = []
@@ -279,7 +279,8 @@ test('apply() omits orphan session log on MCP tools/call to keep Session Log v4 
       }),
     })
     assert.equal(res.status, 200)
-    assert.equal(executeInput.log, undefined)
+    assert.equal((await res.json()).result.isError, true)
+    assert.equal(executeInput, null)
   } finally {
     setXpcTransportFactoryForTest(null)
     for (const c of cleanups) c()
@@ -657,7 +658,7 @@ test('tools/change broadcasts MCP notifications/tools/list_changed over GET /mcp
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
-        params: { name: 'bash', arguments: { _dsh_sid: 'sess_restricted' } },
+        params: { name: 'bash', arguments: { _dsh_sid: 'sess_restricted', _dsh_turn: '99001122' } },
       }),
     })
     const restrictedJson = await restrictedCall.json()
@@ -760,7 +761,83 @@ test('McpBridgeServer does not count user-steer, context-injection, or compactio
     assert.equal(stats.failedCalls, 1, 'genuine tool errors still increment failedCalls')
     assert.equal(stats.recentCalls[0].ok, false)
     assert.equal(stats.recentCalls[0].interruptReason, undefined)
+    assert.equal(stats.recentFailures.length, 1)
+    assert.equal(stats.recentFailures[0].errorKind, 'tool_error')
+    assert.equal(stats.errorCounts.tool_error, 1)
   } finally {
+    await bridge.stop()
+  }
+})
+
+test('McpBridgeServer tracks per-session inFlightCallsForSession and classifies recentFailures by errorKind', async () => {
+  let releaseA
+  const startedA = new Promise(r => { releaseA = r })
+  let finishA
+  const gateA = new Promise(r => { finishA = r })
+
+  const bridge = new McpBridgeServer(
+    'inflight-test-token',
+    {
+      listTools: () => [{ name: 'read', description: 'Read', inputSchema: { type: 'object', properties: {} } }],
+      executeTool: async (sid) => {
+        if (sid === 'sess-a') {
+          releaseA()
+          await gateA
+          return { content: [{ type: 'text', text: 'ok' }] }
+        }
+        return {
+          content: [{ type: 'text', text: 'Stale turn token: _dsh_turn="aaaa" does not match active turn "bbbb"' }],
+          isError: true,
+        }
+      },
+    },
+    0,
+  )
+  await bridge.start()
+  try {
+    const callA = fetch(bridge.serverUrl, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer inflight-test-token',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'read', arguments: { _dsh_sid: 'sess-a' } },
+      }),
+    })
+    await startedA
+    assert.equal(bridge.inFlightCalls, 1)
+    assert.equal(bridge.inFlightCallsForSession('sess-a'), 1)
+    assert.equal(bridge.inFlightCallsForSession('sess-b'), 0)
+    finishA()
+    await callA
+    assert.equal(bridge.inFlightCallsForSession('sess-a'), 0)
+
+    await fetch(bridge.serverUrl, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer inflight-test-token',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'read', arguments: { _dsh_sid: 'sess-b' } },
+      }),
+    })
+    const stats = bridge.getStats()
+    assert.equal(stats.recentFailures.length, 1)
+    assert.equal(stats.recentFailures[0].sessionId, 'sess-b')
+    assert.equal(stats.recentFailures[0].errorKind, 'stale_nonce')
+    assert.equal(stats.errorCounts.stale_nonce, 1)
+  } finally {
+    finishA()
     await bridge.stop()
   }
 })

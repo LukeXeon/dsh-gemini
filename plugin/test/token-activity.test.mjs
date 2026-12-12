@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TokenUsageTracker, estimateTurnUsage } from '../dist/tokenizer.js'
@@ -239,54 +239,25 @@ test('React + TypeScript TokenActivityCard renders 36-week ECharts heatmap, stre
     '.heatmap-echart must preserve minimum horizontal width inside .heatmap-scroll',
   )
 
-  const viteRequire = createRequire(new URL('node_modules/vite/package.json', webRoot))
-  const { build, stop } = viteRequire('esbuild')
-  const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-gemini-web-ssr-'))
-  const bundleFile = join(tmpDir, 'ssr-bundle.cjs')
+  const webRequire = createRequire(new URL('package.json', webRoot))
+  const { createServer } = await import(webRequire.resolve('vite'))
+  const { createElement } = webRequire('react')
+  const { renderToStaticMarkup } = webRequire('react-dom/server')
+  const vite = await createServer({
+    root: webRoot.pathname,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  })
   let renderCard, renderApp, buildHeatmapModel, computePeakHoursWindow, normalizeTokenUsage, summarizeRange
   try {
-    const bundled = await build({
-      stdin: {
-        contents: `
-          import { createElement } from 'react'
-          import { renderToStaticMarkup } from 'react-dom/server'
-          import { App } from './src/App'
-          import { TokenActivityCard } from './src/components/TokenActivityCard'
-          import {
-            buildHeatmapModel,
-            computePeakHoursWindow,
-            normalizeTokenUsage,
-            summarizeRange,
-          } from './src/utils/activity'
-          export function renderCard(props) {
-            return renderToStaticMarkup(createElement(TokenActivityCard, props))
-          }
-          export function renderApp() {
-            return renderToStaticMarkup(createElement(App))
-          }
-          export { buildHeatmapModel, computePeakHoursWindow, normalizeTokenUsage, summarizeRange }
-        `,
-        resolveDir: webRoot.pathname,
-        loader: 'ts',
-      },
-      bundle: true,
-      write: false,
-      format: 'cjs',
-      platform: 'node',
-      jsx: 'automatic',
-    })
-    await writeFile(bundleFile, bundled.outputFiles[0].text, 'utf8')
-    ;({
-      renderCard,
-      renderApp,
-      buildHeatmapModel,
-      computePeakHoursWindow,
-      normalizeTokenUsage,
-      summarizeRange,
-    } = viteRequire(bundleFile))
+    const { App } = await vite.ssrLoadModule('/src/App.tsx')
+    const { TokenActivityCard } = await vite.ssrLoadModule('/src/components/TokenActivityCard.tsx')
+    renderCard = props => renderToStaticMarkup(createElement(TokenActivityCard, props))
+    renderApp = () => renderToStaticMarkup(createElement(App))
+    ;({ buildHeatmapModel, computePeakHoursWindow, normalizeTokenUsage, summarizeRange } =
+      await vite.ssrLoadModule('/src/utils/activity.ts'))
   } finally {
-    await stop()
-    await rm(tmpDir, { recursive: true, force: true })
+    await vite.close()
   }
 
   const appHtml = renderApp()

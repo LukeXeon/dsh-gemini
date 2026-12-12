@@ -640,6 +640,7 @@ impl Default for Driver {
 }
 
 mod actions;
+mod connector;
 mod paste;
 mod sidebar;
 #[cfg(test)]

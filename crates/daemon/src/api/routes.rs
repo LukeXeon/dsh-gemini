@@ -18,6 +18,7 @@ struct ChatPressCardRequest {
     chat_id: String,
     card_key: String,
     button_id: String,
+    turn_id: Option<i64>,
 }
 
 fn parse_payload<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
@@ -128,7 +129,7 @@ async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<
         "chat_press_card" => {
             let body: ChatPressCardRequest = parse_payload(&req.payload)?;
             st.gemini
-                .press_card(&body.chat_id, &body.card_key, &body.button_id)
+                .press_card(&body.chat_id, &body.card_key, &body.button_id, body.turn_id)
                 .await?;
             encode_json(&json!({ "ok": true }))
         }

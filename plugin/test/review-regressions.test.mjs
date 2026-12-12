@@ -196,7 +196,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
             busy: true,
             steps: [],
             markdown: '我先读取一下文件内容。',
-            card: { key: 'card_1', title: '确认执行', toolDisplay: 'dsh:read', buttons: [{ id: 'allow_once', title: '允许一次' }] },
+            card: { key: 'card_1', title: 'Dsh', toolDisplay: 'read', buttons: [{ id: 'allow_once', title: '允许一次' }] },
           })}\n\n`)
           await firstCardPressed
           await new Promise(r => setTimeout(r, 25))
@@ -207,7 +207,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
             busy: false,
             steps: [],
             markdown: '文件检查完毕，没有任何语法错误。',
-            card: { key: 'card_1', title: '确认执行', toolDisplay: 'dsh:read', buttons: [{ id: 'allow_once', title: '允许一次' }] },
+            card: { key: 'card_1', title: 'Dsh', toolDisplay: 'read', buttons: [{ id: 'allow_once', title: '允许一次' }] },
           })}\n\n`)
           await secondCardPressed
           res.write(`data: ${JSON.stringify({
@@ -239,6 +239,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
       provider: 'gemini-desktop',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_multi',
+      tools: [{ name: 'read' }],
       messages: [{ role: 'user', content: '检查 a.ts' }],
     })) {
       if (ch.type === 'block-end' && ch.block.type === 'tool-call') {
@@ -252,6 +253,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
       provider: 'gemini-desktop',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_multi',
+      tools: [{ name: 'read' }],
       messages: [
         { role: 'user', content: '检查 a.ts' },
         {
@@ -842,7 +844,7 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
         jsonrpc: '2.0',
         id,
         method: 'tools/call',
-        params: { name, arguments: { _dsh_sid: 'sess_steer', file_path } },
+        params: { name, arguments: { _dsh_sid: 'sess_steer', _dsh_turn: turnPayloads.at(-1).text.match(/turn="([a-f0-9]+)"/)[1], file_path } },
       }),
     }).then(r => r.json())
 
