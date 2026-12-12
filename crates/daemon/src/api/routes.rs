@@ -140,7 +140,7 @@ async fn dispatch_xpc_request(st: Arc<AppState>, req: XpcRequest) -> Result<Vec<
         }
         "window_set" => {
             let body: WindowRequest = parse_payload(&req.payload)?;
-            st.gemini.show_window(body.show);
+            st.gemini.show_window_wait(body.show).await;
             encode_json(&json!({ "ok": true }))
         }
         "panel_show" => {

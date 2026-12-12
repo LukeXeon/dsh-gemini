@@ -266,7 +266,7 @@ impl Worker {
                 };
                 let _ = reply.send(r);
             }
-            Cmd::ShowWindow(show) => {
+            Cmd::ShowWindow { show, reply } => {
                 self.status.show_window = show;
                 self.sync_hide_guard();
                 if app::is_running() {
@@ -282,6 +282,9 @@ impl Worker {
                     }
                 }
                 self.emit_status();
+                if let Some(tx) = reply {
+                    let _ = tx.send(());
+                }
             }
             Cmd::Restart => {
                 self.last_error_at = None;

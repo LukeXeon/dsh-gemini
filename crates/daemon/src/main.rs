@@ -230,8 +230,9 @@ fn get_dashboard(state: State<'_, ManagedState>) -> serde_json::Value {
 }
 
 #[tauri::command]
-fn set_window(state: State<'_, ManagedState>, show: bool) {
-    state.app_state.gemini.show_window(show);
+async fn set_window(state: State<'_, ManagedState>, show: bool) -> Result<(), String> {
+    state.app_state.gemini.show_window_wait(show).await;
+    Ok(())
 }
 
 #[tauri::command]

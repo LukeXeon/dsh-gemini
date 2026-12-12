@@ -248,7 +248,7 @@ impl Default for AxSchedulerStatus {
     fn default() -> Self {
         Self {
             mode: "timeSlicedRoundRobin".to_string(),
-            slice_quantum_ms: 950,
+            slice_quantum_ms: 1800,
             active_sessions: 0,
             active_chat_ids: Vec::new(),
             current_slice: "idle".to_string(),

@@ -936,3 +936,27 @@ test('authoritative done markdown atomically replaces streamed plain text via bl
     await new Promise(resolve => mockDaemon.close(resolve))
   }
 })
+
+test('coalesceIncomingToolCalls batches staggered parallel calls and stripGeminiGroundingSpanLinks cleans links', async () => {
+  const { coalesceIncomingToolCalls, stripGeminiGroundingSpanLinks } = await import('../dist/adapter-cards.js')
+  const queued = []
+  const ac = new AbortController()
+  const fakeTurn = {
+    abortSignal: ac.signal,
+    drainQueuedToolCalls: () => queued.splice(0, queued.length),
+  }
+  const c1 = { callId: 'c1', name: 'read', arguments: '{}', resolve: () => {}, reject: () => {} }
+  const c2 = { callId: 'c2', name: 'grep', arguments: '{}', resolve: () => {}, reject: () => {} }
+  setTimeout(() => queued.push(c2), 10)
+  const batch = await coalesceIncomingToolCalls(fakeTurn, c1)
+  assert.deepEqual(batch.map(c => c.callId), ['c1', 'c2'])
+
+  assert.equal(
+    stripGeminiGroundingSpanLinks('[span_0](start_span)正文[span_0](end_span) `[span_1](start_span)`', true),
+    '正文 `[span_1](start_span)`',
+  )
+  assert.equal(
+    stripGeminiGroundingSpanLinks('流式正文[span_2](start_sp', false),
+    '流式正文',
+  )
+})

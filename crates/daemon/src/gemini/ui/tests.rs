@@ -771,6 +771,58 @@ fn parse_assistant_cleans_plain_ax_spans_detects_copy_btn_and_preserves_dsh_md_c
     };
     assert!(a_md.has_dsh_md_envelope);
     assert_eq!(a_md.markdown.as_deref(), Some("示例 `span_0` 和 `span_0`"));
+
+    // Grounding Markdown link markers inside ~~~~dsh-md must be stripped outside code blocks.
+    let grounded_md = concat!(
+        "~~~~dsh-md\n",
+        "[span_0](start_span)[span_1](start_span)根据 [OpenAI 官方文档](https://example.com) 说明，无法跳过[span_0](end_span)[span_1](end_span)：\n",
+        "- **[span_2](start_span)桌面端登录**：强制验证[span_2](end_span)。\n",
+        "保留行内代码 `[span_0](start_span)` 与代码块：\n",
+        "```txt\n",
+        "[span_3](start_span)literal[span_3](end_span)\n",
+        "```\n",
+        "~~~~"
+    );
+    let grounded_rows = vec![mk_row(vec![mk_leaf(
+        "AXButton",
+        "code-widget-2",
+        "",
+        grounded_md,
+    )])];
+    let parsed_grounded = transcript::parse_rows(&sel, &grounded_rows);
+    let Row::Assistant(ref a_grounded) = parsed_grounded[0] else {
+        panic!("expected Assistant row");
+    };
+    assert!(a_grounded.has_dsh_md_envelope);
+    assert_eq!(
+        a_grounded.markdown.as_deref(),
+        Some(concat!(
+            "根据 [OpenAI 官方文档](https://example.com) 说明，无法跳过：\n",
+            "- **桌面端登录**：强制验证。\n",
+            "保留行内代码 `[span_0](start_span)` 与代码块：\n",
+            "```txt\n",
+            "[span_3](start_span)literal[span_3](end_span)\n",
+            "```"
+        ))
+    );
+
+    // Streaming partial grounding link tail is suppressed until completed.
+    assert_eq!(
+        transcript::strip_gemini_grounding_span_links("正在回答[span_4](start_sp", false),
+        "正在回答"
+    );
+    assert_eq!(
+        transcript::strip_gemini_grounding_span_links("正在回答[span_4](end_", false),
+        "正在回答"
+    );
+    // strip_gemini_ax_span_markers must not leave broken `[](start_span)` remnants.
+    assert_eq!(
+        transcript::strip_gemini_ax_span_markers(
+            "[span_0](start_span)正文[span_0](end_span)",
+            true
+        ),
+        "正文"
+    );
 }
 
 #[test]

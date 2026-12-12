@@ -131,7 +131,7 @@ fn round_robin_scheduler_rotates_quantum_and_preempts_urgent_badges() {
         },
     ];
 
-    // Within quantum (< 950ms): stays on chat_a without unnecessary tab switch.
+    // Within quantum: stays on chat_a without unnecessary tab switch.
     let (pick1, rot1) = pick_round_robin_chat(
         &mut order,
         &mut watches,
@@ -143,12 +143,12 @@ fn round_robin_scheduler_rotates_quantum_and_preempts_urgent_badges() {
     assert_eq!(pick1, "chat_a");
     assert!(!rot1);
 
-    // Quantum expired (>= 950ms): rotates fairly to chat_b, moving chat_a to tail.
+    // Quantum expired: rotates fairly to chat_b, moving chat_a to tail.
     let (pick2, rot2) = pick_round_robin_chat(
         &mut order,
         &mut watches,
         &entries_in_progress,
-        Duration::from_millis(1000),
+        OBSERVE_SLICE_QUANTUM + Duration::from_millis(50),
         OBSERVE_SLICE_QUANTUM,
     )
     .unwrap();
@@ -349,6 +349,7 @@ fn active_card_cleanup_and_login_lost_reset_worker_state() {
         missing_input_since: None,
         missing_window_since: None,
         last_window_reopen: None,
+        unchanged_obs_ticks: 0,
     };
 
     // Missing AX permission must never continuously reopen Gemini in the foreground.
@@ -654,4 +655,44 @@ fn evaluate_watch_stall_recovery_reopens_then_aborts_zombie_and_resets_on_progre
     assert!(unseen_since.is_none());
     assert!(last_raw.is_none());
     assert!(!reopen_attempted);
+}
+
+#[test]
+fn pop_highest_priority_cmd_orders_show_window_and_interactive_actions_first() {
+    let (list_tx, _list_rx) = oneshot::channel();
+    let (stop_tx, _stop_rx) = oneshot::channel();
+    let (show_tx, _show_rx) = oneshot::channel();
+    let mut cmds = VecDeque::from([
+        Cmd::ListChats(list_tx),
+        Cmd::Unwatch {
+            chat_id: "c1".into(),
+            turn_id: Some(1),
+        },
+        Cmd::Stop {
+            chat_id: "c1".into(),
+            expected_turn_id: None,
+            reply: stop_tx,
+        },
+        Cmd::ShowWindow {
+            show: true,
+            reply: Some(show_tx),
+        },
+    ]);
+    assert!(matches!(
+        pop_highest_priority_cmd(&mut cmds),
+        Some(Cmd::ShowWindow { show: true, .. })
+    ));
+    assert!(matches!(
+        pop_highest_priority_cmd(&mut cmds),
+        Some(Cmd::Stop { .. })
+    ));
+    assert!(matches!(
+        pop_highest_priority_cmd(&mut cmds),
+        Some(Cmd::Unwatch { .. })
+    ));
+    assert!(matches!(
+        pop_highest_priority_cmd(&mut cmds),
+        Some(Cmd::ListChats(_))
+    ));
+    assert!(pop_highest_priority_cmd(&mut cmds).is_none());
 }

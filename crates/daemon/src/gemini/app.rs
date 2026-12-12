@@ -101,6 +101,38 @@ pub(super) fn is_near_corner(pos: (f64, f64), corner: (f64, f64)) -> bool {
     (pos.0 - corner.0).abs() <= 48.0 && (pos.1 - corner.1).abs() <= 48.0
 }
 
+/// True if `pt` lies inside the bounds of any currently active non-virtual display
+/// (with a small margin so a window's title bar stays reachable on screen).
+fn is_on_active_physical_display(pt: (f64, f64), virtual_id: Option<u32>) -> bool {
+    let mut ids = [0u32; 16];
+    let mut count: u32 = 0;
+    let ok = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) }
+        == objc2_core_graphics::CGError::Success
+        && count > 0;
+    let displays: &[u32] = if ok {
+        &ids[..count as usize]
+    } else {
+        &[CGMainDisplayID()]
+    };
+    for &d in displays {
+        if Some(d) == virtual_id {
+            continue;
+        }
+        let b = CGDisplayBounds(d);
+        if b.size.width <= 0.0 || b.size.height <= 0.0 {
+            continue;
+        }
+        if pt.0 >= b.origin.x - 40.0
+            && pt.0 <= b.origin.x + b.size.width - 80.0
+            && pt.1 >= b.origin.y - 20.0
+            && pt.1 <= b.origin.y + b.size.height - 80.0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_auxiliary_window_node(n: &super::ax::Node) -> bool {
     let t = n.title.trim();
     let tl = t.to_ascii_lowercase();
@@ -220,6 +252,7 @@ pub fn park_on_virtual_display(
     let Some(p) = pid() else {
         return false;
     };
+    let was_frontmost = super::skylight::frontmost_pid() == Some(p);
     let app_el = El::app(p);
     let corner = offscreen_corner();
 
@@ -280,6 +313,10 @@ pub fn park_on_virtual_display(
     // Move windows onto the virtual display BEFORE unhiding whenever possible so unhiding never
     // flashes or orders Gemini on the user's primary physical screen.
     let mut placed = place_windows();
+    if placed && !is_on_virtual_display(vdisp) {
+        std::thread::sleep(Duration::from_millis(40));
+        placed = place_windows() || placed;
+    }
 
     // Only unhide when Gemini is actually hidden according to live AX IPC — never rely solely on
     // `NSRunningApplication::isHidden()`, which is cached on the main run loop and goes stale on
@@ -294,6 +331,11 @@ pub fn park_on_virtual_display(
         }
         placed = place_windows() || placed;
         focus.restore_settled(Duration::from_millis(60));
+    } else if was_frontmost {
+        focus.restore_settled(Duration::from_millis(60));
+        if super::skylight::frontmost_pid() == Some(p) {
+            let _ = force_restore_focus(None);
+        }
     }
     placed
 }
@@ -376,16 +418,34 @@ pub fn restore_to_primary_display(
 ) {
     let Some(p) = pid() else { return };
     let app_el = El::app(p);
-    let Some(w) = primary_window_for_app(&app_el).or_else(|| {
-        app_el
-            .windows()
-            .into_iter()
-            .find(|win| win.str_attr("AXSubrole").as_deref() == Some("AXStandardWindow"))
-    }) else {
+    let find_win = || {
+        primary_window_for_app(&app_el).or_else(|| {
+            app_el
+                .windows()
+                .into_iter()
+                .find(|win| win.str_attr("AXSubrole").as_deref() == Some("AXStandardWindow"))
+        })
+    };
+    let mut win_opt = find_win();
+    if win_opt.is_none() && reopen_main_window().is_ok() {
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            win_opt = find_win();
+            if win_opt.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let Some(w) = win_opt else {
         return;
     };
+    if w.bool_attr("AXMinimized") == Some(true) {
+        let _ = w.set_bool("AXMinimized", false);
+    }
     let corner = offscreen_corner();
     let vbounds = vdisp.and_then(|v| v.bounds());
+    let virtual_id = vdisp.and_then(|v| v.display_id());
     let cur = w.point_attr("AXPosition");
     let is_parked = |pt: (f64, f64)| {
         is_near_corner(pt, corner)
@@ -393,15 +453,23 @@ pub fn restore_to_primary_display(
                 .map(|b| b.contains_point(pt.0, pt.1))
                 .unwrap_or(false)
     };
-    let target = saved_pos.lock().take().filter(|pos| !is_parked(*pos));
+    let target = saved_pos
+        .lock()
+        .take()
+        .filter(|pos| !is_parked(*pos) && is_on_active_physical_display(*pos, virtual_id));
     if let Some((x, y)) = target {
         let _ = w.set_point("AXPosition", x, y);
-    } else if cur.map(is_parked).unwrap_or(false) {
+    } else if cur
+        .map(|pt| is_parked(pt) || !is_on_active_physical_display(pt, virtual_id))
+        .unwrap_or(true)
+    {
         let main = CGDisplayBounds(CGMainDisplayID());
         let fx = (main.origin.x + 120.0).round();
         let fy = (main.origin.y + 80.0).round();
         let _ = w.set_point("AXPosition", fx, fy);
     }
+    let _ = w.set_bool("AXMain", true);
+    let _ = w.perform("AXRaise");
 }
 
 /// Move Gemini's main window to the bottom-right 1px corner (remembering its prior position)
@@ -553,14 +621,35 @@ pub fn hide() -> bool {
 
 pub fn unhide_and_activate() -> bool {
     let Some(p) = pid() else { return false };
-    let _ = El::app(p).set_bool("AXHidden", false);
-    match running_app() {
-        Some(a) => {
-            a.unhide();
-            a.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
-        }
-        None => false,
+    let app_el = El::app(p);
+    let _ = app_el.set_bool("AXHidden", false);
+    if let Some(a) = running_app() {
+        a.unhide();
     }
+    if let Some(w) = primary_window_for_app(&app_el) {
+        if w.bool_attr("AXMinimized") == Some(true) {
+            let _ = w.set_bool("AXMinimized", false);
+        }
+        let _ = w.set_bool("AXMain", true);
+        let _ = w.perform("AXRaise");
+    }
+    let wid = super::skylight::process_layer0_windows(p)
+        .into_iter()
+        .filter(|w| w.w >= 200.0 && w.h >= 200.0)
+        .max_by(|a, b| {
+            (a.w * a.h)
+                .partial_cmp(&(b.w * b.h))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|w| w.wid);
+    // macOS 14+ Cooperative Activation ignores AppKit's `activateWithOptions` from background
+    // Accessory daemons; promote via SkyLight first, then fall back to AppKit.
+    if super::skylight::activate_window_or_process(p, wid) {
+        return true;
+    }
+    running_app()
+        .map(|a| a.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows))
+        .unwrap_or(false)
 }
 
 /// Launch Gemini in the background without activating it (`open -g -j`).

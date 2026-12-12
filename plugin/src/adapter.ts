@@ -32,6 +32,7 @@ import {
 import {
   coalesceIncomingToolCalls,
   dispatchConfirmationCard,
+  stripGeminiGroundingSpanLinks,
   type ExternalCardApprovalContext,
 } from './adapter-cards.js'
 import {
@@ -668,7 +669,7 @@ export class DeepGeminiAdapter {
             finishedReason = 'aborted'
             break
           }
-          const activeBatch = await coalesceIncomingToolCalls(turn, item.call)
+          const activeBatch = await coalesceIncomingToolCalls(turn, item.call, options.signal)
           if (options.signal?.aborted) {
             for (const c of activeBatch) {
               if (!c.aborted) turn.awaitingResults.set(c.callId, c)
@@ -794,7 +795,8 @@ export class DeepGeminiAdapter {
           }
 
           if (!(ev.authoritative && textBlockIndex !== null)) {
-            const { delta, nextBaseline } = computeMarkdownDelta(turn.emittedText, ev.markdown, allowPostToolReplacement)
+            const cleanMd = stripGeminiGroundingSpanLinks(ev.markdown, ev.finished)
+            const { delta, nextBaseline } = computeMarkdownDelta(turn.emittedText, cleanMd, allowPostToolReplacement)
             turn.emittedText = nextBaseline
             if (delta) {
               allowPostToolReplacement = false
@@ -816,13 +818,14 @@ export class DeepGeminiAdapter {
         if (ev.type === 'done') {
           turn.activeChatId = ev.chatId
           if (ev.chatTitle) this.titleTracker.recordNativeTitle(sid, ev.chatTitle, options.model)
-          if (ev.authoritative && ev.markdown.trim() && textBlockIndex !== null) {
+          const cleanDoneMd = stripGeminiGroundingSpanLinks(ev.markdown, true)
+          if (ev.authoritative && cleanDoneMd.trim() && textBlockIndex !== null) {
             allowPostToolReplacement = false
-            stepText = ev.markdown
-            stepEmittedText = ev.markdown
-            turn.emittedText = ev.markdown
+            stepText = cleanDoneMd
+            stepEmittedText = cleanDoneMd
+            turn.emittedText = cleanDoneMd
           } else {
-            const { delta, nextBaseline } = computeMarkdownDelta(turn.emittedText, ev.markdown, allowPostToolReplacement)
+            const { delta, nextBaseline } = computeMarkdownDelta(turn.emittedText, cleanDoneMd, allowPostToolReplacement)
             turn.emittedText = nextBaseline
             if (delta) {
               allowPostToolReplacement = false

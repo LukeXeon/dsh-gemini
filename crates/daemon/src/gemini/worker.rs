@@ -25,7 +25,7 @@ use crate::types::{
 };
 
 /// Fair viewport time slice per active session when 2+ sessions run concurrently.
-const OBSERVE_SLICE_QUANTUM: Duration = Duration::from_millis(950);
+const OBSERVE_SLICE_QUANTUM: Duration = Duration::from_millis(1800);
 /// Minimum cooldown before a `NeedsAttention` chat without a parsed card may preempt again,
 /// preventing starvation of sibling watched chats when the badge lingers or `open_chat` fails.
 const ATTENTION_PREEMPT_COOLDOWN: Duration = Duration::from_secs(5);
@@ -111,7 +111,10 @@ pub enum Cmd {
         expected_turn: Option<i64>,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    ShowWindow(bool),
+    ShowWindow {
+        show: bool,
+        reply: Option<oneshot::Sender<()>>,
+    },
     Restart,
     RefreshModels(oneshot::Sender<Result<Vec<String>, String>>),
     SelectModel {
@@ -397,6 +400,32 @@ pub struct Worker {
     missing_input_since: Option<Instant>,
     missing_window_since: Option<Instant>,
     last_window_reopen: Option<Instant>,
+    /// Consecutive observation ticks with no content change (drives adaptive poll backoff).
+    unchanged_obs_ticks: u8,
+}
+
+pub(super) fn cmd_priority(cmd: &Cmd) -> u8 {
+    match cmd {
+        Cmd::ShowWindow { .. } => 0,
+        Cmd::PressCard { .. } | Cmd::Stop { .. } | Cmd::Restart => 1,
+        Cmd::SendTurn { .. } | Cmd::Unwatch { .. } => 2,
+        Cmd::RefreshModels(_)
+        | Cmd::SelectModel { .. }
+        | Cmd::ListChats(_)
+        | Cmd::DeleteChat { .. }
+        | Cmd::CleanupInactiveChats { .. }
+        | Cmd::SelfTest(_)
+        | Cmd::Shutdown { .. } => 3,
+    }
+}
+
+pub(super) fn pop_highest_priority_cmd(cmds: &mut VecDeque<Cmd>) -> Option<Cmd> {
+    let best_idx = cmds
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, c)| cmd_priority(c))
+        .map(|(i, _)| i)?;
+    cmds.remove(best_idx)
 }
 
 pub(super) fn norm(s: &str) -> String {
@@ -539,6 +568,7 @@ impl GeminiHandle {
                     missing_input_since: None,
                     missing_window_since: None,
                     last_window_reopen: None,
+                    unchanged_obs_ticks: 0,
                 };
                 w.run();
             })
@@ -615,7 +645,17 @@ impl GeminiHandle {
     }
 
     pub fn show_window(&self, show: bool) {
-        self.send(Cmd::ShowWindow(show));
+        self.send(Cmd::ShowWindow { show, reply: None });
+    }
+
+    pub async fn show_window_wait(&self, show: bool) {
+        let (reply, rx) = oneshot::channel();
+        if self.send(Cmd::ShowWindow {
+            show,
+            reply: Some(reply),
+        }) {
+            let _ = rx.await;
+        }
     }
 
     pub fn restart(&self) {

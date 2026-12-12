@@ -18,13 +18,21 @@ const task = {
 const wrap = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }], isError: false })
 const decode = result => JSON.parse(result.content[0].text)
 
-test('Single calls and queued siblings dispatch on the next event loop without a timer', async () => {
+test('Single calls, queued siblings, and staggered parallel calls coalesce cleanly and filter aborted calls', async () => {
   for (const siblings of [[], [{ callId: 'second' }, { callId: 'cancelled', aborted: true }]]) {
     const first = { callId: 'first' }
-    const turn = { drainQueuedToolCalls: () => siblings }
-    const batch = await Promise.race([coalesceIncomingToolCalls(turn, first), tick('late')])
+    const queue = [...siblings]
+    const turn = { drainQueuedToolCalls: () => queue.splice(0, queue.length) }
+    const batch = await coalesceIncomingToolCalls(turn, first)
     assert.deepEqual(batch, [first, ...siblings.filter(call => !call.aborted)])
   }
+  // Abort exits the coalescing window immediately without waiting for the timer.
+  const ac = new AbortController()
+  const first = { callId: 'first' }
+  const turn = { abortSignal: ac.signal, drainQueuedToolCalls: () => [] }
+  ac.abort()
+  const batch = await Promise.race([coalesceIncomingToolCalls(turn, first, ac.signal), tick('late')])
+  assert.deepEqual(batch, [first])
 })
 
 test('Back-to-back AX approvals each have a deadline, even when consecutive task updates look identical', () => {

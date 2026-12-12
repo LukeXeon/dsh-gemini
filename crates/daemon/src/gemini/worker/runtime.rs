@@ -269,10 +269,12 @@ impl Worker {
                     Duration::from_millis(1000)
                 } else if has_cleanup {
                     Duration::from_millis(40)
-                } else if self.watches.len() >= 2 {
-                    Duration::from_millis(220)
-                } else if self.watches.len() == 1 {
-                    Duration::from_millis(300)
+                } else if !self.watches.is_empty() {
+                    match self.unchanged_obs_ticks {
+                        0..=1 => Duration::from_millis(250),
+                        2..=4 => Duration::from_millis(450),
+                        _ => Duration::from_millis(700),
+                    }
                 } else {
                     Duration::from_millis(1200)
                 };
@@ -293,7 +295,8 @@ impl Worker {
                     return self.handle(shutdown);
                 }
 
-                while let Some(cmd) = cmds.pop_front() {
+                while let Some(cmd) = pop_highest_priority_cmd(&mut cmds) {
+                    self.unchanged_obs_ticks = 0;
                     if self.handle(cmd) {
                         return true;
                     }
@@ -443,9 +446,10 @@ impl Worker {
         let on_target = if displayed == Some(target_cid.as_str()) {
             true
         } else if self.d.open_chat(&target_cid).is_ok() {
-            let fresh = self.d.sidebar_fresh();
-            if !fresh.is_empty() {
-                entries = fresh;
+            // `open_chat` already refreshed the sidebar cache via `selected_chat_fresh()`.
+            let cached = self.d.sidebar();
+            if !cached.is_empty() {
+                entries = cached;
             }
             true
         } else {
@@ -493,7 +497,10 @@ impl Worker {
         let watch_age = w.since.elapsed();
         let last_stall_warn = w.last_stall_warn;
         let pane = match self.d.pane() {
-            Ok(p) => p,
+            Ok(p) => {
+                self.missing_window_since = None;
+                p
+            }
             Err(e) => {
                 if should_log_watch_stall(watch_age, last_stall_warn) {
                     if let Some(wm) = self.watches.get_mut(chat_id) {
@@ -510,6 +517,24 @@ impl Worker {
                         DriverPhase::NeedsAccessibility,
                         Some("辅助功能权限已失效，请在系统设置中重新授权".into()),
                     );
+                } else if let Some(pid) = app::pid() {
+                    if app::primary_window_for_app(&ax::El::app(pid)).is_none() {
+                        let since = *self.missing_window_since.get_or_insert_with(Instant::now);
+                        let can_reopen = self
+                            .last_window_reopen
+                            .map(|t| t.elapsed() >= WINDOW_REOPEN_BACKOFF)
+                            .unwrap_or(true);
+                        if since.elapsed() >= MISSING_WINDOW_GRACE && can_reopen {
+                            log::warn!(
+                                "watch observe: Gemini main window missing; reopening automatically"
+                            );
+                            self.last_window_reopen = Some(Instant::now());
+                            let _ = app::reopen_main_window();
+                            if self.should_hide() {
+                                self.park_and_hide_if_needed();
+                            }
+                        }
+                    }
                 }
                 return;
             }
@@ -720,8 +745,10 @@ impl Worker {
             Duration::from_secs(5)
         };
         if h == w.last_hash && w.last_emit.elapsed() < min_reemit {
+            self.unchanged_obs_ticks = self.unchanged_obs_ticks.saturating_add(1);
             return;
         }
+        self.unchanged_obs_ticks = 0;
         w.last_hash = h;
         w.last_emit = Instant::now();
         let turn_id = w.turn_id;
@@ -797,7 +824,12 @@ pub(super) fn prioritize_shutdown_and_reject_pending(cmds: &mut VecDeque<Cmd>) -
             Cmd::Shutdown { done, .. } => {
                 let _ = done.send(());
             }
-            Cmd::Unwatch { .. } | Cmd::ShowWindow(_) | Cmd::Restart => {}
+            Cmd::ShowWindow { reply, .. } => {
+                if let Some(tx) = reply {
+                    let _ = tx.send(());
+                }
+            }
+            Cmd::Unwatch { .. } | Cmd::Restart => {}
         }
     }
     Some(shutdown)

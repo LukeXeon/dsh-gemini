@@ -170,11 +170,178 @@ pub fn unwrap_dsh_markdown_envelope(raw: &str, finished: bool) -> String {
     unwrap_dsh_markdown_envelope_checked(raw, finished).0
 }
 
-/// Strips Gemini.app's leaked internal grounding citation markers (`span_0`, `span_1`, ...)
-/// from plain AX rich-text nodes while leaving legitimate code identifiers untouched.
-pub fn strip_gemini_ax_span_markers(text: &str, finished: bool) -> String {
-    if !text.contains("span_") {
+/// Matches a complete Gemini grounding Markdown link at `bytes[pos..]`:
+/// `[span_<1..5 digits>](start_span)` / `[span_<1..5 digits>](end_span)`
+/// (or orphaned `[](start_span)` / `[](end_span)`), returning its end byte offset.
+fn match_grounding_span_link(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'[') {
+        return None;
+    }
+    let mut j = pos + 1;
+    if bytes.get(j..j + 5) == Some(b"span_") {
+        j += 5;
+        let d_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() && j - d_start < 5 {
+            j += 1;
+        }
+        if j == d_start || (j < bytes.len() && bytes[j].is_ascii_digit()) {
+            return None;
+        }
+    }
+    if bytes.get(j) != Some(&b']') {
+        return None;
+    }
+    j += 1;
+    if bytes.get(j..j + 12) == Some(b"(start_span)") {
+        Some(j + 12)
+    } else if bytes.get(j..j + 10) == Some(b"(end_span)") {
+        Some(j + 10)
+    } else {
+        None
+    }
+}
+
+/// True when `tail` (starting with `[`) is an incomplete prefix of
+/// `[span_<digits>](start_span)` or `[span_<digits>](end_span)`.
+fn is_partial_grounding_span_link_tail(tail: &[u8]) -> bool {
+    if tail.len() < 2 || tail[0] != b'[' {
+        return false;
+    }
+    let rest = &tail[1..];
+    if rest.len() < 5 {
+        return b"span_".starts_with(rest);
+    }
+    if !rest.starts_with(b"span_") {
+        return false;
+    }
+    let mut j = 5;
+    let d_start = j;
+    while j < rest.len() && rest[j].is_ascii_digit() && j - d_start < 5 {
+        j += 1;
+    }
+    if j == rest.len() {
+        return true;
+    }
+    if j == d_start || rest[j] != b']' {
+        return false;
+    }
+    j += 1;
+    if j == rest.len() {
+        return true;
+    }
+    let after = &rest[j..];
+    b"(start_span)".starts_with(after) || b"(end_span)".starts_with(after)
+}
+
+/// Strips Gemini web-search grounding Markdown link markers (`[span_N](start_span)` /
+/// `[span_N](end_span)`) while preserving fenced code blocks and inline code spans.
+/// When `finished == false`, also suppresses an incomplete trailing marker fragment.
+pub fn strip_gemini_grounding_span_links(text: &str, finished: bool) -> String {
+    if !text.contains("span_") && !text.contains("_span)") && (finished || !text.contains('[')) {
         return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut inline_ticks: usize = 0;
+
+    while i < bytes.len() {
+        if line_start && inline_ticks == 0 {
+            let mut k = i;
+            let mut spaces = 0usize;
+            while k < bytes.len() && bytes[k] == b' ' && spaces < 3 {
+                k += 1;
+                spaces += 1;
+            }
+            if k < bytes.len() && (bytes[k] == b'`' || bytes[k] == b'~') {
+                let ch = bytes[k];
+                let mut end_run = k;
+                while end_run < bytes.len() && bytes[end_run] == ch {
+                    end_run += 1;
+                }
+                let run_len = end_run - k;
+                if run_len >= 3 {
+                    let mut nl = end_run;
+                    while nl < bytes.len() && bytes[nl] != b'\n' {
+                        nl += 1;
+                    }
+                    let rest = &text[end_run..nl];
+                    if let Some((f_ch, f_len)) = fence {
+                        if ch == f_ch && run_len >= f_len && rest.trim().is_empty() {
+                            fence = None;
+                        }
+                    } else if !(ch == b'`' && rest.contains('`')) {
+                        fence = Some((ch, run_len));
+                    }
+                    let next = if nl < bytes.len() { nl + 1 } else { nl };
+                    out.push_str(&text[i..next]);
+                    i = next;
+                    line_start = true;
+                    continue;
+                }
+            }
+        }
+
+        if fence.is_some() {
+            let mut nl = i;
+            while nl < bytes.len() && bytes[nl] != b'\n' {
+                nl += 1;
+            }
+            let next = if nl < bytes.len() { nl + 1 } else { nl };
+            out.push_str(&text[i..next]);
+            i = next;
+            line_start = true;
+            continue;
+        }
+
+        if bytes[i] == b'`' {
+            let mut end_run = i;
+            while end_run < bytes.len() && bytes[end_run] == b'`' {
+                end_run += 1;
+            }
+            let run_len = end_run - i;
+            if inline_ticks == 0 {
+                inline_ticks = run_len;
+            } else if run_len == inline_ticks {
+                inline_ticks = 0;
+            }
+            out.push_str(&text[i..end_run]);
+            i = end_run;
+            line_start = false;
+            continue;
+        }
+
+        if inline_ticks == 0 && bytes[i] == b'[' {
+            if let Some(end) = match_grounding_span_link(bytes, i) {
+                i = end;
+                continue;
+            }
+            if !finished && is_partial_grounding_span_link_tail(&bytes[i..]) {
+                break;
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        line_start = ch == '\n';
+        if ch == '\n' {
+            inline_ticks = 0;
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strips Gemini.app's leaked internal grounding citation markers (`[span_N](start_span)`,
+/// `[span_N](end_span)`, and bare AX `span_0`, `span_1`, ...) while leaving legitimate code
+/// identifiers untouched.
+pub fn strip_gemini_ax_span_markers(text: &str, finished: bool) -> String {
+    let pre = strip_gemini_grounding_span_links(text, finished);
+    let text = pre.as_str();
+    if !text.contains("span_") {
+        return pre;
     }
     let bytes = text.as_bytes();
     let mut spans: Vec<(usize, usize, u32)> = Vec::new();
@@ -458,6 +625,7 @@ fn parse_assistant(sel: &Selectors, kids: &[&Tree]) -> AssistantRow {
                 let part_finished = a.finished || idx + 1 < part_count;
                 let (mut text, had_envelope) =
                     unwrap_dsh_markdown_envelope_checked(&part, part_finished);
+                text = strip_gemini_grounding_span_links(&text, part_finished);
                 if had_envelope {
                     a.has_dsh_md_envelope = true;
                 } else if !is_code_widget {
