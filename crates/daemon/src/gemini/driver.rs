@@ -295,7 +295,7 @@ impl Driver {
             n.role == "AXRow"
                 || n.role == "AXOutline"
                 || n.role == "AXTable"
-                || n.id == ids::SHARED_SIDEBAR_LIST
+                || n.id == ids::SIDEBAR_LIST
         }))
     }
 
@@ -314,12 +314,12 @@ impl Driver {
         let mut budget = 1200;
         let shallow = w.tree(16, &mut budget, &|n| {
             n.role == "AXOutline"
-                || n.id == ids::SHARED_SIDEBAR_LIST
+                || n.id == ids::SIDEBAR_LIST
                 || n.role == "AXTable"
                 || n.role == "AXRow"
         });
         let outline = shallow
-            .find(&|n| n.role == "AXOutline" || n.id == ids::SHARED_SIDEBAR_LIST)?
+            .find(&|n| n.role == "AXOutline" || n.id == ids::SIDEBAR_LIST)?
             .el
             .clone();
         let mut full_budget = 6000;

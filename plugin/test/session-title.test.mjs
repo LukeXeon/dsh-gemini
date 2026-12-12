@@ -203,7 +203,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
     const titleChunksA = []
     const titleTaskA = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Carbon',
         sessionId: 'sess_sse',
         purpose: 'session-title',
@@ -215,7 +215,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
     await new Promise(r => setTimeout(r, 10))
     const mainTaskA = (async () => {
       for await (const _ of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Carbon',
         sessionId: 'sess_sse',
         messages: [{ role: 'user', content: '原始未改名标题' }],
@@ -235,7 +235,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
     await Promise.all([
       (async () => {
         for await (const ch of adapter.stream({
-          provider: 'gemini-desktop',
+          provider: 'deepgemini',
           model: 'Carbon',
           sessionId: 'sess_post',
           purpose: 'session-title',
@@ -246,7 +246,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       })(),
       (async () => {
         for await (const _ of adapter.stream({
-          provider: 'gemini-desktop',
+          provider: 'deepgemini',
           model: 'Carbon',
           sessionId: 'sess_post',
           messages: [{ role: 'user', content: '你好' }],
@@ -317,7 +317,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
     try {
       turnMode = 'late-backfill'
       for await (const _ of capturedAdapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Carbon',
         sessionId: 'sess_late',
         messages: [{ role: 'user', content: '长耗时任务' }],
@@ -331,7 +331,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
 
       // User-pinned title (`source.kind === 'user'`) must NEVER be overwritten!
       for await (const _ of capturedAdapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Carbon',
         sessionId: 'sess_pinned',
         messages: [{ role: 'user', content: '手动命名会话' }],
@@ -345,7 +345,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       // Subagent sessions without any human `user/message` (`source.kind === 'user'`) must NEVER
       // receive a provider `session/title` citing non-human seqs (causes V4 SessionFormatError).
       for await (const _ of capturedAdapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Carbon',
         sessionId: 'sess_subagent',
         messages: [{ role: 'user', content: '子代理委托任务' }],
@@ -362,7 +362,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
     // 3d. Unknown auxiliary purpose runs in an isolated ephemeral Gemini chat instead of failing
     const unknownAux = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_sse',
       purpose: 'unknown-purpose',
@@ -413,8 +413,8 @@ test('Late native title sync delegates to ctx.sessionTitle.refresh() when availa
       ['sess_other_provider', { title: '其他模型会话', source: { kind: 'fallback' } }],
     ])
     const routeBySession = new Map([
-      ['sess_svc', { provider: 'gemini-desktop', model: 'Carbon' }],
-      ['sess_user_pin', { provider: 'gemini-desktop', model: 'Carbon' }],
+      ['sess_svc', { provider: 'deepgemini', model: 'Carbon' }],
+      ['sess_user_pin', { provider: 'deepgemini', model: 'Carbon' }],
       ['sess_other_provider', { provider: 'deepseek', model: 'deepseek-chat' }],
     ])
     const makeSession = id => ({
@@ -439,7 +439,7 @@ test('Late native title sync delegates to ctx.sessionTitle.refresh() when availa
         // Simulate DSH's registered session-title provider calling `adapter.stream({ purpose: 'session-title' })`
         const chunks = []
         for await (const ch of capturedAdapter.stream({
-          provider: 'gemini-desktop',
+          provider: 'deepgemini',
           model: 'Carbon',
           sessionId: session.id,
           purpose: 'session-title',
@@ -490,7 +490,7 @@ test('Late native title sync delegates to ctx.sessionTitle.refresh() when availa
     try {
       for (const sid of ['sess_svc', 'sess_user_pin', 'sess_other_provider']) {
         for await (const _ of capturedAdapter.stream({
-          provider: 'gemini-desktop',
+          provider: 'deepgemini',
           model: 'Carbon',
           sessionId: sid,
           messages: [{ role: 'user', content: '测试' }],

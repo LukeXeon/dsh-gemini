@@ -109,7 +109,7 @@ test('First-turn error rollback + DSH native retry + leading user-approval notic
 
     const errChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_retry_1',
       messages: turn1Messages,
@@ -136,7 +136,7 @@ test('First-turn error rollback + DSH native retry + leading user-approval notic
     ]
     const retryChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_retry_1',
       messages: retryMessages,
@@ -188,7 +188,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
         card: null,
       })}\n\n`)
       setTimeout(() => {
-        void registry.dispatchMcpToolCall('sess_multi', 'read', { file_path: 'a.ts' }).then(async () => {
+        void registry.dispatchMcpToolCall('sess_multi', 'read', { file_path: 'a.ts' }, undefined, registry.getTurn('sess_multi').turnNonce).then(async () => {
           // Step 2 frame 1: unchanged pre-tool markdown + confirmation card (first press fails with 500)
           res.write(`data: ${JSON.stringify({
             type: 'observation',
@@ -236,7 +236,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
 
     let callId = ''
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_multi',
       tools: [{ name: 'read' }],
@@ -250,7 +250,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
 
     let step2Text = ''
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_multi',
       tools: [{ name: 'read' }],
@@ -385,7 +385,7 @@ test('Archive waits for in-flight stopTurn settlement, skips blacklisting when d
     // Start two concurrent turns (`sess_a` and `sess_b`)
     const turnA = (async () => {
       for await (const _ of registeredAdapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_a',
         messages: [{ role: 'user', content: 'session_a' }],
@@ -393,7 +393,7 @@ test('Archive waits for in-flight stopTurn settlement, skips blacklisting when d
     })()
     const turnB = (async () => {
       for await (const _ of registeredAdapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_b',
         messages: [{ role: 'user', content: 'session_b' }],
@@ -519,7 +519,7 @@ test('P1-3 & P1-4: dispatchMcpToolCall enforces isToolAllowedForTurn with sid, a
   const turnPromise = (async () => {
     const out = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_p13',
       signal: ac.signal,
@@ -537,7 +537,7 @@ test('P1-3 & P1-4: dispatchMcpToolCall enforces isToolAllowedForTurn with sid, a
     'bash',
     { command: 'ls' },
     undefined,
-    undefined,
+    turn.turnNonce,
     (_sid, name) => name === 'read',
   )
   assert.equal(denied.isError, true)
@@ -545,7 +545,7 @@ test('P1-3 & P1-4: dispatchMcpToolCall enforces isToolAllowedForTurn with sid, a
 
   // P1-4: client abort during async deliverToolResults must yield delivered === 0 (never resume zombie turn)
   const callAbort = new AbortController()
-  const callPromise = registry.dispatchMcpToolCall('sess_p13', 'read', { file_path: 'a.ts' }, callAbort.signal)
+  const callPromise = registry.dispatchMcpToolCall('sess_p13', 'read', { file_path: 'a.ts' }, callAbort.signal, registry.getTurn('sess_p13').turnNonce)
   const step1 = await turnPromise
   const tc = step1.find(c => c.type === 'block-end' && c.block.type === 'tool-call')?.block
   assert.ok(tc)
@@ -609,7 +609,7 @@ test('P1-5 & P2-6: Reused-session EMPTY_RESPONSE rolls back syncedCount for Retr
   }
 
   const t1 = await drain({
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Gemini 3.1 Pro',
     sessionId: 'sess_empty_retry',
     messages: [{ role: 'user', content: '第一轮问题', source: { kind: 'user', rpcId: 'r1' } }],
@@ -623,7 +623,7 @@ test('P1-5 & P2-6: Reused-session EMPTY_RESPONSE rolls back syncedCount for Retr
     { role: 'user', content: '第二轮需要保留的原始提示词', source: { kind: 'user', rpcId: 'r2' } },
   ]
   const t2 = await drain({
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Gemini 3.1 Pro',
     sessionId: 'sess_empty_retry',
     messages: t2Messages,
@@ -635,7 +635,7 @@ test('P1-5 & P2-6: Reused-session EMPTY_RESPONSE rolls back syncedCount for Retr
 
   // DSH Retry appends empty retry marker -> must reuse chat_reuse_1 and recover Turn 2 prompt!
   const t3 = await drain({
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Gemini 3.1 Pro',
     sessionId: 'sess_empty_retry',
     messages: [...t2Messages, { role: 'user', content: '', source: { kind: 'retry', rpcId: 'r2-retry' } }],
@@ -815,7 +815,7 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
 
     const msg1 = { role: 'user', content: '重构整个模块并跑全量构建', source: { kind: 'user', rpcId: 'rpc-a1' } }
     const step1Promise = drain({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_steer',
       system: largeBaseSystem,
@@ -867,7 +867,7 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
       {
         role: 'assistant',
         content: [editCallBlock],
-        source: { provider: 'gemini-desktop', model: 'Carbon', replayState: step1Chunks.at(-1).replayState },
+        source: { provider: 'deepgemini', model: 'Carbon', replayState: step1Chunks.at(-1).replayState },
       },
       {
         role: 'tool',
@@ -878,7 +878,7 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
       injectedNotice,
     ]
     const step2Promise = drain({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_steer',
       system: largeBaseSystem,
@@ -906,7 +906,7 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
       {
         role: 'assistant',
         content: [readCallBlock],
-        source: { provider: 'gemini-desktop', model: 'Carbon', replayState: step2Chunks.at(-1).replayState },
+        source: { provider: 'deepgemini', model: 'Carbon', replayState: step2Chunks.at(-1).replayState },
       },
       {
         role: 'tool',
@@ -918,7 +918,7 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
     ]
 
     const step3Promise = drain({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_steer',
       system: largeBaseSystem,
@@ -950,7 +950,7 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
       {
         role: 'assistant',
         content: [readPlanBlock],
-        source: { provider: 'gemini-desktop', model: 'Carbon', replayState: step3Chunks.at(-1).replayState },
+        source: { provider: 'deepgemini', model: 'Carbon', replayState: step3Chunks.at(-1).replayState },
       },
       {
         role: 'tool',
@@ -961,7 +961,7 @@ test('Mid-turn background notices piggyback on MCP tool results, while human ste
     ]
 
     const step4Chunks = await drain({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_steer',
       system: updatedSystem,

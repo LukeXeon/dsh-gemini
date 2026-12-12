@@ -14,7 +14,7 @@ flowchart TB
     A["模型适配器<br/>DeepGeminiAdapter"]
     B["工具桥<br/>McpBridgeServer"]
     H["DeepGemini.app<br/>菜单栏与原生守护进程"]
-    R["本地转接器<br/>Node.js · relay.mjs"]
+    R["本地转接器<br/>Rust · deepgemini-relay"]
     G["Gemini.app<br/>任务模式"]
     D <-->|模型请求与流式输出| A
     D <-->|tool-call 与 tool-result| B
@@ -36,13 +36,13 @@ flowchart TB
 | `deepgemini` 插件 | 在 DSH 进程里注册模型适配器和 MCP 服务。用会话、轮次和工具调用 ID 把两条路对齐。Web 客户端显示额度和连接状态。 |
 | DeepGemini.app | 通过 macOS 辅助功能（AX）选择模型、提交消息、观察回复和确认卡。通过 XPC 把变化送回插件。 |
 | Gemini.app | 在任务模式里决定下一步。需要本地工具时，通过原生关联应用启动转接器。 |
-| `relay.mjs` | 从当前用户的私有目录读取最新地址和凭据，把 Gemini 的标准输入输出请求转给本机 MCP 服务。工具由 DSH 执行。 |
+| [deepgemini-relay](crates/relay/src/main.rs) | Gemini 直接启动的 Rust 可执行文件。每次请求读取当前地址和凭据，通过本机 HTTP 转发标准输入输出中的 MCP 消息。 |
 
 例如你要求“修复加法函数并跑测试”，Gemini 可以先请求 `read`，读到文件内容后再请求 `edit` 和 `bash`。DSH 会分别记录这三次调用，Gemini 可以在同一个回答里完成这三步。
 
 ## 安装
 
-使用 macOS 14+、已登录且支持任务模式的 Gemini.app，以及带插件管理器的 DSH。当前组合包 `deepgemini@0.3.0` 声明 `engines.dsh = ^0.2.3-alpha.4`、Node.js `>=24.9.0`。Node.js 还需满足所用 DSH 版本的要求。
+使用 macOS 14+、已登录且支持任务模式的 Gemini.app，以及带插件管理器的 DSH。当前组合包 `deepgemini@0.4.0` 声明 `engines.dsh = ^0.2.3-alpha.4`、Node.js `>=24.9.0`。Node.js 还需满足所用 DSH 版本的要求。
 
 ### 通过 DSH 插件管理器安装
 
@@ -59,24 +59,23 @@ flowchart TB
 在插件管理器里输入本地 `.tgz` 的绝对路径，或从安装包所在目录运行以下命令。预编译包已包含原生组件，CPU 架构须与运行 DSH 的 Node.js 一致。
 
 ```bash
-dsh plugin --profile web add "file:$PWD/deepgemini-0.3.0.tgz"
+dsh plugin --profile web add "file:$PWD/deepgemini-0.4.0.tgz"
 ```
 
 首次启动 Web 服务用 `dsh web`。请保留本地安装包，方便 pnpm 重新安装依赖。需要自己生成安装包时，见[开发与验收](#开发与验收)。
 
-### 升级与迁移
+### 运行组件
 
-仓库根目录就是 DSH 组合包。[package.json](package.json) 声明插件入口和 Web 客户端，[cordis.patch.yml](cordis.patch.yml) 按包名插入插件。普通安装无需修改 DSH 源码、手写插件路径或配置固定端口。
+仓库根目录就是 DSH 组合包。[package.json](package.json) 声明服务端入口和 Web 客户端，[cordis.patch.yml](cordis.patch.yml) 按包名插入插件。安装后用 `dsh --profile web --dump-config` 检查只有一层 `deepgemini`。配置输出可能包含其他插件的凭据，请勿原样分享。
 
-- **更新插件**　等活动任务结束后，在插件管理器里安装目标 Git 提交或新的 `.tgz` 文件。插件检测到已有在线守护进程时会直接复用。如果这次也修改了守护进程或转接器，开发者可从同一版本的源码运行 `./scripts/restart-daemon.sh` 更新原生应用，DSH Web 保持运行。
-- **迁移旧版**　如果以前手动配置过 `@dsh-gemini/plugin`，先移除旧组合包和自己添加的 `plugin/dist/index.js` 绝对路径条目，保留其他配置。安装后用 `dsh --profile web --dump-config` 检查只有一层 `deepgemini`。配置输出可能含有其他插件的凭据，请勿原样分享。
+| 组件 | 标识或位置 |
+| --- | --- |
+| DSH 模型提供方 | 显示名 `DeepGemini`，路由 `deepgemini` |
+| 菜单栏应用 | `~/Applications/DeepGemini.app` |
+| LaunchAgent 与 XPC | `io.deepgemini.daemon` 和 `io.deepgemini.daemon.xpc` |
+| Gemini 本地连接器 | `DeepGemini`，启动命令只包含 Rust 转接器的绝对路径 |
 
-| 标识 | 新安装 | 从旧版升级 |
-| --- | --- | --- |
-| 模型显示名 / 路由 | DeepGemini / `gemini-desktop` | 沿用路由，已有会话仍可选用 |
-| Gemini 连接器 | `DeepGemini` | 可复用已登记的 `dsh` 或 `DshBridge` |
-| LaunchAgent | `io.deepgemini.daemon` | 仅有旧清单时沿用 `io.dsh.gemini-daemon` |
-| 会话与转接器目录 | `~/.deepgemini/` 和 `~/.cache/deepgemini/` | 新目录不存在时可分别复用 `~/.dsh-gemini/` 和 `~/.cache/dsh-gemini/` |
+Node.js 运行 DSH 插件。Gemini 的本地转接器独立运行，不需要 Node.js 或脚本解释器。守护进程从签名应用中原子发布转接器，安装包包含对应架构的可执行文件。
 
 ## 双循环
 
@@ -155,8 +154,8 @@ sequenceDiagram
     participant H as DeepGemini.app
     participant G as Gemini.app
     P->>H: 探测 XPC，按需安装或启动
-    P->>H: 登记地址、凭据和 Node.js 路径
-    H->>H: 发布转接器和 endpoint.json
+    P->>H: 登记回环地址和凭据
+    H->>H: 发布原生转接器和凭据
     alt 已有匹配记录
         H->>H: 核对后复用连接器
     else 需要新建或重新关联
@@ -170,7 +169,7 @@ sequenceDiagram
     P->>H: 就绪后提交一次
 ```
 
-**服务在线和连接器就绪是两个状态。** 首次启用、热加载或守护进程重启时，插件可能已经连上 XPC，Gemini 仍在核验本地应用。此时只轮询健康状态。连接器报错、等待超时或用户取消时，不发送这条消息。转接器也不会自动重发结果未知的工具调用。
+**服务在线和连接器就绪是两个状态。** 首次启用、热加载或守护进程重启时，插件可能已经连上 XPC，Gemini 仍在核验本地应用。此时只轮询健康状态。连接器报错、等待超时或用户取消时，不发送这条消息。转接器直连本机回环地址，不使用系统代理、不跟随重定向，也不会自动重发结果未知的工具调用。每个请求有独立的 HTTP 连接，取消该请求会关闭对应的连接。
 
 ### Gemini 弹出确认卡时
 
@@ -223,7 +222,7 @@ flowchart TB
 | 本地位置 | 保存什么 |
 | --- | --- |
 | `~/.deepgemini/` | 连接器标记 `connector-id`、会话绑定 `session_sync.json`、模型缓存和 Token 统计 |
-| `~/.cache/deepgemini/` | Node.js 链接、`relay.mjs` 和含凭据的 `endpoint.json`。目录权限 `0700`，凭据文件权限 `0600` |
+| `~/.cache/deepgemini/native/` | `deepgemini-relay` 和含凭据的 `endpoint.json`。目录和程序权限 `0700`，凭据文件权限 `0600` |
 | 系统临时目录下的 `deepgemini-compaction/` | 压缩前的 Markdown 记录，每个会话最多保留最近 5 份。跳过系统与开发者消息，长工具输出会截断，图片用占位符表示 |
 
 ## 排障
@@ -272,7 +271,7 @@ DG="$HOME/Applications/DeepGemini.app/Contents/MacOS/deepgemini-daemon"
 ```bash
 pnpm install --frozen-lockfile
 pnpm pack --pack-destination artifacts
-./scripts/test-package.sh artifacts/deepgemini-0.3.0.tgz
+./scripts/test-package.sh artifacts/deepgemini-0.4.0.tgz
 ```
 
 - **链接本地源码**　构建后运行 `dsh plugin --profile web add "link:$PWD"`。链接目标是含 `dsh.bundle` 的根目录。已经安装 Git 或压缩包版本时，修改本地源码不会自动更新那份安装。

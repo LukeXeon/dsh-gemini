@@ -37,7 +37,7 @@ function createMockDaemon(overrides = {}) {
 test('P0-1: providerRetryPolicy returns a complete DSH ResolvedNormalRetryPolicy', () => {
   const daemon = createMockDaemon()
   const adapter = new DeepGeminiAdapter(daemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
-  const policy = adapter.providerRetryPolicy('gemini-desktop')
+  const policy = adapter.providerRetryPolicy('deepgemini')
 
   assert.equal(policy.mode, 'normal')
   assert.equal(policy.maxRetries, 2)
@@ -87,7 +87,7 @@ test('P0-2 & P1-2: unknown purpose runs in an ephemeral isolated chat and auto-d
 
   const auxChunks = []
   for await (const ch of adapter.stream({
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Carbon',
     sessionId: 'sess_active',
     purpose: 'auto-review',
@@ -232,7 +232,7 @@ test('P0-3: MCP tools/list projects only active turn options.tools while a turn 
     const streamPromise = (async () => {
       const out = []
       for await (const ch of registeredAdapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Carbon',
         sessionId: 'sess_restricted',
         tools: [
@@ -279,7 +279,7 @@ test('P0-4: model catalog persists to disk and hydrates immediately on cold star
       undefined,
       { modelCatalogPath: catalogPath },
     )
-    const live = await adapter1.listModels('gemini-desktop')
+    const live = await adapter1.listModels('deepgemini')
     assert.deepEqual(live.map(m => m.id), ['Gemini 3 Pro', 'Gemini 3 Flash'])
 
     const offlineDaemon = createMockDaemon({
@@ -295,7 +295,7 @@ test('P0-4: model catalog persists to disk and hydrates immediately on cold star
       undefined,
       { modelCatalogPath: catalogPath },
     )
-    const cold = await adapter2.listModels('gemini-desktop')
+    const cold = await adapter2.listModels('deepgemini')
     assert.deepEqual(cold.map(m => m.id), ['Gemini 3 Pro', 'Gemini 3 Flash'])
 
     // Corrupted JSON degrades safely to ['default']
@@ -310,7 +310,7 @@ test('P0-4: model catalog persists to disk and hydrates immediately on cold star
       undefined,
       { modelCatalogPath: catalogPath },
     )
-    const fallback = await adapter3.listModels('gemini-desktop')
+    const fallback = await adapter3.listModels('deepgemini')
     assert.deepEqual(fallback.map(m => m.id), ['default'])
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -360,7 +360,7 @@ test('P0-5: mid-turn model switch disposes parked turn and dispatches next step 
 
   const step1 = []
   for await (const ch of adapter.stream({
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Model-A',
     sessionId: 'sess_switch',
     messages: [{ role: 'user', content: 'read a.txt' }],
@@ -372,7 +372,7 @@ test('P0-5: mid-turn model switch disposes parked turn and dispatches next step 
 
   const step2 = []
   for await (const ch of adapter.stream({
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Model-B',
     sessionId: 'sess_switch',
     messages: [
@@ -393,7 +393,7 @@ test('P0-5: mid-turn model switch disposes parked turn and dispatches next step 
 test('P1-1: imageRequestPricing computes 768px tile tokens consistently with tokenizer and handles offloaded images', () => {
   const daemon = createMockDaemon()
   const adapter = new DeepGeminiAdapter(daemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
-  const pricing = adapter.imageRequestPricing('gemini-desktop', 'Carbon')
+  const pricing = adapter.imageRequestPricing('deepgemini', 'Carbon')
   assert.ok(pricing)
 
   const prices = pricing.priceImages([
@@ -429,8 +429,8 @@ test('P1-4: syncNativeTitleToSession deduplicates repeated calls and does not ov
     },
   }
 
-  await syncNativeTitleToSession(session, titleService, 'Clean Native Title', 'deepgemini', 'gemini-desktop', 'Carbon', () => false)
-  await syncNativeTitleToSession(session, titleService, 'Clean Native Title', 'deepgemini', 'gemini-desktop', 'Carbon', () => false)
+  await syncNativeTitleToSession(session, titleService, 'Clean Native Title', 'deepgemini', 'deepgemini', 'Carbon', () => false)
+  await syncNativeTitleToSession(session, titleService, 'Clean Native Title', 'deepgemini', 'deepgemini', 'Carbon', () => false)
 
   assert.equal(refreshCount, 1)
   assert.equal(appended.length, 1)
@@ -446,7 +446,7 @@ test('P1-4: syncNativeTitleToSession deduplicates repeated calls and does not ov
     get: () => ({ title: 'Existing Provider Title', source: { kind: 'provider' } }),
     refresh: async () => undefined,
   }
-  await syncNativeTitleToSession(session2, titleService2, 'Different Native Title', 'deepgemini', 'gemini-desktop', 'Carbon', () => false)
+  await syncNativeTitleToSession(session2, titleService2, 'Different Native Title', 'deepgemini', 'deepgemini', 'Carbon', () => false)
   assert.equal(appended.length, 1)
 })
 
@@ -480,7 +480,7 @@ test('P2-3: idle watchdog times out a stalled stream, stops the daemon turn, and
   const chunks = []
   try {
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_stall',
       messages: [{ role: 'user', content: 'stall forever' }],

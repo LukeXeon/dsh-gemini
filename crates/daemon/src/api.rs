@@ -539,9 +539,8 @@ impl AppState {
         peer_id: Option<u64>,
         peer_pid: Option<i32>,
     ) -> Result<RegisterMcpResponse, String> {
-        let node = req.node_path.clone();
         self.apply_mcp_registration_with(req, peer_id, peer_pid, |name, url, token, desc| {
-            setup::ensure_registered(name, url, token, desc, &node).map_err(|e| e.to_string())
+            setup::ensure_registered(name, url, token, desc).map_err(|e| e.to_string())
         })
     }
 

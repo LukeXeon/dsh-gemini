@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use deepgemini_xpc::{installed_mach_service_name, XpcClient, XpcServer};
+use deepgemini_xpc::{XpcClient, XpcServer, DEFAULT_MACH_SERVICE_NAME};
 use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
 use serde_json::json;
 use tauri::image::Image;
@@ -40,7 +40,7 @@ fn xpc_service_name() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| installed_mach_service_name().to_string())
+        .unwrap_or_else(|| DEFAULT_MACH_SERVICE_NAME.to_string())
 }
 
 #[derive(Parser)]
@@ -355,9 +355,7 @@ fn main() {
         match VirtualDisplayOwner::create(mtm) {
             Ok(owner) => Some(owner),
             Err(e) => {
-                log::warn!(
-                    "virtual display unavailable ({e}); falling back to legacy window hiding"
-                );
+                log::warn!("virtual display unavailable ({e}); parking the window offscreen");
                 None
             }
         }

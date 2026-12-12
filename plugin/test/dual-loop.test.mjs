@@ -63,14 +63,14 @@ test('L0: pre-step compaction interrupts parked Gemini turn with non-error compa
 
   const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const step1 = drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Carbon',
     sessionId: 'sess_l0',
     messages: [{ role: 'user', content: 'run tool' }],
   })
 
   await new Promise(r => setTimeout(r, 25))
-  const mcpPromise = registry.dispatchMcpToolCall('sess_l0', 'read', { file_path: 'a.ts' })
+  const mcpPromise = registry.dispatchMcpToolCall('sess_l0', 'read', { file_path: 'a.ts' }, undefined, registry.getTurn('sess_l0').turnNonce)
   const step1Chunks = await step1
   assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
   assert.equal(registry.getTurn('sess_l0')?.isParked, true)
@@ -79,7 +79,7 @@ test('L0: pre-step compaction interrupts parked Gemini turn with non-error compa
   // it must interrupt the parked turn cleanly (non-error compaction cancel) and compact in-thread on chat_l0.
   const startedAt = Date.now()
   const compactChunks = await drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Carbon',
     sessionId: 'sess_l0',
     purpose: 'compaction',
@@ -118,7 +118,7 @@ test('L1: daemon stream ending without done emits TRANSPORT error; teardown duri
     })
     const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
     const chunks = await drain(adapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_l1a',
       messages: [{ role: 'user', content: 'hello' }],
@@ -141,7 +141,7 @@ test('L1: daemon stream ending without done emits TRANSPORT error; teardown duri
     })
     const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
     const streamPromise = drain(adapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_l1b',
       messages: [{ role: 'user', content: 'wait forever' }],
@@ -187,7 +187,7 @@ test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn whil
 
   // Turn 1 parks on a tool call.
   const step1 = drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Carbon',
     sessionId: 'sess_l2',
     messages: [{ role: 'user', content: 'step 1' }],
@@ -203,7 +203,7 @@ test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn whil
 
   // Mid-turn model switch disposes Turn 1 and opens Turn 2 with a new turnNonce.
   const step2 = drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Pro',
     sessionId: 'sess_l2',
     messages: [
@@ -267,13 +267,13 @@ test('L3: mid-turn human steer interrupts parked Gemini turn and delivers steer 
   const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const msg1 = { role: 'user', content: 'Do plan A' }
   const step1 = drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Carbon',
     sessionId: 'sess_l3',
     messages: [msg1],
   })
   await new Promise(r => setTimeout(r, 25))
-  const call1Promise = registry.dispatchMcpToolCall('sess_l3', 'read', { file_path: 'a.ts' })
+  const call1Promise = registry.dispatchMcpToolCall('sess_l3', 'read', { file_path: 'a.ts' }, undefined, registry.getTurn('sess_l3').turnNonce)
   const step1Chunks = await step1
   const toolBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
 
@@ -286,7 +286,7 @@ test('L3: mid-turn human steer interrupts parked Gemini turn and delivers steer 
     steerMsg,
   ]
   const step2Chunks = await drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Carbon',
     sessionId: 'sess_l3',
     messages: step2Messages,
@@ -335,13 +335,13 @@ test('L3b: mid-turn context injection (user-approval + runtime-context) interrup
   const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const msg1 = { role: 'user', content: 'Run full test suite', source: { kind: 'user', rpcId: 'rpc-1' } }
   const step1 = drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Carbon',
     sessionId: 'sess_l3b',
     messages: [msg1],
   })
   await new Promise(r => setTimeout(r, 25))
-  const call1Promise = registry.dispatchMcpToolCall('sess_l3b', 'job_output', { job_id: 'bash-1', wait: false })
+  const call1Promise = registry.dispatchMcpToolCall('sess_l3b', 'job_output', { job_id: 'bash-1', wait: false }, undefined, registry.getTurn('sess_l3b').turnNonce)
   const step1Chunks = await step1
   const toolBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
 
@@ -362,7 +362,7 @@ test('L3b: mid-turn context injection (user-approval + runtime-context) interrup
     },
   ]
   const step2Chunks = await drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Carbon',
     sessionId: 'sess_l3b',
     messages: step2Messages,
@@ -446,7 +446,7 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
 
     // Start a turn that parks on an MCP call.
     const step1 = drain(registeredAdapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_l5',
       tools: [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }],
@@ -485,7 +485,7 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
 
     // Emit `model/selection` event -> parked turn must be aborted immediately (before pre-step compaction!).
     for (const fn of listeners.get('session/event') ?? []) {
-      fn({ id: 'sess_l5' }, { type: 'model/selection', data: { provider: 'gemini-desktop', model: 'Pro' } })
+      fn({ id: 'sess_l5' }, { type: 'model/selection', data: { provider: 'deepgemini', model: 'Pro' } })
     }
     const abortedCall = await goodCallPromise
     assert.equal(abortedCall.result.isError, true)
@@ -493,7 +493,7 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
 
     // Also test `turn/end` reclaiming an orphaned parked turn (L4).
     const step2 = drain(registeredAdapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Pro',
       sessionId: 'sess_l4_end',
       messages: [{ role: 'user', content: 'start 2' }],
@@ -533,13 +533,13 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
     })
     const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
     const p = drain(adapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_reap',
       messages: [{ role: 'user', content: 'park me' }],
     })
     await new Promise(r => setTimeout(r, 25))
-    const callP = registry.dispatchMcpToolCall('sess_reap', 'read', {})
+    const callP = registry.dispatchMcpToolCall('sess_reap', 'read', {}, undefined, registry.getTurn('sess_reap').turnNonce)
     await p
     const turn = registry.getTurn('sess_reap')
     assert.ok(turn?.isParked && turn.parkedSince !== null)
@@ -617,7 +617,7 @@ test('L9: compaction idle watchdog times out stalled stream with TIMEOUT and sto
   let chunks
   try {
     chunks = await drain(adapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Carbon',
       sessionId: 'sess_l9',
       purpose: 'compaction',
@@ -675,13 +675,13 @@ test('L10: context-injection stops Gemini BEFORE settling parked MCP tool calls 
 
   const msg1 = { role: 'user', content: '分析 AsyncReply 并给出重构方案', source: { kind: 'user', rpcId: 'rpc-l10' } }
   const step1Promise = drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Neon',
     sessionId: 'sess_l10',
     messages: [msg1],
   })
   await new Promise(r => setTimeout(r, 25))
-  const mcpPromise = registry.dispatchMcpToolCall('sess_l10', 'read', { file_path: 'runtime/core/ExecSessionRef.kt' })
+  const mcpPromise = registry.dispatchMcpToolCall('sess_l10', 'read', { file_path: 'runtime/core/ExecSessionRef.kt' }, undefined, registry.getTurn('sess_l10').turnNonce)
     .then((res) => {
       events.push('mcp:resolved')
       return res
@@ -700,7 +700,7 @@ test('L10: context-injection stops Gemini BEFORE settling parked MCP tool calls 
     },
   ]
   const step2Chunks = await drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Neon',
     sessionId: 'sess_l10',
     messages: step2Messages,
@@ -748,13 +748,13 @@ test('subdir Additional instructions from: reminder defers to next user turn ins
   const msg1 = { role: 'user', content: 'read runtime/core/ExecSessionRef.kt' }
 
   const step1Promise = drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Neon',
     sessionId: 'sess_subdir',
     messages: [msg1],
   })
   await new Promise(r => setTimeout(r, 25))
-  const mcpPromise = registry.dispatchMcpToolCall('sess_subdir', 'read', { file_path: 'runtime/core/ExecSessionRef.kt' })
+  const mcpPromise = registry.dispatchMcpToolCall('sess_subdir', 'read', { file_path: 'runtime/core/ExecSessionRef.kt' }, undefined, registry.getTurn('sess_subdir').turnNonce)
   const step1Chunks = await step1Promise
   const toolBlock = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
 
@@ -766,7 +766,7 @@ test('subdir Additional instructions from: reminder defers to next user turn ins
     { role: 'user', content: subdirReminder, source: { kind: 'agent-instructions' } },
   ]
   const step2Chunks = await drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Neon',
     sessionId: 'sess_subdir',
     messages: step2Messages,
@@ -788,7 +788,7 @@ test('subdir Additional instructions from: reminder defers to next user turn ins
     { role: 'user', content: 'now summarize it' },
   ]
   await drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Neon',
     sessionId: 'sess_subdir',
     messages: step3Messages,
@@ -818,7 +818,7 @@ test('TurnBridgeRegistry rejects prior normally-settled _dsh_turn nonce once act
   const registry = new TurnBridgeRegistry()
   const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const step1 = await drain(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Neon',
     sessionId: 'sess_nonce',
     messages: [{ role: 'user', content: 'turn 1' }],
@@ -862,6 +862,8 @@ test('TurnBridgeRegistry rejects prior normally-settled _dsh_turn nonce once act
   turn3.deliveredToGemini = true
   registry.registerTurn('sess_nonce', turn3)
 
+  assert.equal(registry.dispatchMcpToolCall(undefined, 'read', {}, undefined, 'bbbb2222'), undefined)
+  assert.equal(registry.dispatchMcpToolCall('sess_nonce', 'read', {}), undefined)
   const stale = await registry.dispatchMcpToolCall('sess_nonce', 'read', { path: 'a.ts' }, undefined, 'aaaa1111')
   assert.equal(stale.isError, true)
   assert.equal(turn3.drainQueuedToolCalls().length, 0)

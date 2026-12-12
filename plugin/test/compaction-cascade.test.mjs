@@ -46,7 +46,7 @@ test('FreeAuxClient: Tier 1 host free provider succeeds and strips <think> block
   const calls = []
   const hostLlm = {
     registerAdapter: () => () => {},
-    listProviders: () => [{ id: 'gemini-desktop', name: 'Gemini' }, { id: 'our-free-model', name: 'Free' }],
+    listProviders: () => [{ id: 'deepgemini', name: 'Gemini' }, { id: 'our-free-model', name: 'Free' }],
     listModels: async () => [{ provider: 'our-free-model', id: 'deepseek-v4.1-flash-free', name: 'DS' }],
     async *stream(opts) {
       calls.push(opts)
@@ -57,8 +57,8 @@ test('FreeAuxClient: Tier 1 host free provider succeeds and strips <think> block
 
   const client = new FreeAuxClient({ hostLlm, endpoints: [] })
   const out = await client.completeCompaction({
-    provider: 'gemini-desktop',
-    model: 'gemini-desktop',
+    provider: 'deepgemini',
+    model: 'deepgemini',
     purpose: 'compaction',
     messages: [{ role: 'user', content: 'Please fix the compaction deadlock without adding config.' }],
   })
@@ -109,8 +109,8 @@ test('FreeAuxClient: cascades across failing HTTP endpoints, promotes healthy on
     })
 
     const res1 = await client.completeCompaction({
-      provider: 'gemini-desktop',
-      model: 'gemini-desktop',
+      provider: 'deepgemini',
+      model: 'deepgemini',
       purpose: 'compaction',
       messages: [{ role: 'user', content: 'Summarize session state' }],
     })
@@ -121,8 +121,8 @@ test('FreeAuxClient: cascades across failing HTTP endpoints, promotes healthy on
     // Second call should hit promoted healthy endpoint immediately.
     hits.length = 0
     const res2 = await client.completeCompaction({
-      provider: 'gemini-desktop',
-      model: 'gemini-desktop',
+      provider: 'deepgemini',
+      model: 'deepgemini',
       purpose: 'compaction',
       messages: [{ role: 'user', content: 'Summarize again' }],
     })
@@ -154,8 +154,8 @@ test('FreeAuxClient: OpenCode runner lane works and falls through on error', asy
   })
 
   const out = await client.completeCompaction({
-    provider: 'gemini-desktop',
-    model: 'gemini-desktop',
+    provider: 'deepgemini',
+    model: 'deepgemini',
     purpose: 'compaction',
     sessionId: 'sess-oc-1',
     messages: [{ role: 'user', content: 'Compact this coding session.' }],
@@ -204,8 +204,8 @@ test('DeepGeminiAdapter busy compaction: uses FreeAuxClient first, falls back to
     )
 
     const chunks1 = await collectStream(adapterWithFree.stream({
-      provider: 'gemini-desktop',
-      model: 'gemini-desktop',
+      provider: 'deepgemini',
+      model: 'deepgemini',
       purpose: 'compaction',
       sessionId: 'unbound-session-1',
       messages: [
@@ -234,8 +234,8 @@ test('DeepGeminiAdapter busy compaction: uses FreeAuxClient first, falls back to
     )
 
     const chunks2 = await collectStream(adapterWithBrokenFree.stream({
-      provider: 'gemini-desktop',
-      model: 'gemini-desktop',
+      provider: 'deepgemini',
+      model: 'deepgemini',
       purpose: 'compaction',
       sessionId: 'unbound-session-2',
       messages: [
@@ -478,8 +478,8 @@ test('runCompactionStream: emits block-end and finishError when stream errors or
   const tracker1 = new TokenUsageTracker()
   const chunksErr = await collectStream(runCompactionStream(
     {
-      provider: 'gemini-desktop',
-      model: 'gemini-desktop',
+      provider: 'deepgemini',
+      model: 'deepgemini',
       purpose: 'compaction',
       sessionId: 'sess-compact-err',
       messages: boundMessages,
@@ -518,8 +518,8 @@ test('runCompactionStream: emits block-end and finishError when stream errors or
   // Case 2: Stream ends cleanly without 'done' event after emitting partial text -> must return finishError
   const chunksTrunc = await collectStream(runCompactionStream(
     {
-      provider: 'gemini-desktop',
-      model: 'gemini-desktop',
+      provider: 'deepgemini',
+      model: 'deepgemini',
       purpose: 'compaction',
       sessionId: 'sess-compact-trunc',
       messages: boundMessages,
@@ -546,8 +546,8 @@ test('runCompactionStream: emits block-end and finishError when stream errors or
   // Case 3: Error BEFORE any text block opened -> falls back to deterministic local compactor with finish stop
   const chunksFallback = await collectStream(runCompactionStream(
     {
-      provider: 'gemini-desktop',
-      model: 'gemini-desktop',
+      provider: 'deepgemini',
+      model: 'deepgemini',
       purpose: 'compaction',
       sessionId: 'sess-compact-fallback',
       messages: boundMessages,
@@ -576,8 +576,8 @@ test('runCompactionStream: emits block-end and finishError when stream errors or
   const trackerOk = new TokenUsageTracker()
   const chunksOk = await collectStream(runCompactionStream(
     {
-      provider: 'gemini-desktop',
-      model: 'gemini-desktop',
+      provider: 'deepgemini',
+      model: 'deepgemini',
       purpose: 'compaction',
       sessionId: 'sess-compact-ok',
       messages: boundMessages,

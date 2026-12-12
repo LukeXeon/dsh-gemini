@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use deepgemini_xpc::{installed_mach_service_name, XpcClient, XpcError, XpcStream};
+use deepgemini_xpc::{XpcClient, XpcError, XpcStream, DEFAULT_MACH_SERVICE_NAME};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::sync::{watch, Mutex};
@@ -48,7 +48,7 @@ fn classify_xpc_retry(method: &str, err: &XpcError) -> RetryAction {
 
 #[napi]
 pub fn default_xpc_service_name() -> String {
-    installed_mach_service_name().to_string()
+    DEFAULT_MACH_SERVICE_NAME.to_string()
 }
 
 /// Runs the Rust-native local compaction engine (`jieba-rs` + 3-way fused graph + Louvain +
@@ -217,7 +217,7 @@ impl NativeXpcClient {
         let name = service_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| installed_mach_service_name().to_string());
+            .unwrap_or_else(|| DEFAULT_MACH_SERVICE_NAME.to_string());
         let client = XpcClient::connect_mach_service(&name).map_err(to_napi_err)?;
         Ok(Self {
             service_name: name,

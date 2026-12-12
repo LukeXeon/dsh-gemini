@@ -291,7 +291,6 @@ export class DaemonClient {
     serverUrl: string
     token: string
     description: string
-    nodePath: string
   }): Promise<{ changed: boolean; restarted: boolean }> {
     return await this.callJson<{ changed: boolean; restarted: boolean }>('mcp_register', params, undefined, 15_000)
   }

@@ -529,7 +529,9 @@ impl Worker {
     /// short grace, ask Gemini to reopen one and park it like any other new window.
     /// Returns true once a main window is back.
     pub(super) fn reopen_missing_main_window(&mut self) -> bool {
-        if self.d.main_window().is_some() {
+        // A missing AX window before the user grants access is not evidence
+        // that Gemini closed its window. Never bring it forward in this state.
+        if !self.status.ax_trusted || !ax::is_trusted() || self.d.main_window().is_some() {
             self.missing_window_since = None;
             return false;
         }

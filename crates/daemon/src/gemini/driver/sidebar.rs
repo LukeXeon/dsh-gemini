@@ -15,12 +15,7 @@ impl Driver {
     }
 
     pub(super) fn find_sidebar_row_button<'a>(tree: &'a Tree, chat_id: &str) -> Option<&'a Tree> {
-        let legacy_id = format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id);
-        if let Some(b) = tree.by_id(&legacy_id) {
-            return Some(b);
-        }
-        let shared_id = format!("{}{}", ids::SHARED_SIDEBAR_ROW_PREFIX, chat_id);
-        tree.by_id(&shared_id)
+        tree.by_id(&format!("{}{}", ids::SIDEBAR_ROW_PREFIX, chat_id))
     }
 
     /// Best-effort dismissal of any lingering context `AXMenu`, floating SwiftUI popup menu window,
@@ -181,8 +176,7 @@ impl Driver {
         };
 
         let filter_btn = full.find(&|n| {
-            let is_filter_id = n.id == ids::SIDEBAR_TASK_FILTER_MENU
-                || n.id.starts_with(ids::SHARED_SIDEBAR_FILTER_PREFIX);
+            let is_filter_id = n.id == ids::SIDEBAR_TASK_FILTER_MENU;
             if let Some(caps) = sel.sidebar_task_filter_pattern.captures(&n.desc) {
                 let cur = caps[1]
                     .trim()
@@ -916,10 +910,10 @@ mod tests {
             Some("new_ip")
         );
 
-        // Unselected new entry matching `<dsh-turn ` or prompt prefix matches (legacy `[DSH ` does not).
+        // Unselected new entry matching `<dsh-turn ` or prompt prefix matches.
         let entries_dsh = vec![
             mk("old_1", "Previous", None, true),
-            mk("legacy_dsh", "[DSH sid=0] old", None, false),
+            mk("other", "Unrelated conversation", None, false),
             mk(
                 "new_dsh",
                 "<dsh-turn sid=\"1\" turn=\"a\" mcp=\"dsh\" /> hi",

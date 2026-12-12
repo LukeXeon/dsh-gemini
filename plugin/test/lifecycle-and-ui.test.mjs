@@ -36,8 +36,8 @@ test('apply() registers adapter without slash commands, starts MCP bridge, and c
   }
 
   apply(mockCtx, { autoRegisterMcp: false, autoStartDaemon: false })
-  assert.deepEqual(registered.providers, ['gemini-desktop'])
-  assert.equal(registered.adapter.providerInfo('gemini-desktop').name, 'DeepGemini')
+  assert.deepEqual(registered.providers, ['deepgemini'])
+  assert.equal(registered.adapter.providerInfo('deepgemini').name, 'DeepGemini')
   assert.equal(registeredCmd, null)
   for (const c of cleanups) c()
   assert.equal(disposedAdapter, true)
@@ -172,7 +172,7 @@ test('Session lifecycle events stop running chats, clean archived Gemini chats (
     // 1. Start a live turn, then fire workspace/session-stop -> aborts stream, stops Gemini chat, and blocks late MCP calls
     const liveTurn = (async () => {
       for await (const _ of registeredAdapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_live_stop',
         messages: [{ role: 'user', content: 'long task' }],
@@ -276,7 +276,7 @@ test('WebServer /deepgemini/status route and client.js composer dock slot integr
     logger: { info() {}, warn() {}, error() {}, debug() {} },
     llm: { registerAdapter: () => () => {} },
     agents: { get: () => undefined },
-    agentDefaultModel: { currentSelection: () => ({ provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' }) },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'deepgemini', model: 'Gemini 3.1 Pro' }) },
     webServer: {
       register(route) {
         if (route.path === '/deepgemini/status') registeredRoute = route
@@ -334,8 +334,8 @@ test('WebServer /deepgemini/status route and client.js composer dock slot integr
     assert.equal(statusCode, 200)
     assert.ok(statusNegotiatedToken && !bodyStr.includes(statusNegotiatedToken), 'Status route must never leak MCP bearer token')
     const statusJson = JSON.parse(bodyStr)
-    assert.equal(statusJson.provider, 'gemini-desktop')
-    assert.equal(statusJson.defaultProvider, 'gemini-desktop')
+    assert.equal(statusJson.provider, 'deepgemini')
+    assert.equal(statusJson.defaultProvider, 'deepgemini')
     assert.equal(statusJson.phase, 'ready')
     assert.equal(statusJson.quotaPools.length, 2)
     assert.equal(statusJson.quotaPools[0].percentRemaining, 82)
@@ -527,7 +527,7 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
       const tree = registeredComp({
         useProjection(key) {
           currentHooks.push(`useProjection:${key}`)
-          return { next: { provider: 'gemini-desktop' } }
+          return { next: { provider: 'deepgemini' } }
         },
         useDocumentPortal() {
           currentHooks.push('useDocumentPortal')
@@ -543,8 +543,8 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
 
     // Render 2: after `/deepgemini/status` resolves (`status !== null` -> renders pill)
     stateValues[0] = {
-      provider: 'gemini-desktop',
-      defaultProvider: 'gemini-desktop',
+      provider: 'deepgemini',
+      defaultProvider: 'deepgemini',
       online: true,
       phase: 'ready',
       mcpConnected: true,
@@ -562,8 +562,8 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
 
     // Render 3: open popover and verify native DSH styling, CSS anchor positioning, expand button, and clean copy
     stateValues[0] = {
-      provider: 'gemini-desktop',
-      defaultProvider: 'gemini-desktop',
+      provider: 'deepgemini',
+      defaultProvider: 'deepgemini',
       online: true,
       phase: 'ready',
       accountTier: 'Ultra',

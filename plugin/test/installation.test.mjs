@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { dataDir, defaultConnectorName, launchAgentLabel } from '../dist/installation.js'
+import { DATA_DIR, LAUNCH_AGENT_LABEL } from '../dist/installation.js'
 import { installPackagedDaemon } from '../dist/daemon-launcher.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 
@@ -96,41 +96,17 @@ esac`)
   assert.throws(run, /Could not register/)
 })
 
-test('Fresh and upgraded profiles agree on XPC identity across shell, TypeScript and the native binding', t => {
+test('Native XPC, shell and plugin target one DeepGemini identity', t => {
   const home = tempHome(t)
-  const agents = join(home, 'Library', 'LaunchAgents')
-  mkdirSync(agents, { recursive: true })
   const script = fileURLToPath(new URL('../../scripts/identity.sh', import.meta.url))
   const native = fileURLToPath(new URL('../native/deepgemini-xpc.node', import.meta.url))
-  function check(label) {
-    assert.equal(launchAgentLabel(home), label)
-    const env = { ...process.env, HOME: home }
-    const shell = execFileSync('/bin/bash', ['-c', 'source "$1" && printf %s "$LABEL"', '_', script], { env })
-    assert.equal(shell.toString(), label)
-    const binding = execFileSync(process.execPath, ['-e', 'process.stdout.write(require(process.argv[1]).defaultXpcServiceName())', native], { env })
-    assert.equal(binding.toString(), label + '.xpc')
-  }
-  check('io.deepgemini.daemon')
-  writeFileSync(join(agents, 'io.dsh.gemini-daemon.plist'), '')
-  check('io.dsh.gemini-daemon')
-  writeFileSync(join(agents, 'io.deepgemini.daemon.plist'), '')
-  check('io.deepgemini.daemon')
-})
-
-test('An upgrade keeps the enrollment and previous data together, without guessing an unrelated connector name', t => {
-  const home = tempHome(t)
-  const legacy = join(home, '.dsh-gemini')
-  const current = join(home, '.deepgemini')
-  assert.equal(dataDir(home), current)
-  assert.equal(defaultConnectorName(home), 'DeepGemini')
-  mkdirSync(legacy)
-  writeFileSync(join(legacy, 'connector-id'), 'dsh-abc123\n')
-  assert.equal(dataDir(home), legacy)
-  assert.equal(defaultConnectorName(home), 'dsh')
-  mkdirSync(current)
-  assert.equal(dataDir(home), current)
-  writeFileSync(join(current, 'connector-id'), 'other-123456')
-  assert.equal(defaultConnectorName(home), 'DeepGemini')
+  const env = { ...process.env, HOME: home }
+  assert.equal(LAUNCH_AGENT_LABEL, 'io.deepgemini.daemon')
+  assert.ok(DATA_DIR.endsWith('/.deepgemini'))
+  const shell = execFileSync('/bin/bash', ['-c', 'source "$1" && printf %s "$LABEL"', '_', script], { env })
+  assert.equal(shell.toString(), LAUNCH_AGENT_LABEL)
+  const binding = execFileSync(process.execPath, ['-e', 'process.stdout.write(require(process.argv[1]).defaultXpcServiceName())', native], { env })
+  assert.equal(binding.toString(), LAUNCH_AGENT_LABEL + '.xpc')
 })
 
 test('The package patch resolves by name, and UI and native payloads ship with the same version', () => {
@@ -143,7 +119,7 @@ test('The package patch resolves by name, and UI and native payloads ship with t
   assert.equal(pkg.version, JSON.parse(read('crates/daemon/web/package.json')).version)
   assert.ok(read('scripts/build-app.sh').includes('<string>' + pkg.version + '</string>'))
   assert.ok(read('Cargo.toml').includes('version = "' + pkg.version + '"'))
-  for (const file of ['scripts/identity.sh', 'scripts/build-app.sh', 'plugin/native/deepgemini-xpc.node', 'plugin/native/deepgemini-daemon']) {
+  for (const file of ['scripts/identity.sh', 'scripts/build-app.sh', 'plugin/native/deepgemini-relay', 'plugin/native/deepgemini-xpc.node', 'plugin/native/deepgemini-daemon']) {
     assert.ok(pkg.files.includes(file), file)
   }
 })

@@ -1,5 +1,4 @@
-//! Gemini stores the local app and its advertised tools separately from the
-//! legacy JSON config. Only Gemini's own UI creates or enables a connector.
+//! Only Gemini's own UI creates or enables a local connector.
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -14,7 +13,7 @@ use tempfile::NamedTempFile;
 use crate::types::{home_dir, McpConfigHealth};
 
 pub const DEFAULT_SERVER_NAME: &str = "DeepGemini";
-const RELAY: &[u8] = include_bytes!("../../../../plugin/relay.mjs");
+const RELAY: &str = "deepgemini-relay";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Connector {
@@ -34,25 +33,42 @@ struct Registration {
 static CURRENT: Mutex<Option<Registration>> = Mutex::new(None);
 
 fn relay_dir() -> PathBuf {
-    // The registered command is part of Gemini's connector identity.
-    // Keep the existing relay location and its grants across the rename.
-    let cache = home_dir().join(".cache");
-    let legacy = cache.join("dsh-gemini");
-    if legacy.join("relay.mjs").is_file() && !cache.join("deepgemini").exists() {
-        legacy
-    } else {
-        cache.join("deepgemini")
-    }
+    home_dir().join(".cache/deepgemini/native")
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let mut file = NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(bytes)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Publish the signed helper to a stable, space-free path independent of the
+/// app install directory. Never truncate an executable in use by Gemini.
+fn publish_relay(dir: &Path, source: &Path) -> Result<String> {
+    let binary = dir.join(RELAY);
+    let command = binary.to_str().context("无效的 MCP 路径")?;
+    ensure!(
+        command
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-".contains(c)),
+        "Gemini MCP 命令路径包含不支持的字符"
+    );
+    let bytes = fs::read(source).context("DeepGemini 缺少 Rust 转接器，请重新安装应用")?;
+    ensure!(!bytes.is_empty(), "Rust 转接器为空");
+    let same = binary.symlink_metadata().is_ok_and(|m| {
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o7777 == 0o700
+            && m.len() == bytes.len() as u64
+    }) && fs::read(&binary).as_deref().ok() == Some(bytes.as_slice());
+    if !same {
+        atomic_write(&binary, &bytes, 0o700)?;
+    }
+    Ok(command.to_owned())
 }
 
 fn validate(name: &str, url: &str, token: &str) -> Result<()> {
@@ -65,6 +81,7 @@ fn validate(name: &str, url: &str, token: &str) -> Result<()> {
     ensure!(
         url.strip_prefix("http://127.0.0.1:")
             .and_then(|s| s.strip_suffix("/mcp"))
+            .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|s| s.parse::<u16>().ok())
             .is_some_and(|p| p > 0),
         "MCP 只允许本地回环地址"
@@ -76,13 +93,7 @@ fn validate(name: &str, url: &str, token: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn ensure_registered(
-    name: &str,
-    url: &str,
-    token: &str,
-    desc: &str,
-    node: &str,
-) -> Result<bool> {
+pub fn ensure_registered(name: &str, url: &str, token: &str, desc: &str) -> Result<bool> {
     validate(name, url, token)?;
     let dir = relay_dir();
     fs::DirBuilder::new()
@@ -94,35 +105,11 @@ pub fn ensure_registered(
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
         "MCP 目录须为当前用户私有"
     );
-    let script = dir.join("relay.mjs");
-    let runtime = Path::new(node).canonicalize().context("找不到 Node.js")?;
-    ensure!(
-        runtime.file_name().is_some_and(|n| n == "node") && runtime.is_file(),
-        "无效的 Node.js 路径"
-    );
-    // Keep the command stable across nvm/Homebrew upgrades and port rotation.
-    let node_link = dir.join("node");
-    let command = format!("{} {}", node_link.display(), script.display());
-    ensure!(
-        [&node_link, &script].iter().all(|p| p
-            .to_string_lossy()
-            .chars()
-            .all(|c| c.is_alphanumeric() || "/._-".contains(c))),
-        "Gemini MCP 命令路径包含不支持的字符"
-    );
-    if node_link.read_link().ok().as_ref() != Some(&runtime) {
-        let staging = tempfile::tempdir_in(&dir)?;
-        let src = staging.path().join("node");
-        std::os::unix::fs::symlink(&runtime, &src)?;
-        fs::rename(src, &node_link)?;
-    }
+    let command = publish_relay(&dir, &std::env::current_exe()?.with_file_name(RELAY))?;
     let endpoint = serde_json::to_vec(&json!({"serverUrl":url,"token":token}))?;
     let config = dir.join("endpoint.json");
     let changed = fs::read(&config).ok().as_ref() != Some(&endpoint);
-    if fs::read(&script).as_deref().ok() != Some(RELAY) {
-        atomic_write(&script, RELAY)?;
-    }
-    atomic_write(&config, &endpoint)?;
+    atomic_write(&config, &endpoint, 0o600)?;
     *CURRENT.lock() = Some(Registration {
         connector: Connector {
             name: name.into(),
@@ -172,7 +159,7 @@ pub fn inspect_registration(default: &str) -> McpConfigHealth {
     let state = CURRENT.lock();
     let reg = state.as_ref();
     McpConfigHealth {
-        config_path: relay_dir().join("relay.mjs").display().to_string(),
+        config_path: relay_dir().join(RELAY).display().to_string(),
         server_name: reg.map_or(default, |s| s.connector.name.as_str()).into(),
         registered: reg.is_some_and(|s| s.server_id.is_some()),
         configured_url: reg.map(|s| s.connector.url.clone()),
@@ -261,6 +248,30 @@ impl Connector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishes_private_native_command_and_replaces_only_changed_binaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("bundled");
+        fs::write(&source, b"first").unwrap();
+        let deployed = PathBuf::from(publish_relay(temp.path(), &source).unwrap());
+        assert_eq!(deployed.file_name().unwrap(), RELAY);
+        let original = deployed.metadata().unwrap();
+        assert_eq!(original.mode() & 0o777, 0o700);
+        publish_relay(temp.path(), &source).unwrap();
+        assert_eq!(original.ino(), deployed.metadata().unwrap().ino());
+        fs::write(&source, b"other").unwrap();
+        publish_relay(temp.path(), &source).unwrap();
+        assert_ne!(original.ino(), deployed.metadata().unwrap().ino());
+        assert_eq!(fs::read(&deployed).unwrap(), b"other");
+        fs::remove_file(&deployed).unwrap();
+        std::os::unix::fs::symlink(&source, &deployed).unwrap();
+        publish_relay(temp.path(), &source).unwrap();
+        assert!(!deployed.is_symlink());
+        assert!(publish_relay(temp.path(), &temp.path().join("missing")).is_err());
+        assert_eq!(fs::read(&deployed).unwrap(), b"other");
+    }
+
     #[test]
     fn full_file_access_requires_all_three_stored_grants() {
         assert!(!full_file_access(None));

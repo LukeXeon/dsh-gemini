@@ -68,7 +68,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
       ['sess_active', {
         inheritedEventCount: 0,
         events: [
-          { seq: 0, time: tDay1 - 1000, type: 'request/header', data: { header: { config: { provider: 'gemini-desktop', model: 'Carbon' } } } },
+          { seq: 0, time: tDay1 - 1000, type: 'request/header', data: { header: { config: { provider: 'deepgemini', model: 'Carbon' } } } },
           { seq: 1, time: tDay1 - 500, type: 'turn/start', data: { turn: 1 } },
           {
             seq: 2,
@@ -78,7 +78,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
               turn: 1,
               step: 4,
               usage: { inputTokens: 1000, cacheReadTokens: 3000, outputTokens: 500, reasoningTokens: 50, totalTokens: 4500 },
-              message: { role: 'assistant', content: [{ type: 'text', text: 'done 1' }], source: { provider: 'gemini-desktop', model: 'Carbon' } },
+              message: { role: 'assistant', content: [{ type: 'text', text: 'done 1' }], source: { provider: 'deepgemini', model: 'Carbon' } },
             },
           },
           // Auxiliary 0-token title message must be ignored
@@ -90,7 +90,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
               turn: 1,
               step: 5,
               usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-              message: { role: 'assistant', content: [{ type: 'text', text: 'Title' }], source: { provider: 'gemini-desktop', model: 'Carbon' } },
+              message: { role: 'assistant', content: [{ type: 'text', text: 'Title' }], source: { provider: 'deepgemini', model: 'Carbon' } },
             },
           },
           { seq: 4, time: tDay2 - 500, type: 'turn/start', data: { turn: 2 } },
@@ -102,7 +102,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
               turn: 2,
               step: 1,
               usage: { inputTokens: 2000, cacheReadTokens: 4000, outputTokens: 800, totalTokens: 6800 },
-              message: { role: 'assistant', content: [{ type: 'text', text: 'done 2' }], source: { provider: 'gemini-desktop', model: 'Carbon' } },
+              message: { role: 'assistant', content: [{ type: 'text', text: 'done 2' }], source: { provider: 'deepgemini', model: 'Carbon' } },
             },
           },
           // Turn 3 happened AFTER tStartup (handled by live record() in current process)
@@ -115,7 +115,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
               turn: 3,
               step: 1,
               usage: { inputTokens: 600, cacheReadTokens: 1400, outputTokens: 300, totalTokens: 2300 },
-              message: { role: 'assistant', content: [{ type: 'text', text: 'live 3' }], source: { provider: 'gemini-desktop', model: 'Carbon' } },
+              message: { role: 'assistant', content: [{ type: 'text', text: 'live 3' }], source: { provider: 'deepgemini', model: 'Carbon' } },
             },
           },
         ],
@@ -133,7 +133,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
               turn: 1,
               step: 1,
               usage: { inputTokens: 99999, outputTokens: 99999, totalTokens: 199998 },
-              message: { role: 'assistant', content: [], source: { provider: 'gemini-desktop', model: 'Carbon' } },
+              message: { role: 'assistant', content: [], source: { provider: 'deepgemini', model: 'Carbon' } },
             },
           })),
           { seq: 6, time: tDay2 + 3600_000, type: 'turn/start', data: { turn: 3 } },
@@ -145,7 +145,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
               turn: 3,
               step: 1,
               usage: { inputTokens: 400, outputTokens: 200, totalTokens: 600 },
-              message: { role: 'assistant', content: [{ type: 'text', text: 'fork own turn' }], source: { provider: 'gemini-desktop', model: 'Neon' } },
+              message: { role: 'assistant', content: [{ type: 'text', text: 'fork own turn' }], source: { provider: 'deepgemini', model: 'Neon' } },
             },
           },
         ],
@@ -196,7 +196,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
       { model: 'Carbon', sessionId: 'sess_active', timestampMs: tLiveAfterStartup },
     )
 
-    const res1 = await backfillFromSessionPersistence(tracker, mockPersistence, 'gemini-desktop', tStartup)
+    const res1 = await backfillFromSessionPersistence(tracker, mockPersistence, 'deepgemini', tStartup)
     assert.equal(res1.importedTurns, 3, 'Should import 2 historical turns from sess_active + 1 own turn from sess_fork_child')
     assert.equal(tracker.getStats().turns, 4)
     assert.equal(tracker.getStats().totalTokens, 2300 + 4500 + 6800 + 600)
@@ -206,7 +206,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
     const res2 = await backfillFromSessionPersistence(
       trackerAfterRestart,
       mockPersistence,
-      'gemini-desktop',
+      'deepgemini',
       tLiveAfterStartup + 60_000,
     )
     assert.equal(res2.importedTurns, 0, 'Restart must never double-count turns that were recorded live')
@@ -218,7 +218,7 @@ test('Historical sessionPersistence backfill handles fork offsets, non-Gemini fi
     const res3 = await backfillFromSessionPersistence(
       trackerAfterRestart,
       mockPersistence,
-      'gemini-desktop',
+      'deepgemini',
       tLiveAfterStartup + 120_000,
     )
     assert.equal(res3.importedTurns, 0, 'Turns older than resetAtMs must remain cleared')
@@ -377,7 +377,7 @@ test('TokenUsageTracker: auxiliary turns with affectsSessionWatermark=false do n
                   data: {
                     turn: 1,
                     usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'turn 1' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'turn 1' }], source: { provider: 'deepgemini', model: 'Gemini 3.1 Pro' } },
                   },
                 },
                 { seq: 2, time: t3 + 1000, type: 'turn/start', data: { turn: 2 } },
@@ -388,7 +388,7 @@ test('TokenUsageTracker: auxiliary turns with affectsSessionWatermark=false do n
                   data: {
                     turn: 2,
                     usage: { inputTokens: 200, outputTokens: 100, totalTokens: 300 },
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'turn 2' }], source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' } },
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'turn 2' }], source: { provider: 'deepgemini', model: 'Gemini 3.1 Pro' } },
                   },
                 },
               ],
@@ -399,7 +399,7 @@ test('TokenUsageTracker: auxiliary turns with affectsSessionWatermark=false do n
       },
     }
 
-    const res = await backfillFromSessionPersistence(reloaded, persistence, 'gemini-desktop', t3 + 60_000)
+    const res = await backfillFromSessionPersistence(reloaded, persistence, 'deepgemini', t3 + 60_000)
     assert.equal(res.importedTurns, 1, 'Second real turn must be imported rather than skipped due to auxiliary turns')
     assert.equal(reloaded.getStats().turns, 4)
     assert.equal(reloaded.getStats().totalTokens, 660)
@@ -442,7 +442,7 @@ test('backfillFromSessionPersistence aborts without ingesting or flushing when r
                   data: {
                     turn: 1,
                     usage: { inputTokens: 500, outputTokens: 200, totalTokens: 700 },
-                    message: { role: 'assistant', content: [{ type: 'text', text: 'stale' }], source: { provider: 'gemini-desktop', model: 'Carbon' } },
+                    message: { role: 'assistant', content: [{ type: 'text', text: 'stale' }], source: { provider: 'deepgemini', model: 'Carbon' } },
                   },
                 },
               ],
@@ -454,7 +454,7 @@ test('backfillFromSessionPersistence aborts without ingesting or flushing when r
     }
 
     const flushBefore = flushCount
-    const res = await backfillFromSessionPersistence(tracker, persistence, 'gemini-desktop', tNow + 60_000)
+    const res = await backfillFromSessionPersistence(tracker, persistence, 'deepgemini', tNow + 60_000)
     assert.equal(res.importedTurns, 0)
     assert.equal(tracker.getStats().turns, 0)
     assert.equal(tracker.getStats().totalTokens, 0)

@@ -1,10 +1,8 @@
-import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { launchAgentLabel } from './installation.js'
+import { LAUNCH_AGENT_LABEL } from './installation.js'
 
-export const DEFAULT_XPC_SERVICE_NAME = launchAgentLabel() + '.xpc'
+export const DEFAULT_XPC_SERVICE_NAME = LAUNCH_AGENT_LABEL + '.xpc'
 
 export interface XpcStreamLike {
   readonly initialReply: string
@@ -36,22 +34,10 @@ export function setXpcTransportFactoryForTest(
   testTransportFactory = factory
 }
 
-function resolveAddonPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url))
-  const candidates = [
-    resolve(here, '..', 'native', 'deepgemini-xpc.node'),
-    resolve(here, '..', '..', 'native', 'deepgemini-xpc.node'),
-  ]
-  for (const p of candidates) {
-    if (existsSync(p)) return p
-  }
-  return join(resolve(here, '..', 'native'), 'deepgemini-xpc.node')
-}
-
 export function loadNativeXpcBinding(): NativeBindingModule {
   if (cachedBinding) return cachedBinding
   const require = createRequire(import.meta.url)
-  const addonPath = resolveAddonPath()
+  const addonPath = fileURLToPath(new URL('../native/deepgemini-xpc.node', import.meta.url))
   cachedBinding = require(addonPath) as NativeBindingModule
   nativeLoadAttempted = true
   return cachedBinding

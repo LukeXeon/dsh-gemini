@@ -309,7 +309,7 @@ function extractUsageFromEventData(data: Record<string, unknown>): Record<string
  */
 export function extractGeminiTurnsFromSessionEvents(
   events: readonly SessionEventLike[],
-  targetProvider = 'gemini-desktop',
+  targetProvider = 'deepgemini',
 ): ExtractedSessionTurnUsage[] {
   let activeProvider: string | undefined
   let activeModel: string | undefined

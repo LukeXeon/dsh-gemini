@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { readFile, readdir } from 'node:fs/promises'
-import { defaultConnectorName } from '../dist/installation.js'
 import { apply, Config } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { ensureDaemonRunning } from '../dist/daemon-launcher.js'
@@ -142,8 +141,8 @@ test('Config exports zero-knob native Schemastery AST for cordis_inspect and Sta
   assert.equal(Config['~standard'].version, 1)
   const defaults = Config['~standard'].validate(undefined)
   assert.equal(defaults.issues, undefined)
-  assert.equal(defaults.value.provider, 'gemini-desktop')
-  assert.equal(defaults.value.mcpServerName, defaultConnectorName())
+  assert.equal(defaults.value.provider, 'deepgemini')
+  assert.equal(defaults.value.mcpServerName, 'DeepGemini')
   assert.equal(defaults.value.cleanupChatOnArchive, true)
   assert.equal(defaults.value.autoRegisterMcp, true)
 

@@ -1,13 +1,12 @@
-import { execFile, spawn } from 'node:child_process'
+import childProcess, { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { DaemonClient } from './daemon-client.js'
-import { launchAgentLabel } from './installation.js'
+import { LAUNCH_AGENT_LABEL as LABEL } from './installation.js'
 import { DEFAULT_XPC_SERVICE_NAME } from './xpc-binding.js'
 
-const LABEL = launchAgentLabel()
 const LAUNCH_AGENT_PLIST = join(homedir(), 'Library', 'LaunchAgents', LABEL + '.plist')
 const PACKAGE_DIR = fileURLToPath(new URL('../../', import.meta.url))
 const USER_APPS = join(homedir(), 'Applications')
@@ -94,46 +93,6 @@ async function tryBootstrapLaunchAgent(
   return { triggered: bootOk || kickOk, online: false }
 }
 
-function resolveCandidateTargets(configuredAppPath?: string): Array<{ kind: 'app' | 'bin'; path: string }> {
-  const targets: Array<{ kind: 'app' | 'bin'; path: string }> = []
-  const seen = new Set<string>()
-  const add = (kind: 'app' | 'bin', p: string | undefined) => {
-    if (!p) return
-    const abs = resolve(p)
-    if (seen.has(abs)) return
-    seen.add(abs)
-    if (existsSync(abs)) {
-      targets.push({ kind, path: abs })
-    }
-  }
-
-  add('app', configuredAppPath)
-  add('app', join(USER_APPS, 'DeepGemini.app'))
-  add('app', '/Applications/DeepGemini.app')
-  return targets
-}
-
-export function spawnTarget(
-  target: { kind: 'app' | 'bin'; path: string },
-  logger?: DaemonLaunchOptions['logger'],
-): void {
-  const child = target.kind === 'app'
-    ? spawn(
-      '/usr/bin/open',
-      ['-g', '-j', '-a', target.path, '--args', '--background'],
-      { detached: true, stdio: 'ignore' },
-    )
-    : spawn(target.path, ['--background'], {
-      detached: true,
-      stdio: 'ignore',
-      env: { ...process.env, DEEPGEMINI_BACKGROUND: '1' },
-    })
-  child.on('error', (err: unknown) => {
-    logger?.warn(`deepgemini failed to spawn daemon (${target.kind}: ${target.path}): ${String(err)}`)
-  })
-  child.unref()
-}
-
 // Only used on first activation. The signed .app and its LaunchAgent
 // must outlive pnpm's version-specific virtual store path.
 export async function installPackagedDaemon(
@@ -142,7 +101,8 @@ export async function installPackagedDaemon(
 ): Promise<void> {
   const installer = join(packageDir, 'scripts', 'build-app.sh')
   const binary = join(packageDir, 'plugin', 'native', 'deepgemini-daemon')
-  if (!existsSync(installer) || !existsSync(binary)) {
+  const relay = join(packageDir, 'plugin', 'native', 'deepgemini-relay')
+  if (!existsSync(installer) || !existsSync(binary) || !existsSync(relay)) {
     throw new Error('DeepGemini package is incomplete. Reinstall the macOS bundle.')
   }
   await new Promise<void>((resolveInstall, reject) => {
@@ -214,22 +174,20 @@ async function ensureDaemonRunningImpl(options: DaemonLaunchOptions): Promise<Da
       `deepgemini triggered LaunchAgent (${LAUNCH_AGENT_PLIST}); waiting for XPC readiness`,
     )
   } else {
-    const candidates = resolveCandidateTargets(options.daemonAppPath)
-    const target = candidates[0]
-    if (!target) {
+    const app = options.daemonAppPath ? resolve(options.daemonAppPath) : join(USER_APPS, 'DeepGemini.app')
+    if (!existsSync(app)) {
       options.logger?.warn(
         'DeepGemini helper is unavailable. Reinstall the plugin to restore it.',
       )
       return { online: false, started: false }
     }
-    launchedTarget = target.path
-    options.logger?.info(`deepgemini auto-starting daemon (${target.kind}): ${target.path}`)
-    try {
-      spawnTarget(target, options.logger)
-    } catch (err: unknown) {
-      options.logger?.warn(`deepgemini failed to launch daemon: ${String(err)}`)
-      return { online: false, started: false, target: target.path }
-    }
+    launchedTarget = app
+    options.logger?.info(`deepgemini auto-starting daemon: ${app}`)
+    const child = childProcess.spawn('/usr/bin/open', ['-g', '-j', '-a', app, '--args', '--background'], {
+      detached: true, stdio: 'ignore',
+    })
+    child.on('error', err => options.logger?.warn(`deepgemini failed to launch daemon: ${String(err)}`))
+    child.unref()
   }
 
   while (Date.now() < deadline) {

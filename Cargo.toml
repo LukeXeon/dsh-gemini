@@ -5,10 +5,11 @@ members = [
     "crates/daemon",
     "crates/compactor",
     "crates/napi",
+    "crates/relay",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.95"
 

@@ -56,7 +56,7 @@ function source(name, nonce, op) {
 
 async function start(host) {
   const health = await host.status()
-  assert.ok(health.online && health.axTrusted && health.defaultProvider === 'gemini-desktop',
+  assert.ok(health.online && health.axTrusted && health.defaultProvider === 'deepgemini',
     'Select DeepGemini as the default model and check Accessibility before running this test')
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'deepgemini-team-')))
   const cwd = join(dir, 'workspace')
@@ -83,7 +83,7 @@ const data = (events, type) => events.filter(e => e.type === type).map(e => e.da
 function checkLoop(events, name) {
   const calls = data(events, 'tool/call')
   const results = data(events, 'tool/result').map(row => row.message)
-  assert.ok(data(events, 'request/context').some(row => row.provider === 'gemini-desktop'), name)
+  assert.ok(data(events, 'request/context').some(row => row.provider === 'deepgemini'), name)
   assert.ok(data(events, 'turn/end').every(row => row.reason.kind === 'completed'), name + ' had a failed turn')
   assert.equal(new Set(calls.map(c => c.callId)).size, calls.length, name + ' duplicate tool call id')
   assert.deepEqual(results.map(r => r.toolCallId).sort(), calls.map(c => c.callId).sort(), name + ' missing tool results')

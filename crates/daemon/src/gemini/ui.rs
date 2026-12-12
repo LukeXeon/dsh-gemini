@@ -15,11 +15,9 @@ pub mod ids {
     pub const SEND: &str = "send_button";
     pub const STOP: &str = "stop_button";
     pub const CONTENT_COLUMN: &str = "content";
+    pub const SIDEBAR_LIST: &str = "gemini_sidebar_list";
     pub const SIDEBAR_ROW_PREFIX: &str = "sidebar.conversation.";
-    pub const SHARED_SIDEBAR_LIST: &str = "gemini_sidebar_list";
-    pub const SHARED_SIDEBAR_ROW_PREFIX: &str = "gemini_sidebar_row_";
     pub const SIDEBAR_TASK_FILTER_MENU: &str = "sidebar.taskFilterMenu";
-    pub const SHARED_SIDEBAR_FILTER_PREFIX: &str = "gemini_sidebar_section_header_filter_";
     pub const CODE_MODE: &str = "codeModeSwitcherButton";
     pub const ATTACHMENT_STRIP_REMOVE_BTN: &str = "kROBAttachmentStripRemoveButtonAXID";
     pub const CARD_BUTTON_PREFIX: &str = "tab_stop_";
@@ -38,7 +36,6 @@ pub mod ids {
 
 pub fn strip_sidebar_row_id(id: &str) -> Option<&str> {
     id.strip_prefix(ids::SIDEBAR_ROW_PREFIX)
-        .or_else(|| id.strip_prefix(ids::SHARED_SIDEBAR_ROW_PREFIX))
 }
 
 pub fn is_sidebar_row_id(id: &str) -> bool {

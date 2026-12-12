@@ -152,7 +152,7 @@ test('Agent Team over HTTP MCP: parked lead, out-of-order workers, stale nonce, 
   })
   const roles = ['lead', 'alpha', 'beta', 'cancelled']
   const session = id => ({
-    provider: 'gemini-desktop', model: 'Neon', sessionId: id,
+    provider: 'deepgemini', model: 'Neon', sessionId: id,
     messages: [{ role: 'user', content: 'work ' + id }],
     tools: (id === 'lead' ? ['team_task_list', 'subagent'] : ['team_task_update', 'edit'])
       .map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } })),

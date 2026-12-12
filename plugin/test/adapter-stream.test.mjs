@@ -93,14 +93,14 @@ test('DeepGeminiAdapter streams reasoning+text, materializes images, persists re
     )
 
     // 1. Model discovery
-    const models = await adapter.listModels('gemini-desktop')
+    const models = await adapter.listModels('deepgemini')
     assert.deepEqual(models.map(m => m.id), ['Gemini 3.1 Pro', 'Gemini 3.1 Flash'])
     assert.deepEqual(models[0].inputModalities, ['text', 'image'])
 
     // 2. First turn with pasted image attachment
     const chunks1 = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_1',
       messages: [{
@@ -152,7 +152,7 @@ test('DeepGeminiAdapter streams reasoning+text, materializes images, persists re
     // 3. Second turn reuses chat_1 via replayState and sends ONLY the new message
     const chunks2 = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_1',
       messages: [
@@ -160,7 +160,7 @@ test('DeepGeminiAdapter streams reasoning+text, materializes images, persists re
         {
           role: 'assistant',
           content: [{ type: 'text', text: '你好，世界！' }],
-          source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', replayState: finish1.replayState },
+          source: { provider: 'deepgemini', model: 'Gemini 3.1 Pro', replayState: finish1.replayState },
         },
         { role: 'user', content: [{ type: 'text', text: '第二轮新指令' }] },
       ],
@@ -179,7 +179,7 @@ test('DeepGeminiAdapter streams reasoning+text, materializes images, persists re
     // or deletes temporary DeepGemini chats.
     const auxTitleChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_1',
       purpose: 'session-title',
@@ -192,7 +192,7 @@ test('DeepGeminiAdapter streams reasoning+text, materializes images, persists re
       '查看图片与问候',
     )
     for await (const _ of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_1',
       purpose: 'session-title',
@@ -217,7 +217,7 @@ test('DeepGeminiAdapter streams reasoning+text, materializes images, persists re
     )
     const fallbackChunks = []
     for await (const ch of offlineAdapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_unbound',
       purpose: 'session-title',
@@ -299,7 +299,7 @@ test('Adapter handles CRLF SSE, closed reasoning guard, and clean abort/error te
     // 1. CRLF + reasoning close guard + EOF flush
     const chunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       messages: [{ role: 'user', content: 'hi' }],
     })) {
@@ -324,7 +324,7 @@ test('Adapter handles CRLF SSE, closed reasoning guard, and clean abort/error te
     const ac = new AbortController()
     const abortChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       signal: ac.signal,
       messages: [{ role: 'user', content: 'abort me' }],
@@ -375,7 +375,7 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     const step1Chunks = []
     const step1Done = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_bridge',
         messages: [{ role: 'user', content: '读取 README.md' }],
@@ -387,7 +387,7 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     // Wait for SSE to connect, then simulate Gemini invoking an MCP tool call mid-turn
     for (let i = 0; i < 30 && !sendSse; i++) await new Promise(r => setTimeout(r, 15))
     assert.ok(sendSse)
-    const mcpResultPromise = bridge.dispatchMcpToolCall('sess_bridge', 'read', { path: 'README.md' })
+    const mcpResultPromise = bridge.dispatchMcpToolCall('sess_bridge', 'read', { path: 'README.md' }, undefined, bridge.getTurn('sess_bridge').turnNonce)
     assert.ok(mcpResultPromise, 'active turn should intercept MCP tool call')
 
     await step1Done
@@ -409,7 +409,7 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
     const step2Chunks = []
     const step2Done = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_bridge',
         messages: [
@@ -495,7 +495,7 @@ test('Mid-turn agent messages reach Gemini through the tool result, and a turn c
     }
     const adapter = new DeepGeminiAdapter(client, bridge, () => undefined, 'dsh')
     const turnAbort = new AbortController()
-    const base = { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_lead', signal: turnAbort.signal }
+    const base = { provider: 'deepgemini', model: 'Gemini 3.1 Pro', sessionId: 'sess_lead', signal: turnAbort.signal }
     const drain = async (opts) => {
       const out = []
       for await (const ch of adapter.stream(opts)) out.push(ch)
@@ -505,7 +505,7 @@ test('Mid-turn agent messages reach Gemini through the tool result, and a turn c
     const userMsg = { role: 'user', content: '启动子代理并等待结果', source: { kind: 'user', rpcId: 'rpc-1' } }
     const step1 = drain({ ...base, messages: [userMsg] })
     for (let i = 0; i < 30 && !sendSse; i++) await new Promise(r => setTimeout(r, 15))
-    const waitPromise = bridge.dispatchMcpToolCall('sess_lead', 'wait_agent', { timeout_ms: 15000 })
+    const waitPromise = bridge.dispatchMcpToolCall('sess_lead', 'wait_agent', { timeout_ms: 15000 }, undefined, bridge.getTurn('sess_lead').turnNonce)
     const step1Chunks = await step1
     const waitCall = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
     assert.equal(step1Chunks.at(-1).reason.kind, 'tool-calls')
@@ -539,7 +539,7 @@ test('Mid-turn agent messages reach Gemini through the tool result, and a turn c
     assert.doesNotMatch(appended, /Time sampled/)
 
     // Gemini calls another tool; the step parks, then the user cancels the turn while it runs.
-    const readPromise = bridge.dispatchMcpToolCall('sess_lead', 'read', { file_path: 'README.md' })
+    const readPromise = bridge.dispatchMcpToolCall('sess_lead', 'read', { file_path: 'README.md' }, undefined, bridge.getTurn('sess_lead').turnNonce)
     const step2Chunks = await step2
     const step2Finish = step2Chunks.at(-1)
     assert.equal(step2Finish.reason.kind, 'tool-calls')
@@ -600,7 +600,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
     const step1Chunks = []
     const step1Promise = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Neon',
         sessionId: 'sess_partial',
         messages: [{ role: 'user', content: [{ type: 'text', text: 'run two tools' }] }],
@@ -613,8 +613,8 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
     assert.match(requests[0].text, /^<dsh-turn sid="sess_partial" turn="[0-9a-f]+" mcp="dsh" \/>/)
     assert.match(requests[0].text, /<dsh-user-message>\nrun two tools\n<\/dsh-user-message>$/)
 
-    const p1 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'a.ts' })
-    const p2 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'b.ts' })
+    const p1 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'a.ts' }, undefined, registry.getTurn('sess_partial').turnNonce)
+    const p2 = registry.dispatchMcpToolCall('sess_partial', 'read', { file_path: 'b.ts' }, undefined, registry.getTurn('sess_partial').turnNonce)
     await step1Promise
 
     const toolCalls = step1Chunks.filter(c => c.type === 'block-end' && c.block.type === 'tool-call').map(c => c.block)
@@ -624,7 +624,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
     // Step 2 delivers ONLY the first tool result; the second call must resolve with isError=true immediately.
     const step2Done = (async () => {
       for await (const _ of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Neon',
         sessionId: 'sess_partial',
         messages: [
@@ -649,7 +649,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
     const abortChunks = []
     const abortPromise = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Neon',
         sessionId: 'sess_abort_window',
         signal: ac.signal,
@@ -659,7 +659,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
       }
     })()
     await new Promise(r => setTimeout(r, 30))
-    const pAbort = registry.dispatchMcpToolCall('sess_abort_window', 'bash', { command: 'echo hi' })
+    const pAbort = registry.dispatchMcpToolCall('sess_abort_window', 'bash', { command: 'echo hi' }, undefined, registry.getTurn('sess_abort_window').turnNonce)
     setTimeout(() => ac.abort(), 10)
     await abortPromise
     const abortRes = await pAbort
@@ -671,7 +671,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
 
     // 3. Early consumer break() on stream must also call stopChat() on Gemini.
     const gen = adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Neon',
       sessionId: 'sess_early_break',
       messages: [{ role: 'user', content: [{ type: 'text', text: 'early break' }] }],
@@ -861,9 +861,9 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
     )
 
     // 1. resolveModel exposes calibrated 1M contextWindow and omits redundant [Task Mode] badges
-    const listed = await adapter.listModels('gemini-desktop')
+    const listed = await adapter.listModels('deepgemini')
     assert.equal(listed[0].badge, undefined)
-    const resolved = await adapter.resolveModel('gemini-desktop', 'Gemini 3.1 Pro')
+    const resolved = await adapter.resolveModel('deepgemini', 'Gemini 3.1 Pro')
     assert.equal(resolved.context.contextWindow, 1_048_576)
     assert.equal(resolved.defaultMaxTokens, 65_536)
     assert.equal(resolved.badge, undefined)
@@ -882,7 +882,7 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
     }))
     const offloadChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_offload',
       messages: [{ role: 'user', content: elevenImages }],
@@ -896,7 +896,7 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
 
     // 3. Primary turn enforces card ownership (external denied via callback, own dsh MCP allowed)
     for await (const _ of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_cards',
       tools: [{ name: 'custom_plugin_read' }],
@@ -960,7 +960,7 @@ test('authoritative done markdown atomically replaces streamed plain text via bl
     const adapter = new DeepGeminiAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
     const chunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_auth_md',
       messages: [{ role: 'user', content: '推荐几个 DSH 插件' }],

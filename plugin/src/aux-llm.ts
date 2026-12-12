@@ -145,7 +145,7 @@ export class FreeAuxClient {
     this.hedgeDelayMs = options.hedgeDelayMs ?? (options.endpoints ? 0 : 3_000)
     this.minOutputChars = options.minOutputChars ?? 24
     this.hostLlm = options.hostLlm
-    this.selfProvider = options.selfProvider ?? 'gemini-desktop'
+    this.selfProvider = options.selfProvider ?? 'deepgemini'
     this.kiloBaseUrl = (options.kiloBaseUrl ?? DEFAULT_KILO_BASE_URL).replace(/\/+$/, '')
     this.pollinationsUrl = options.pollinationsUrl ?? DEFAULT_POLLINATIONS_URL
     this.openCodeRunner = options.openCodeRunner

@@ -49,6 +49,9 @@ NODE
   [[ "$(plutil -extract Label raw "$PLIST")" == io.deepgemini.daemon ]]
   [[ "$(plutil -extract ProgramArguments.0 raw "$PLIST")" == "$APP/Contents/MacOS/deepgemini-daemon" ]]
   [[ -x "$APP/Contents/MacOS/deepgemini-daemon" ]]
+  [[ -x "$APP/Contents/MacOS/deepgemini-relay" ]]
+  codesign --verify --strict "$APP/Contents/MacOS/deepgemini-relay"
+  codesign -dv "$APP/Contents/MacOS/deepgemini-relay" 2>&1 | grep -Fx 'Identifier=io.deepgemini.relay'
   [[ -f "$APP/Contents/Resources/icon.icns" ]]
 )
 "$@" plugin --profile web remove deepgemini

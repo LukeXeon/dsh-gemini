@@ -4,8 +4,6 @@
 // 2. `@deepseek-ai/dsh-app-boot` `isNativeConfigSchema()` + `createConfigProjector()` (`cordis_inspect` Config)
 //    via the pure-data `Symbol.for('schemastery')` AST graph.
 
-import { defaultConnectorName } from './installation.js'
-
 export interface PluginConfig {
   /** Optional path to the standalone `DeepGemini.app` bundle for auto-start fallback. */
   daemonAppPath?: string
@@ -73,8 +71,8 @@ export function resolvePluginConfig(raw: PluginConfig = {}): ResolvedPluginConfi
   return {
     ...(raw.daemonAppPath !== undefined ? { daemonAppPath: raw.daemonAppPath } : {}),
     autoStartDaemon: raw.autoStartDaemon ?? true,
-    provider: raw.provider ?? 'gemini-desktop',
-    mcpServerName: raw.mcpServerName ?? defaultConnectorName(),
+    provider: raw.provider ?? 'deepgemini',
+    mcpServerName: raw.mcpServerName ?? 'DeepGemini',
     autoRegisterMcp: raw.autoRegisterMcp ?? true,
     cleanupChatOnArchive: raw.cleanupChatOnArchive ?? true,
   }

@@ -1,6 +1,6 @@
 {
   "name": "deepgemini",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DeepGemini – macOS Gemini Task Mode and native MCP tools for DeepSeek Harness",
   "type": "module",
   "main": "./plugin/dist/index.js",
@@ -21,6 +21,7 @@
     "plugin/dist",
     "plugin/native/deepgemini-xpc.node",
     "plugin/native/deepgemini-daemon",
+    "plugin/native/deepgemini-relay",
     "plugin/client.js",
     "scripts/build-app.sh",
     "scripts/identity.sh",
@@ -56,7 +57,7 @@
     "build:native": "node plugin/scripts/build-native.mjs",
     "build:web-ui": "node plugin/scripts/sync-web-ui.mjs",
     "typecheck": "tsc -p plugin/tsconfig.json --noEmit",
-    "lint": "oxlint --deny-warnings plugin/src plugin/test plugin/client.js plugin/scripts plugin/relay.mjs && tsc -p plugin/tsconfig.json --noEmit",
+    "lint": "oxlint --deny-warnings plugin/src plugin/test plugin/client.js plugin/scripts && tsc -p plugin/tsconfig.json --noEmit",
     "test": "node --test plugin/test/*.test.mjs"
   },
   "devDependencies": {

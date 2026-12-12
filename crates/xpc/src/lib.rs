@@ -20,21 +20,6 @@ use rama_net_apple_xpc::{
 use tokio::sync::{mpsc, watch};
 
 pub const DEFAULT_MACH_SERVICE_NAME: &str = "io.deepgemini.daemon.xpc";
-pub const LAUNCH_AGENT_LABEL: &str = "io.deepgemini.daemon";
-/// Upgrading an installed LaunchAgent in place must not orphan a running
-/// daemon or invalidate its signed macOS identity. New installs use DeepGemini.
-pub fn installed_mach_service_name() -> &'static str {
-    let Some(home) = std::env::var_os("HOME") else {
-        return DEFAULT_MACH_SERVICE_NAME;
-    };
-    let agents = std::path::Path::new(&home).join("Library/LaunchAgents");
-    if !agents.join("io.deepgemini.daemon.plist").exists()
-        && agents.join("io.dsh.gemini-daemon.plist").is_file()
-    {
-        return "io.dsh.gemini-daemon.xpc";
-    }
-    DEFAULT_MACH_SERVICE_NAME
-}
 
 const STREAM_EOF_ACK_TIMEOUT: Duration = Duration::from_millis(1_500);
 

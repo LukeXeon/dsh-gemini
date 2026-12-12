@@ -616,7 +616,6 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
             token: "tok-owner".into(),
             server_name: Some("dsh".into()),
             description: "owner".into(),
-            node_path: "/usr/bin/node".into(),
         });
     }
     assert!(state.has_registered_mcp_peer(10));
@@ -628,7 +627,6 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
                 token: "tok-competing".into(),
                 server_name: Some("dsh".into()),
                 description: "competing".into(),
-                node_path: "/usr/bin/node".into(),
             },
             Some(20),
             Some(2002),
@@ -645,7 +643,6 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
                 token: "tok-reconn".into(),
                 server_name: Some("dsh".into()),
                 description: "reconn".into(),
-                node_path: "/usr/bin/node".into(),
             },
             Some(11),
             Some(1001),
@@ -664,7 +661,6 @@ async fn mcp_lease_delete_cleanup_error_settled_stop_and_idle_fingerprint_reset(
                 token: "tok-reconn".into(),
                 server_name: Some("dsh".into()),
                 description: "reconn-url".into(),
-                node_path: "/usr/bin/node".into(),
             },
             Some(12),
             Some(3003),
@@ -763,7 +759,6 @@ fn failed_mcp_registration_does_not_occupy_lease() {
         token: "tok-fail".into(),
         server_name: Some("dsh".into()),
         description: "fail".into(),
-        node_path: "/usr/bin/node".into(),
     };
     let err = state
         .apply_mcp_registration_with(req.clone(), Some(42), Some(4200), |_, _, _, _| {

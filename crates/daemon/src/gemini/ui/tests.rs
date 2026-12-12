@@ -314,11 +314,7 @@ fn submission_acceptance_rejects_missing_input_and_merges_multi_row_assistant_tu
     assert!(merged.card.is_some());
 
     assert_eq!(
-        strip_sidebar_row_id("sidebar.conversation.c_123"),
-        Some("c_123")
-    );
-    assert_eq!(
-        strip_sidebar_row_id("gemini_sidebar_row_c_456"),
+        strip_sidebar_row_id("sidebar.conversation.c_456"),
         Some("c_456")
     );
 }
@@ -464,7 +460,7 @@ fn parse_rows_does_not_misclassify_lone_heading_after_assistant_or_usage_limit()
         row(vec![leaf_with_id("AXStaticText", "", &quota_text, "")]),
         // Lone non-processing heading after UsageLimit must stay Assistant, not User.
         row(vec![leaf_with_id("AXHeading", "", "", "降级说明")]),
-        // Explicit <dsh-turn ... or userMessage* heading is recognized as User (legacy [DSH ... is not).
+        // Explicit <dsh-turn ... or userMessage* heading is recognized as User.
         row(vec![leaf_with_id(
             "AXHeading",
             "",

@@ -127,7 +127,7 @@ impl Driver {
             let tree = w.tree(24, &mut budget, &|n| {
                 n.role == "AXTable"
                     || ui::is_sidebar_row_id(&n.id)
-                    || (!side && (n.role == "AXOutline" || n.id == ids::SHARED_SIDEBAR_LIST))
+                    || (!side && (n.role == "AXOutline" || n.id == ids::SIDEBAR_LIST))
             });
             if tree.find(find).is_some() {
                 return Some(tree);
@@ -354,7 +354,7 @@ mod tests {
     fn form() -> (Connector, Tree) {
         let spec = Connector {
             name: "TestBridge".into(),
-            command: "/example/node /example/relay.mjs".into(),
+            command: "/example/deepgemini-relay".into(),
             description: "Test bridge".into(),
             url: "http://127.0.0.1:1234/mcp".into(),
         };

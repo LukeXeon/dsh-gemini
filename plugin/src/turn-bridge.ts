@@ -933,56 +933,26 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
     sid: string | undefined,
     toolName: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal,
-    turnNonce?: string,
+    signal: AbortSignal | undefined,
+    turnNonce: string,
     isToolAllowedForTurn?: (activeSid: string, toolName: string) => boolean,
   ): Promise<McpToolResult> | undefined {
-    if (sid) {
-      const exact = this.turns.get(sid)
-      if (!exact) return undefined
-      if (turnNonce && exact.turnNonce && turnNonce !== exact.turnNonce) {
-        return Promise.resolve(exact.reportNonceMismatch(turnNonce, toolName, this.logger))
-      }
-      if (!turnNonce && exact.turnNonce) {
-        this.logger?.debug?.(
-          `deepgemini MCP call ${toolName} for session ${sid} omitted _dsh_turn (active="${exact.turnNonce}")`,
-        )
-      }
-      if (isToolAllowedForTurn && !isToolAllowedForTurn(sid, toolName)) {
-        return Promise.resolve({
-          content: [{
-            type: 'text',
-            text: `Tool "${toolName}" is not declared in the active DSH turn for session "${sid}".`,
-          }],
-          isError: true,
-        })
-      }
-      return exact.enqueueToolCall(toolName, args, signal)
+    if (!sid || !turnNonce) return undefined
+    const turn = this.turns.get(sid)
+    if (!turn?.turnNonce) return undefined
+    if (turnNonce !== turn.turnNonce) {
+      return Promise.resolve(turn.reportNonceMismatch(turnNonce, toolName, this.logger))
     }
-    if (this.turns.size === 1) {
-      const entry = this.turns.entries().next().value
-      if (!entry) return undefined
-      const [soleSid, soleTurn] = entry
-      if (turnNonce && soleTurn.turnNonce && turnNonce !== soleTurn.turnNonce) {
-        return Promise.resolve(soleTurn.reportNonceMismatch(turnNonce, toolName, this.logger))
-      }
-      if (!turnNonce && soleTurn.turnNonce) {
-        this.logger?.debug?.(
-          `deepgemini MCP call ${toolName} for sole active session ${soleSid} omitted _dsh_turn (active="${soleTurn.turnNonce}")`,
-        )
-      }
-      if (isToolAllowedForTurn && !isToolAllowedForTurn(soleSid, toolName)) {
-        return Promise.resolve({
-          content: [{
-            type: 'text',
-            text: `Missing _dsh_sid and tool "${toolName}" is not declared in the active DSH turn; pass _dsh_sid verbatim from the <dsh-turn sid="..."> message header.`,
-          }],
-          isError: true,
-        })
-      }
-      return soleTurn.enqueueToolCall(toolName, args, signal)
+    if (isToolAllowedForTurn && !isToolAllowedForTurn(sid, toolName)) {
+      return Promise.resolve({
+        content: [{
+          type: 'text',
+          text: `Tool "${toolName}" is not declared in the active DSH turn for session "${sid}".`,
+        }],
+        isError: true,
+      })
     }
-    return undefined
+    return turn.enqueueToolCall(toolName, args, signal)
   }
 
   disposeAll(): void {

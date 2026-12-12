@@ -5,9 +5,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=scripts/identity.sh
 source "$ROOT/scripts/identity.sh"
-if [[ ! -x "$APP_BIN" && "$LABEL" == "io.dsh.gemini-daemon" ]]; then
-  APP_BIN="$APP_DIR/DSH Gemini.app/Contents/MacOS/dsh-gemini-daemon"
-fi
 if [[ ! -x "$APP_BIN" ]]; then
   APP_BIN="$ROOT/target/release/deepgemini-daemon"
 fi

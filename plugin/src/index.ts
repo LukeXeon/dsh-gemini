@@ -15,7 +15,7 @@ import type {
   WebServerLike,
 } from './dsh-types.js'
 import { Config, resolvePluginConfig, type PluginConfig } from './config.js'
-import { dataDir } from './installation.js'
+import { DATA_DIR } from './installation.js'
 import { DaemonClient, type GeminiStatus } from './daemon-client.js'
 import { ensureDaemonRunning } from './daemon-launcher.js'
 import { McpBridgeServer, type McpToolSchema } from './mcp-bridge.js'
@@ -47,7 +47,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const pluginStartedAtMs = Date.now()
   const defaultTokenUsagePath = process.env.NODE_TEST_CONTEXT
     ? undefined
-    : join(dataDir(), 'token_usage.json')
+    : join(DATA_DIR, 'token_usage.json')
   const daemon = new DaemonClient(process.env.DEEPGEMINI_XPC_SERVICE)
   const token = randomBytes(24).toString('hex')
   const turnBridge = new TurnBridgeRegistry(ctx.logger)
@@ -243,7 +243,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             serverUrl: mcpRef.serverUrl,
             token,
             description: mcpDescription,
-            nodePath: process.execPath,
           })
           ctx.logger.info(
             `deepgemini re-registered MCP with restarted daemon (changed=${reg.changed}, restarted=${reg.restarted})`,
@@ -538,7 +537,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           toolName,
           args,
           signal,
-          turnNonce,
+          trimmedTurnNonce,
           (activeSid, name) => toolCatalog.isToolAllowedForTurn(activeSid, name),
         )
         if (bridged) {
@@ -582,10 +581,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
 
   const defaultSyncStatePath = process.env.NODE_TEST_CONTEXT
     ? undefined
-    : join(dataDir(), 'session_sync.json')
+    : join(DATA_DIR, 'session_sync.json')
   const defaultModelCatalogPath = process.env.NODE_TEST_CONTEXT
     ? undefined
-    : join(dataDir(), 'models.json')
+    : join(DATA_DIR, 'models.json')
 
   const adapter = new DeepGeminiAdapter(
     daemon,
@@ -786,7 +785,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             serverUrl: mcp.serverUrl,
             token,
             description: mcpDescription,
-            nodePath: process.execPath,
           })
           ctx.logger.info(`deepgemini MCP registered (changed=${reg.changed}, restarted=${reg.restarted})`)
         } catch (err: unknown) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and package the standalone macOS Tauri app bundle (`/Applications/DeepGemini.app`)
+# Build and package the standalone macOS Tauri app bundle (`~/Applications/DeepGemini.app`)
 # with a stable CFBundleIdentifier, code signature, and user LaunchAgent for native XPC.
 # Assembles and signs inside a staging bundle first, then swaps atomically so a live running
 # `deepgemini-daemon` binary inode is never truncated in place on arm64 macOS.
@@ -21,13 +21,11 @@ cleanup_stage() {
 }
 trap cleanup_stage EXIT
 
-if [[ "${1:-}" == "--from-package" ]]; then
-  if [[ -e "$APP_PATH" && ! -x "$APP_BIN" ]]; then
-    echo "Refusing to replace an unrelated bundle at $APP_PATH" >&2
-    exit 1
-  fi
-  mkdir -p "$APP_DIR"
+if [[ "${1:-}" == "--from-package" && -e "$APP_PATH" && ! -x "$APP_BIN" ]]; then
+  echo "Refusing to replace an unrelated bundle at $APP_PATH" >&2
+  exit 1
 fi
+mkdir -p "$APP_DIR"
 if [[ ! -w "$APP_DIR" ]]; then
   echo "[deepgemini] 错误：没有 $APP_DIR 的写权限。请用管理员账户运行，或设置 DEEPGEMINI_APP_DIR=\"\$HOME/Applications\" 装到用户目录。" >&2
   exit 1
@@ -45,14 +43,18 @@ else
     if [[ ! -d node_modules ]]; then pnpm install --frozen-lockfile; fi
     pnpm build
   )
-  (cd "$ROOT" && cargo build --locked -p deepgemini-daemon --release)
+  (cd "$ROOT" && cargo build --locked -p deepgemini-daemon -p deepgemini-relay --release)
   BIN_SRC="$ROOT/target/release/deepgemini-daemon"
 fi
+
+RELAY_SRC="$(dirname "$BIN_SRC")/deepgemini-relay"
+[[ -f "$RELAY_SRC" ]] || { echo "DeepGemini package is missing its Rust relay" >&2; exit 1; }
 
 rm -rf "$STAGE_APP"
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
 cp -f "$BIN_SRC" "$STAGE_APP/Contents/MacOS/deepgemini-daemon"
 chmod +x "$STAGE_APP/Contents/MacOS/deepgemini-daemon"
+install -m 755 "$RELAY_SRC" "$STAGE_APP/Contents/MacOS/deepgemini-relay"
 
 if [[ -f "$ICON_SRC" ]]; then
   cp -f "$ICON_SRC" "$STAGE_APP/Contents/Resources/icon.icns"
@@ -80,7 +82,7 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.0</string>
+  <string>0.4.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
@@ -103,10 +105,6 @@ find_signing_identity() {
   all_ids="$(security find-identity -p codesigning 2>/dev/null || true)"
   if echo "$all_ids" | grep -q "\"${LOCAL_CERT_NAME}\""; then
     echo "$LOCAL_CERT_NAME"
-    return 0
-  fi
-  if [[ "$LABEL" == "io.dsh.gemini-daemon" ]] && grep -q '"DSH Gemini Local Dev"' <<<"$all_ids"; then
-    echo "DSH Gemini Local Dev"
     return 0
   fi
   [[ "${1:-}" != "--from-package" ]] || return 1
@@ -152,10 +150,7 @@ EOF
   local pass
   pass="$(openssl rand -hex 16)"
   local p12_args=(-export -in "$CERT_TMP_DIR/cert.pem" -inkey "$CERT_TMP_DIR/key.pem" -out "$CERT_TMP_DIR/cert.p12" -passout "pass:${pass}")
-  if openssl pkcs12 -help 2>&1 | grep -q -- '-legacy'; then
-    p12_args+=(-legacy)
-  fi
-  if ! openssl pkcs12 "${p12_args[@]}" 2>/dev/null; then
+  if ! /usr/bin/openssl pkcs12 "${p12_args[@]}" 2>/dev/null; then
     return 1
   fi
 
@@ -180,12 +175,15 @@ if [[ -z "$SIGN_IDENTITY" && "${1:-}" != "--from-package" ]]; then
   fi
 fi
 
+# Sign inside out. Recursive signing would assign the daemon's identifier
+# to the standalone MCP executable as well.
+codesign --force --sign "${SIGN_IDENTITY:--}" --identifier io.deepgemini.relay "$STAGE_APP/Contents/MacOS/deepgemini-relay"
 if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "[deepgemini] Signing staged bundle with stable identity: $SIGN_IDENTITY"
-  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$STAGE_APP"
+  codesign --force --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$STAGE_APP"
 else
   echo "[deepgemini] Signing staged bundle with ad-hoc signature (bundle id: $BUNDLE_ID)"
-  codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$STAGE_APP"
+  codesign --force --sign - --identifier "$BUNDLE_ID" "$STAGE_APP"
 fi
 codesign --verify --deep --strict "$STAGE_APP"
 

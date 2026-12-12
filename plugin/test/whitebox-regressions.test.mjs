@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -14,7 +15,7 @@ import { dispatchConfirmationCard } from '../dist/adapter-cards.js'
 import { computeMarkdownDelta } from '../dist/adapter-prompt.js'
 import { runCompactionStream } from '../dist/auxiliary-local.js'
 import { DaemonClient } from '../dist/daemon-client.js'
-import { spawnTarget } from '../dist/daemon-launcher.js'
+import { ensureDaemonRunning } from '../dist/daemon-launcher.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { persistModelCatalog } from '../dist/model-catalog.js'
 import { SessionSyncStore } from '../dist/session-sync.js'
@@ -73,7 +74,7 @@ test('P0-1a: retryWithFreshChat releases session lock and concurrency slot on ma
   // Seed a stale chatId via replayState so first turn tries reusedChatId -> triggers retryWithFreshChat -> materializeImages throws
   await assert.rejects(
     () => drainStream(adapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_retry_lock',
       messages: [
@@ -93,7 +94,7 @@ test('P0-1a: retryWithFreshChat releases session lock and concurrency slot on ma
   // Lock and concurrency slot must have been released: a subsequent turn on the exact same sessionId must succeed immediately
   failReads = false
   const okChunks = await drainStream(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Gemini 3.1 Pro',
     sessionId: 'sess_retry_lock',
     messages: [{ role: 'user', content: 'next turn after failure' }],
@@ -112,7 +113,7 @@ test('P0-1b: multi-step turn unconditionally clears activeTurnTools on completio
     async *sendTurnStream(payload) {
       yield { type: 'started', chatId: 'chat_tools_clean', turnId: payload.turnId }
       setTimeout(() => {
-        void registry.dispatchMcpToolCall('sess_tools_clean', 'read', { file_path: 'a.ts' }).then(() => {
+        void registry.dispatchMcpToolCall('sess_tools_clean', 'read', { file_path: 'a.ts' }, undefined, registry.getTurn('sess_tools_clean').turnNonce).then(() => {
           resolveStep2()
         })
       }, 15)
@@ -141,7 +142,7 @@ test('P0-1b: multi-step turn unconditionally clears activeTurnTools on completio
 
   // Step 1 provides explicit options.tools
   const step1 = await drainStream(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Gemini 3.1 Pro',
     sessionId: 'sess_tools_clean',
     tools: [{ name: 'read', description: 'Read file', parameters: { type: 'object', properties: {} } }],
@@ -152,7 +153,7 @@ test('P0-1b: multi-step turn unconditionally clears activeTurnTools on completio
 
   // Step 2 omits options.tools (hasExplicitTools === false)
   const step2 = await drainStream(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Gemini 3.1 Pro',
     sessionId: 'sess_tools_clean',
     messages: [
@@ -203,7 +204,7 @@ test('P0-2: runEphemeralAuxiliaryStream emits TIMEOUT error when idle timeout cl
     let chunks
     try {
       chunks = await drainStream(adapter, {
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         purpose: 'title',
         messages: [{ role: 'user', content: 'summarize title' }],
@@ -437,7 +438,7 @@ test('P1-4b: index.ts rejects unmatched _dsh_sid/_dsh_turn even when idle, and r
 
     // 2. Start an active turn on sess_active_1; call with unknown non-empty _dsh_sid must be rejected
     const activeTurn = drainStream(registeredAdapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_active_1',
       signal: turnAbort.signal,
@@ -479,7 +480,7 @@ test('P1-5: MCP tool call aborted inside coalescing window is skipped without em
     async *sendTurnStream(payload) {
       yield { type: 'started', chatId: 'chat_ghost', turnId: payload.turnId }
       setTimeout(() => {
-        mcpResultPromise = registry.dispatchMcpToolCall('sess_ghost', 'bash', { command: 'rm -rf /tmp/x' }, callAbort.signal)
+        mcpResultPromise = registry.dispatchMcpToolCall('sess_ghost', 'bash', { command: 'rm -rf /tmp/x' }, callAbort.signal, registry.getTurn('sess_ghost').turnNonce)
         // Abort inside the 35ms coalescing window
         setTimeout(() => callAbort.abort(), 10)
       }, 10)
@@ -493,7 +494,7 @@ test('P1-5: MCP tool call aborted inside coalescing window is skipped without em
 
   const adapter = new DeepGeminiAdapter(mockDaemon, registry, () => undefined, 'dsh')
   const chunks = await drainStream(adapter, {
-    provider: 'gemini-desktop',
+    provider: 'deepgemini',
     model: 'Gemini 3.1 Pro',
     sessionId: 'sess_ghost',
     messages: [{ role: 'user', content: 'test ghost' }],
@@ -506,17 +507,25 @@ test('P1-5: MCP tool call aborted inside coalescing window is skipped without em
   assert.ok(chunks.some(c => c.type === 'text-delta' && c.text.includes('no ghost tool')))
 })
 
-test('P1-6: spawnTarget attaches error listener so async ENOENT never crashes host process', async () => {
+test('P1-6: a failed background app launch reports async ENOENT without crashing DSH', async t => {
   const warnings = []
-  spawnTarget(
-    { kind: 'bin', path: '/nonexistent/deepgemini-whitebox-test-binary-404' },
-    { warn: (msg) => warnings.push(msg) },
-  )
-  for (let i = 0; i < 40 && warnings.length === 0; i++) {
-    await new Promise(r => setTimeout(r, 15))
-  }
-  assert.ok(warnings.length >= 1)
-  assert.match(warnings[0], /ENOENT|failed to spawn daemon/i)
+  const spawn = childProcess.spawn
+  const dir = await mkdtemp(join(tmpdir(), 'deepgemini-test-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const app = join(dir, 'DeepGemini.app')
+  await mkdir(app)
+  t.mock.method(childProcess, 'spawn', (path, args, options) => {
+    assert.equal(path, '/usr/bin/open')
+    assert.deepEqual(args, ['-g', '-j', '-a', app, '--args', '--background'])
+    return spawn(join(dir, 'missing-open'), [], options)
+  })
+  const result = await ensureDaemonRunning({
+    daemon: { xpcServiceName: 'test.unavailable', async health() { throw Error('offline') } },
+    daemonAppPath: app, timeoutMs: 200,
+    logger: { info() {}, warn: msg => warnings.push(msg) },
+  })
+  assert.equal(result.online, false)
+  assert.ok(warnings.some(w => w.includes('ENOENT')))
 })
 
 test('P1-7: DaemonClient.sendTurnStream closes late-resolving XPC stream when signal aborts during openStream', async () => {
@@ -574,7 +583,7 @@ test('P2-8: isGeminiReplayState validates fields and SessionSyncStore checks com
 
 test('P2-9: extractGeminiTurnsFromSessionEvents sums per-step usage on multi-step tool-calling turns and deduplicates attempts', () => {
   const base = 1796700000000
-  const src = { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' }
+  const src = { provider: 'deepgemini', model: 'Gemini 3.1 Pro' }
   const turns = extractGeminiTurnsFromSessionEvents([
     { seq: 0, time: base, type: 'request/header', data: { header: { config: src } } },
     { seq: 1, time: base + 100, type: 'turn/start', data: { turn: 1 } },
@@ -653,7 +662,7 @@ test('P2-12: runCompactionStream defers syncStore.clearDelivered until lock acqu
   // 1. Busy session -> returns local structured summary without clearing delivered watermark
   const busyChunks = []
   for await (const c of runCompactionStream(
-    { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', messages: [{ role: 'user', content: 'hi' }] },
+    { provider: 'deepgemini', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', messages: [{ role: 'user', content: 'hi' }] },
     { daemon: mockDaemon, syncStore, sessionQueue: queue, concurrencyGate: gate, titleTracker, isSessionBusy: () => true },
   )) {
     busyChunks.push(c)
@@ -667,7 +676,7 @@ test('P2-12: runCompactionStream defers syncStore.clearDelivered until lock acqu
   setTimeout(() => ac.abort(), 15)
   const abortedChunks = []
   for await (const c of runCompactionStream(
-    { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', signal: ac.signal, messages: [{ role: 'user', content: 'hi' }] },
+    { provider: 'deepgemini', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', signal: ac.signal, messages: [{ role: 'user', content: 'hi' }] },
     { daemon: mockDaemon, syncStore, sessionQueue: queue, concurrencyGate: gate, titleTracker, isSessionBusy: () => false },
   )) {
     abortedChunks.push(c)
@@ -679,7 +688,7 @@ test('P2-12: runCompactionStream defers syncStore.clearDelivered until lock acqu
   // 3. Normal compaction execution -> clears delivered watermark
   const okChunks = []
   for await (const c of runCompactionStream(
-    { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', messages: [{ role: 'user', content: 'hi' }] },
+    { provider: 'deepgemini', model: 'Gemini 3.1 Pro', sessionId: 'sess_cmp', messages: [{ role: 'user', content: 'hi' }] },
     { daemon: mockDaemon, syncStore, sessionQueue: queue, concurrencyGate: gate, titleTracker, isSessionBusy: () => false },
   )) {
     okChunks.push(c)
@@ -770,14 +779,14 @@ test('P2-13: SessionTitleTracker.dispose stops post-turn polling and session-una
         effectDispose = fn()
       },
     }, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       autoStartDaemon: false,
       autoRegisterMcp: false,
       cleanupChatOnArchive: true,
     })
 
     await drainStream(registeredAdapter, {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_unarch',
       messages: [{ role: 'user', content: 'hello' }],
@@ -921,19 +930,19 @@ test('P2-15: client.js keeps SSE alive across provider switches and ignores slow
       composerComp({ modelSelection: { next: { provider: prov } } })
     }
 
-    renderWithProvider('gemini-desktop')
+    renderWithProvider('deepgemini')
     assert.equal(esCreated, 1)
     assert.equal(esClosed, 0)
 
     // Switching provider must NOT disconnect/recreate EventSource
     renderWithProvider('deepseek-official')
-    renderWithProvider('gemini-desktop')
+    renderWithProvider('deepgemini')
     assert.equal(esCreated, 1, 'Switching selectedProvider must not reconnect EventSource')
     assert.equal(esClosed, 0)
 
     // Newer SSE snapshot arrives while initial fetchOnce is still in flight
     esInstances[0].onmessage({
-      data: JSON.stringify({ provider: 'gemini-desktop', online: true, phase: 'ready', quota: 'ok', version: 'sse-new' }),
+      data: JSON.stringify({ provider: 'deepgemini', online: true, phase: 'ready', quota: 'ok', version: 'sse-new' }),
     })
     assert.equal(stateValues[0]?.version, 'sse-new')
 
@@ -941,7 +950,7 @@ test('P2-15: client.js keeps SSE alive across provider switches and ignores slow
     resolveSlowFetch({
       ok: true,
       async json() {
-        return { provider: 'gemini-desktop', online: true, phase: 'ready', quota: 'ok', version: 'fetch-stale' }
+        return { provider: 'deepgemini', online: true, phase: 'ready', quota: 'ok', version: 'fetch-stale' }
       },
     })
     await new Promise(r => setTimeout(r, 20))

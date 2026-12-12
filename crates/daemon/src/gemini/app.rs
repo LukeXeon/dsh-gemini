@@ -299,7 +299,7 @@ pub fn park_on_virtual_display(
 }
 
 /// Move an auxiliary window (such as Gemini's `SettingsWindow`) onto the virtual display
-/// (or offscreen corner in legacy fallback mode) without disturbing `saved_pos`.
+/// (or offscreen when the virtual display is unavailable) without disturbing `saved_pos`.
 pub fn park_auxiliary_window(win: &El, vdisp: Option<&VirtualDisplayHandle>) {
     if let Some(vd) = vdisp.filter(|v| v.is_active()) {
         if let Some(b) = vd.bounds() {

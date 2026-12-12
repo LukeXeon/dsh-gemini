@@ -351,6 +351,13 @@ fn active_card_cleanup_and_login_lost_reset_worker_state() {
         last_window_reopen: None,
     };
 
+    // Missing AX permission must never continuously reopen Gemini in the foreground.
+    worker.status.ax_trusted = false;
+    worker.missing_window_since = Some(now - MISSING_WINDOW_GRACE);
+    assert!(!worker.reopen_missing_main_window());
+    assert!(worker.missing_window_since.is_none());
+    assert!(worker.last_window_reopen.is_none());
+
     // Non-matching chat_id leaves active_card untouched; matching chat_id clears it.
     worker.clear_active_card_for_chat("chat_other");
     assert!(worker.status.active_card.is_some());

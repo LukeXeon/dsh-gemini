@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/identity.sh"
 GUI_DOMAIN="gui/$(id -u)"
 
-if [[ ! -d "$APP_PATH" || ! -f "$PLIST_PATH" ]]; then
+if [[ ! -x "$APP_BIN" || ! -x "$APP_PATH/Contents/MacOS/deepgemini-relay" || ! -f "$PLIST_PATH" ]]; then
   echo "[deepgemini] Building standalone DeepGemini.app and LaunchAgent..."
   "$ROOT/scripts/build-app.sh"
 fi

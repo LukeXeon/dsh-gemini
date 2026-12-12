@@ -12,14 +12,7 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn data_dir() -> PathBuf {
-    let home = home_dir();
-    let current = home.join(".deepgemini");
-    let legacy = home.join(".dsh-gemini");
-    if !current.exists() && legacy.is_dir() {
-        legacy
-    } else {
-        current
-    }
+    home_dir().join(".deepgemini")
 }
 
 pub fn runtime_cache_path() -> PathBuf {
@@ -336,7 +329,6 @@ pub struct RegisterMcpRequest {
     pub server_url: String,
     pub token: String,
     pub description: String,
-    pub node_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

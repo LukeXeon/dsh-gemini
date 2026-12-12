@@ -134,7 +134,7 @@ test('SessionSyncStore persists and reloads session context snapshots', () => {
   }
 })
 
-test('McpBridgeServer exposes and locally serves get_session_context without executing host tools or turn fencing', async () => {
+test('McpBridgeServer exposes and locally serves get_session_context only for the matching session and turn', async () => {
   let executeCalled = 0
   const srv = new McpBridgeServer('secret-token', {
     listTools: () => [
@@ -144,8 +144,8 @@ test('McpBridgeServer exposes and locally serves get_session_context without exe
         inputSchema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
       },
     ],
-    getSessionContext: (sid) => (
-      sid === 'sess-cloud-compact'
+    getSessionContext: (sid, nonce) => (
+      sid === 'sess-cloud-compact' && nonce === 'current-turn'
         ? '<dsh-restored-context sid="sess-cloud-compact">AGENTS.md rules</dsh-restored-context>'
         : undefined
     ),
@@ -171,14 +171,20 @@ test('McpBridgeServer exposes and locally serves get_session_context without exe
     assert.match(ctxTool.description, /DSH-side compaction/)
     assert.match(ctxTool.description, /Do NOT call this tool/)
 
-    // Works even without _dsh_turn (or with a stale _dsh_turn from a compaction summary).
+    for (const nonce of [undefined, 'stale-nonce']) {
+      const stale = await postMcp(srv.serverUrl, 'secret-token', {
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: SESSION_CONTEXT_TOOL_NAME, arguments: { _dsh_sid: 'sess-cloud-compact', _dsh_turn: nonce } },
+      })
+      assert.doesNotMatch(stale.result.content[0].text, /AGENTS\.md rules/)
+    }
     const callResp = await postMcp(srv.serverUrl, 'secret-token', {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
       params: {
         name: SESSION_CONTEXT_TOOL_NAME,
-        arguments: { _dsh_sid: 'sess-cloud-compact', _dsh_turn: 'stale-nonce' },
+        arguments: { _dsh_sid: 'sess-cloud-compact', _dsh_turn: 'current-turn' },
       },
     })
     assert.equal(executeCalled, 0)
@@ -192,7 +198,7 @@ test('McpBridgeServer exposes and locally serves get_session_context without exe
 test('buildDeltaPrompt separates <system-reminder> into <dsh-runtime-reminders> and isolates <dsh-user-message>', () => {
   const res = buildDeltaPrompt(
     {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_struct',
       system: 'Custom developer instructions for DSH workspace.',
@@ -222,7 +228,7 @@ test('buildDeltaPrompt separates <system-reminder> into <dsh-runtime-reminders> 
   // Inline literal mention of `<system-reminder>` inside human prose must stay untouched.
   const literalRes = buildDeltaPrompt(
     {
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_literal',
       messages: [

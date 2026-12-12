@@ -48,7 +48,7 @@ test('consecutive identical approvals reset only after the card disappears', asy
 
 test('Gemini stdio clients can discover once, then invoke directly after a bridge port change', { timeout: 15000 }, async () => {
   const temp = await mkdtemp(join(tmpdir(), 'dsh-relay-test-'))
-  const relay = join(temp, 'relay.mjs')
+  const relay = join(temp, 'deepgemini-relay')
   const calls = []
   const bridges = []
   const clients = []
@@ -65,7 +65,7 @@ test('Gemini stdio clients can discover once, then invoke directly after a bridg
     await writeFile(join(temp, 'endpoint.json'), JSON.stringify({ serverUrl: bridge.serverUrl, token }), { mode: 0o600 })
   }
   const initialize = async () => {
-    const child = spawn(process.execPath, [relay])
+    const child = spawn(relay, [], { env: { PATH: '/usr/bin:/bin' } })
     clients.push(child)
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
     const send = (id, method, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
@@ -76,7 +76,7 @@ test('Gemini stdio clients can discover once, then invoke directly after a bridg
     return async (method, params = {}) => { send('req', method, params); return receive() }
   }
   try {
-    await copyFile(new URL('../relay.mjs', import.meta.url), relay)
+    await copyFile(new URL('../native/deepgemini-relay', import.meta.url), relay)
     await switchEndpoint('a'.repeat(48))
     const discover = await initialize()
     const [tool] = (await discover('tools/list')).tools

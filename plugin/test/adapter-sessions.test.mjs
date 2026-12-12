@@ -58,7 +58,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
       setTimeout(() => ac1.abort(), 25)
     }
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Hydrogen',
       sessionId: 'sess_abort',
       signal: ac1.signal,
@@ -77,7 +77,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
     mode = 'complete'
     const chunks2 = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Hydrogen',
       sessionId: 'sess_abort',
       messages: [
@@ -100,7 +100,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
     const ac3 = new AbortController()
     setTimeout(() => ac3.abort(), 50)
     for await (const _ of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Hydrogen',
       sessionId: 'sess_abort',
       signal: ac3.signal,
@@ -110,7 +110,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
         {
           role: 'assistant',
           content: [{ type: 'text', text: 'reply_2' }],
-          source: { provider: 'gemini-desktop', model: 'Hydrogen', replayState: finish2.replayState },
+          source: { provider: 'deepgemini', model: 'Hydrogen', replayState: finish2.replayState },
         },
         { role: 'user', content: [{ type: 'text', text: '第三条被中断的消息C' }] },
       ],
@@ -121,7 +121,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
     // Turn 4: Even though persisted replayState is still from Turn 2, must NOT re-send C.
     mode = 'complete'
     for await (const _ of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Hydrogen',
       sessionId: 'sess_abort',
       messages: [
@@ -130,7 +130,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
         {
           role: 'assistant',
           content: [{ type: 'text', text: 'reply_2' }],
-          source: { provider: 'gemini-desktop', model: 'Hydrogen', replayState: finish2.replayState },
+          source: { provider: 'deepgemini', model: 'Hydrogen', replayState: finish2.replayState },
         },
         { role: 'user', content: [{ type: 'text', text: '第三条被中断的消息C' }] },
         { role: 'user', content: [{ type: 'text', text: '第四条新消息D' }] },
@@ -148,7 +148,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
     const ac5 = new AbortController()
     setTimeout(() => ac5.abort(), 50)
     for await (const _ of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Hydrogen',
       sessionId: 'sess_never_started',
       signal: ac5.signal,
@@ -158,7 +158,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
     }
     mode = 'complete'
     for await (const _ of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Hydrogen',
       sessionId: 'sess_never_started',
       messages: [
@@ -252,7 +252,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
     const step1AChunks = []
     const step1ADone = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Hydrogen',
         sessionId: 'sess_a',
         messages: [{ role: 'user', content: '执行会话A长任务' }],
@@ -269,7 +269,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
     const sessBChunks = []
     const sessBDone = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Hydrogen',
         sessionId: 'sess_b',
         messages: [{ role: 'user', content: '执行会话B并发任务' }],
@@ -281,7 +281,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
     const auxChunks = []
     const auxDone = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Hydrogen',
         sessionId: 'sess_b',
         purpose: 'session-title',
@@ -313,7 +313,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
     assert.equal(textB, '会话B率先完成')
 
     // Now Session A dispatches a tool call and finishes Step 1 -> Step 2 cleanly
-    const toolPromiseA = registry.dispatchMcpToolCall('sess_a', 'read', { file_path: 'ok.txt' })
+    const toolPromiseA = registry.dispatchMcpToolCall('sess_a', 'read', { file_path: 'ok.txt' }, undefined, registry.getTurn('sess_a').turnNonce)
     assert.ok(toolPromiseA)
 
     await step1ADone
@@ -321,7 +321,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
 
     const step2ADone = (async () => {
       for await (const _ of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Hydrogen',
         sessionId: 'sess_a',
         messages: [
@@ -343,7 +343,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
     // 4. Deleted chat auto-recovery
     const recChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Hydrogen',
       sessionId: 'sess_deleted',
       messages: [
@@ -352,7 +352,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
           role: 'assistant',
           content: [{ type: 'text', text: '历史回复' }],
           source: {
-            provider: 'gemini-desktop',
+            provider: 'deepgemini',
             model: 'Hydrogen',
             replayState: { response: { geminiChatId: 'chat_deleted_by_user', syncedCount: 2 } },
           },
@@ -416,7 +416,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     // 1. Parent session turn 1 creates chat_gen_1
     const parentChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_parent',
       messages: [{ role: 'user', content: '父会话初始问题' }],
@@ -431,7 +431,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     // Must NOT write into 'chat_gen_1'; must open a fresh chat with <conversation-history>!
     const childChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_fork_child',
       messages: [
@@ -439,7 +439,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
         {
           role: 'assistant',
           content: [{ type: 'text', text: '父会话第一轮回答' }],
-          source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', replayState: parentReplay },
+          source: { provider: 'deepgemini', model: 'Gemini 3.1 Pro', replayState: parentReplay },
         },
         { role: 'user', content: '子智能体独立分析任务' },
       ],
@@ -457,7 +457,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     // directly into the EXISTING `chat_gen_1` (zero background chats, zero chat deletions).
     const compactionCallChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_parent',
       purpose: 'compaction',
@@ -484,7 +484,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     // Must keep reusing existing chat_gen_1, re-anchor past retained messages, and send ONLY the new prompt!
     const compactChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_parent',
       messages: [
@@ -511,7 +511,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     const countBeforeUnbound = turnPayloads.length
     const unboundCompactChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_unbound_never_started',
       purpose: 'compaction',
@@ -538,7 +538,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
     nextError = '当前任务模式额度已用完'
     const errChunks = []
     for await (const ch of adapter.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_quota_err',
       messages: [{ role: 'user', content: 'test quota error' }],
@@ -652,7 +652,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
     // Fire `session-title` concurrently at the exact same tick as Turn 1 (mimicking DSH's onRequestHeader)
     const auxTitleTask = (async () => {
       for await (const _ of adapter1.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_first_blind',
         purpose: 'session-title',
@@ -664,7 +664,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
 
     const turn1Task = (async () => {
       for await (const _ of adapter1.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_first_blind',
         signal: ac1.signal,
@@ -689,7 +689,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
     const turn2Chunks = []
     const turn2Task = (async () => {
       for await (const ch of adapter1.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_first_blind',
         messages: turn2Messages,
@@ -712,7 +712,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
     const acB = new AbortController()
     const tB1 = (async () => {
       for await (const _ of adapter1.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_no_chatid_yet',
         signal: acB.signal,
@@ -727,7 +727,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
 
     mode = 'complete'
     for await (const _ of adapter1.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_no_chatid_yet',
       messages: turn2Messages,
@@ -761,13 +761,13 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
       {
         role: 'assistant',
         content: [{ type: 'text', text: '第二轮正常回复' }],
-        source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', replayState: turn2Replay },
+        source: { provider: 'deepgemini', model: 'Gemini 3.1 Pro', replayState: turn2Replay },
       },
       { role: 'user', content: [{ type: 'text', text: '第三轮盲区中断且随后重启DSH的消息C' }], source: { kind: 'user', rpcId: 'rpc-3' } },
     ]
     const tC = (async () => {
       for await (const _ of adapter1.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_first_blind',
         signal: acC.signal,
@@ -794,7 +794,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
     )
     mode = 'complete'
     for await (const _ of adapterAfterRestart.stream({
-      provider: 'gemini-desktop',
+      provider: 'deepgemini',
       model: 'Gemini 3.1 Pro',
       sessionId: 'sess_first_blind',
       messages: [
@@ -803,7 +803,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
         {
           role: 'assistant',
           content: [{ type: 'reasoning', text: 'Thinking before abort...' }],
-          source: { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' },
+          source: { provider: 'deepgemini', model: 'Gemini 3.1 Pro' },
         },
         { role: 'user', content: [{ type: 'text', text: '重启DSH后的第四轮新消息D' }], source: { kind: 'user', rpcId: 'rpc-4' } },
       ],

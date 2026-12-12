@@ -11,7 +11,8 @@ flowchart LR
     T["TypeScript"] --> P["dist/index.js"]
     W["React 控制面板"] --> U["dist/web-ui"]
     W --> H["deepgemini-daemon"]
-    R["relay.mjs"] -->|编译时嵌入| H
+    R["Rust 转接器"] --> E["deepgemini-relay"]
+    E --> K
     N["Rust N-API"] --> X["deepgemini-xpc.node"]
     P --> K["deepgemini<br/>DSH 组合包"]
     U --> K
@@ -22,11 +23,12 @@ flowchart LR
     class K pkg
 ```
 
-[build.mjs](scripts/build.mjs) 先编译插件，再由 [sync-web-ui.mjs](scripts/sync-web-ui.mjs) 构建并复制控制面板，最后由 [build-native.mjs](scripts/build-native.mjs) 构建两个原生文件。原生文件先写到临时路径再重命名，避免覆盖正在使用的文件内容。
+[build.mjs](scripts/build.mjs) 先编译插件，再由 [sync-web-ui.mjs](scripts/sync-web-ui.mjs) 构建并复制控制面板，最后由 [build-native.mjs](scripts/build-native.mjs) 构建三个原生文件。原生文件先写到临时路径再重命名，避免覆盖正在使用的文件内容。
 
 - **DSH Web** 加载 [client.js](client.js)，通过需要登录的 `/deepgemini/status` 读取状态和订阅 SSE。`/deepgemini/ui` 和 `/deepgemini/api/invoke` 由 [web-ui.ts](src/web-ui.ts) 提供。
 - **菜单栏应用** 使用同一套 [React 控制面板](../crates/daemon/web/src)。[daemon-launcher.ts](src/daemon-launcher.ts) 先探测 XPC。默认配置下，服务离线且缺少 LaunchAgent 清单时才调用 [build-app.sh](../scripts/build-app.sh) 的 `--from-package` 路径安装应用。
-- **升级** 时发现已有在线守护进程会直接复用。热加载 JS 插件和替换正在运行的原生程序是两个动作。修改 [relay.mjs](relay.mjs) 后需要重建并重载守护进程。签名、数据目录和 XPC 标识的选择见 [identity.sh](../scripts/identity.sh) 和 [installation.ts](src/installation.ts)。
+- **Rust 转接器** 随应用安装在 `Contents/MacOS/deepgemini-relay`。守护进程在登记 MCP 服务时把可执行文件发布到私有目录，Gemini 直接启动它。[标准输入输出处理](../crates/relay/src/main.rs) 负责逐行 JSON-RPC、并发与取消，[HTTP 传输](../crates/relay/src/transport.rs) 只直连 `127.0.0.1` 的指定端口。只有地址和令牌都未变化时才复用协商过的 MCP 会话头。
+- **开发重载** 修改 Rust 转接器或守护进程后需要重建原生应用。仅热加载 DSH 插件不能替换正在运行的守护进程。构建和服务身份见 [identity.sh](../scripts/identity.sh) 与 [installation.ts](src/installation.ts)。
 
 ## 轮次状态机
 

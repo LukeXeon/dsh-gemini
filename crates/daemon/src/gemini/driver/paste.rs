@@ -148,7 +148,7 @@ impl Driver {
                 n.role == "AXRow"
                     || n.role == "AXOutline"
                     || n.role == "AXTable"
-                    || n.id == ids::SHARED_SIDEBAR_LIST
+                    || n.id == ids::SIDEBAR_LIST
             });
             if let Some(item) = find_enabled_paste_in_tree(&tree) {
                 return Some(item);
@@ -559,7 +559,7 @@ impl Driver {
                             n.role == "AXRow"
                                 || n.role == "AXOutline"
                                 || n.role == "AXTable"
-                                || n.id == ids::SHARED_SIDEBAR_LIST
+                                || n.id == ids::SIDEBAR_LIST
                         });
                         if let Some(item) = find_copy_markdown_menu_item(&tree, &labels) {
                             return Some(item);

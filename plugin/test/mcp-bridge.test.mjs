@@ -511,7 +511,7 @@ test('Multimodal MCP tool results forward DSH ImageBlocks as base64 MCP image bl
     const step1Chunks = []
     const step1Done = (async () => {
       for await (const ch of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_img_tool',
         messages: [{ role: 'user', content: '查看截图' }],
@@ -521,13 +521,13 @@ test('Multimodal MCP tool results forward DSH ImageBlocks as base64 MCP image bl
     })()
 
     for (let i = 0; i < 30 && !sendSse; i++) await new Promise(r => setTimeout(r, 15))
-    const mcpCallPromise = bridge.dispatchMcpToolCall('sess_img_tool', 'read_image', { file_path: 'shot.png' })
+    const mcpCallPromise = bridge.dispatchMcpToolCall('sess_img_tool', 'read_image', { file_path: 'shot.png' }, undefined, bridge.getTurn('sess_img_tool').turnNonce)
     await step1Done
 
     const tc = step1Chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call').block
     const step2Done = (async () => {
       for await (const _ of adapter.stream({
-        provider: 'gemini-desktop',
+        provider: 'deepgemini',
         model: 'Gemini 3.1 Pro',
         sessionId: 'sess_img_tool',
         messages: [
