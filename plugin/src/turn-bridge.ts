@@ -291,7 +291,6 @@ export class ActiveTurnController {
   emittedStepsCount = 0
   emittedText = ''
   totalReasoning = ''
-  lastToolCallArrivedAt = 0
 
   constructor(
     readonly turnId: number,
@@ -472,7 +471,6 @@ export class ActiveTurnController {
         isError: true,
       })
     }
-    this.lastToolCallArrivedAt = Date.now()
     const callId = `gemini-mcp-${randomUUID()}`
     const argumentsJson = JSON.stringify(args)
     return new Promise<McpToolResult>((resolve, reject) => {

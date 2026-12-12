@@ -27,7 +27,7 @@ export {
   extractCleanGeminiSidebarTitle,
   isOwnMcpConfirmationCard,
   pickDenyCardButton,
-  pickSafeAllowCardButton,
+  pickMcpAllowCardButton,
 } from './adapter-classifiers.js'
 
 const ANCHOR_SIZES = [32, 20, 12, 8] as const

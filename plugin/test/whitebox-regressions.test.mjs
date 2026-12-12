@@ -481,8 +481,8 @@ test('P1-5: MCP tool call aborted inside coalescing window is skipped without em
       yield { type: 'started', chatId: 'chat_ghost', turnId: payload.turnId }
       setTimeout(() => {
         mcpResultPromise = registry.dispatchMcpToolCall('sess_ghost', 'bash', { command: 'rm -rf /tmp/x' }, callAbort.signal, registry.getTurn('sess_ghost').turnNonce)
-        // Abort inside the 35ms coalescing window
-        setTimeout(() => callAbort.abort(), 10)
+        // Abort before the queued batch is handed to DSH.
+        queueMicrotask(() => callAbort.abort())
       }, 10)
       await new Promise(r => setTimeout(r, 120))
       yield { type: 'done', chatId: 'chat_ghost', turnId: payload.turnId, reason: 'completed', markdown: 'no ghost tool' }
@@ -638,7 +638,7 @@ test('P2-11: dispatchConfirmationCard skips daemon.pressCard if signal aborts wh
     signal: ac.signal,
   })
   ac.abort()
-  resolveDecision('allow')
+  resolveDecision('deny')
   await new Promise(r => setTimeout(r, 20))
   assert.equal(pressCalls, 0)
   assert.equal(turn.pressedCards.has('ext_card_1'), false)

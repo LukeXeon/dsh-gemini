@@ -599,7 +599,6 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       modelCatalogPath: defaultModelCatalogPath,
       hostLlm: ctx.llm,
       logger: ctx.logger,
-      getInFlightMcpCalls: (sid?: string) => mcpRef?.inFlightCallsForSession(sid) ?? 0,
       onActiveToolsChange: (sessionKey, tools, token) => {
         toolCatalog.setActiveTurnTools(sessionKey, tools, token)
       },

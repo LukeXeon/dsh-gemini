@@ -42,7 +42,7 @@ flowchart TB
 
 ## 安装
 
-使用 macOS 14+、已登录且支持任务模式的 Gemini.app，以及带插件管理器的 DSH。当前组合包 `deepgemini@0.4.0` 声明 `engines.dsh = ^0.2.3-alpha.4`、Node.js `>=24.9.0`。Node.js 还需满足所用 DSH 版本的要求。
+使用 macOS 14+、已登录且支持任务模式的 Gemini.app，以及带插件管理器的 DSH。当前组合包 `deepgemini@0.4.1` 声明 `engines.dsh = ^0.2.3-alpha.4`、Node.js `>=24.9.0`。Node.js 还需满足所用 DSH 版本的要求。
 
 ### 通过 DSH 插件管理器安装
 
@@ -59,7 +59,7 @@ flowchart TB
 在插件管理器里输入本地 `.tgz` 的绝对路径，或从安装包所在目录运行以下命令。预编译包已包含原生组件，CPU 架构须与运行 DSH 的 Node.js 一致。
 
 ```bash
-dsh plugin --profile web add "file:$PWD/deepgemini-0.4.0.tgz"
+dsh plugin --profile web add "file:$PWD/deepgemini-0.4.1.tgz"
 ```
 
 首次启动 Web 服务用 `dsh web`。请保留本地安装包，方便 pnpm 重新安装依赖。需要自己生成安装包时，见[开发与验收](#开发与验收)。
@@ -177,7 +177,7 @@ sequenceDiagram
 flowchart TB
     C["Gemini 请求本地工具"]
     C -->|出现确认卡| M{"卡片匹配？"}
-    M -->|是| Y["允许本次调用"]
+    M -->|是| Y["优先选择始终允许"]
     M -->|否| N["不自动放行"]
     C -->|无需确认卡| R["MCP 服务校验凭据、会话、<br/>轮次和工具范围"]
     Y --> R
@@ -193,7 +193,7 @@ flowchart TB
 
 - **macOS 辅助功能**授权给 DeepGemini.app，用于观察和操作 Gemini 的界面。
 - **Gemini 完整文件访问**是本地连接器的持久权限。新建时核对读、写、执行三项。已存在的受限连接器会保留原权限，重新关联不会升级权限。需要变更时，移除对应连接器后重新添加，连接器 ID 会改变。
-- **Gemini 工具确认卡**需要匹配连接器名称和当前轮次的已知工具。如果卡片显示会话或轮次标识，插件也会核对这些字段。匹配后只选择本次允许。每张卡的等待上限约为 30 秒，工具交给 DSH 时重置计时，连续调用同名工具也能分别处理。
+- **Gemini 工具确认卡**需要匹配连接器名称和当前轮次的已知工具。如果卡片显示会话或轮次标识，插件也会核对这些字段。匹配后优先选择「始终允许」，由 Gemini 记住授权。如果当前卡片没有持久选项，则用可用的允许按钮继续。每张卡的等待上限约为 30 秒，工具交给 DSH 时重置计时，连续调用同名工具也能分别处理。
 - **DSH 项目策略**决定实际工具能否执行。Gemini 自带的公开网页搜索走 Gemini 自身的服务，不会生成 DSH 本地工具卡片。
 
 ## 数据与压缩
@@ -271,7 +271,7 @@ DG="$HOME/Applications/DeepGemini.app/Contents/MacOS/deepgemini-daemon"
 ```bash
 pnpm install --frozen-lockfile
 pnpm pack --pack-destination artifacts
-./scripts/test-package.sh artifacts/deepgemini-0.4.0.tgz
+./scripts/test-package.sh artifacts/deepgemini-0.4.1.tgz
 ```
 
 - **链接本地源码**　构建后运行 `dsh plugin --profile web add "link:$PWD"`。链接目标是含 `dsh.bundle` 的根目录。已经安装 Git 或压缩包版本时，修改本地源码不会自动更新那份安装。

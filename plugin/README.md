@@ -57,7 +57,7 @@ stateDiagram-v2
 
 1. [adapter-prompt.ts](src/adapter-prompt.ts) 和 [prompt-history.ts](src/prompt-history.ts) 生成 `<dsh-turn>` 头及本轮消息。`_dsh_sid` 指向会话，`_dsh_turn` 是该次提交的随机标识。原生守护进程另用数字 `turnId` 定位停止、按卡和观察操作。
 2. [mcp-bridge.ts](src/mcp-bridge.ts) 解析请求并取出路由字段。[index.ts](src/index.ts) 要求本地工具调用提供两个标识，检查成员的工具范围，再让 `TurnBridgeRegistry` 查找对应的活动轮次。工具目录的合并与每轮可用范围见 [mcp-tool-catalog.ts](src/mcp-tool-catalog.ts)。
-3. `enqueueToolCall` 为调用生成独立 ID。适配器可以把临近到达的多个调用一起交给 DSH，随后进入 `parkUntilNextStep`。只有 DSH 接手执行后，下一步才会携带结果。
+3. `enqueueToolCall` 为调用生成独立 ID。适配器在下一次事件循环中直接交付当前已排队的调用，不等待固定的合并时间，随后进入 `parkUntilNextStep`。只有 DSH 接手执行后，下一步才会携带结果。
 4. `deliverToolResults` 通过 `toolCallId` 或 `source.callId` 找到等待中的请求。[team-receipts.ts](src/team-receipts.ts) 只精简能识别的单段 JSON 成功回执，错误、多段内容和 `team_task_get` 原样保留。然后再附加符合条件的后台通知。
 5. 同一轮次恢复时继续消费事件流。若用户改令或策略变化需要重新提交，先停止旧轮次，结清未返回的 MCP 请求，再从消息历史构造新的增量请求。
 
@@ -66,7 +66,7 @@ stateDiagram-v2
 | 场景 | 当前行为 | 源码 |
 | --- | --- | --- |
 | 插件刚启用 | 普通会话提交前最多等约 45 秒，核对 `registered` 和本实例的 `configuredUrl`。只轮询健康状态 | [daemon-client.ts](src/daemon-client.ts) |
-| Gemini 等待确认 | 同一张卡持续等待约 30 秒会报错。新卡重新计时，进入工具步骤时清空计时和已按卡片集合 | [adapter-cards.ts](src/adapter-cards.ts) · [turn-bridge.ts](src/turn-bridge.ts) |
+| Gemini 等待确认 | 本连接器的已知工具优先选择「始终允许」。同一张卡持续等待约 30 秒会报错。新卡重新计时，进入工具步骤时清空计时和已按卡片集合 | [adapter-cards.ts](src/adapter-cards.ts) · [turn-bridge.ts](src/turn-bridge.ts) |
 | 工具需要长时间等待 | `wait_agent` 的等待参数限制为 10–15 秒。阻塞式 `job_output` 和能转后台的前台 `bash` 最长等待 15 秒 | [mcp-bridge.ts](src/mcp-bridge.ts) · [job-watchdog.ts](src/job-watchdog.ts) |
 
 ## 会话恢复

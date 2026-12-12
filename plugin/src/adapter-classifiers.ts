@@ -180,35 +180,24 @@ export function classifyGeminiFailureCode(message: string | undefined): string {
   return 'SERVER'
 }
 
-const CARD_DENY_RE = /cancel|deny|reject|decline|dismiss|block|\bstop\b|not\s+now|no\s+thanks|don[’']t\s+allow|\bno\b|取消|拒绝|拒絕|不允许|不允許|阻止|放弃|暂不|以后再说|暫時不要/i
-const CARD_ALWAYS_ALLOW_RE = /always|forever|remember|all\s+future|don'?t\s+ask|never\s+ask|permanently|auto[- ]?approve|始终|始終|永久|总是|全部允许|不再询问|一律允许|一律允許/i
-const CARD_ONE_TIME_ALLOW_RE = /allow\s*(?:once|this|now)?|run\s*(?:once|this|now)?|approve|confirm|continue|accept|proceed|\bok\b|\byes\b|允许(?:一次|本次)?|允許(?:一次|本次)?|仅此次允许|僅此次允許|运行|确认|同意|继续|繼續|确定|確定/i
-
-/**
- * Selects a safe one-time allow button from a Gemini confirmation card.
- *
- * Never selects deny/cancel buttons or scope-escalating buttons ("Always allow" / "始终允许"),
- * and never blindly falls back to `buttons[0]`.
- */
-export function pickSafeAllowCardButton(
-  buttons: ReadonlyArray<{ id: string; title: string }>,
-): { id: string; title: string } | undefined {
-  const candidates = buttons.filter((b) => {
-    const label = buttonLabel(b)
-    if (!label) return false
-    if (CARD_DENY_RE.test(label)) return false
-    if (CARD_ALWAYS_ALLOW_RE.test(label)) return false
-    return CARD_ONE_TIME_ALLOW_RE.test(label)
-  })
-  if (candidates.length === 0) return undefined
-  const explicitOnce = candidates.find(b =>
-    /once|this\s+time|一次|本次|此次/i.test(`${b.title} ${b.id}`),
-  )
-  return explicitOnce ?? candidates[0]
-}
+const CARD_DENY_RE = /cancel|deny|reject|decline|dismiss|block|\bstop\b|not\s+now|no\s+thanks|don[’']t\s+allow|do\s+not\s+allow|disallow|\bno\b|取消|拒绝|拒絕|不允许|不允許|阻止|放弃|暂不|以后再说|暫時不要/i
+const PERSISTENT_ALLOW = /\balways\s+allow\b|\ballow\s+always\b|始[终終]允[许許]|[总總]是允[许許]/i
+const ALLOW_ACTION = /\b(?:allow|run|approve|confirm|continue|accept|proceed|ok|yes)\b|允[许許]|运行|确认|同意|继续|繼續|确定|確定/i
 
 function buttonLabel(b: { id: string; title: string }): string {
   return [b.title, b.id.replace(/^tab_stop_/, '')].join(' ').replace(/[_-]/g, ' ').trim()
+}
+
+/** Only the verified DSH connector can use Gemini's persistent tool grant. */
+export function pickMcpAllowCardButton(buttons: Readonly<ConfirmCardEvent['buttons']>) {
+  let fallback
+  for (const button of buttons) {
+    const label = buttonLabel(button)
+    if (!button.id || CARD_DENY_RE.test(label)) continue
+    if (PERSISTENT_ALLOW.test(label)) return button
+    if (!fallback && ALLOW_ACTION.test(label)) fallback = button
+  }
+  return fallback
 }
 
 export function pickDenyCardButton(buttons: ConfirmCardEvent['buttons']) {

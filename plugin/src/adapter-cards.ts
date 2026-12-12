@@ -1,8 +1,9 @@
+import { setImmediate } from 'node:timers/promises'
 import type { ConfirmCardEvent, DaemonClient } from './daemon-client.js'
 import {
   isOwnMcpConfirmationCard,
   pickDenyCardButton,
-  pickSafeAllowCardButton,
+  pickMcpAllowCardButton,
 } from './adapter-prompt.js'
 import type { ActiveTurnController, PendingToolCall } from './turn-bridge.js'
 
@@ -17,7 +18,7 @@ export function dispatchConfirmationCard(params: {
   daemon: DaemonClient
   mcpServerName: string
   knownToolNames: ReadonlySet<string>
-  decideExternalCardApproval?: (ctx: ExternalCardApprovalContext) => Promise<'allow' | 'deny' | 'ignore'>
+  decideExternalCardApproval?: (ctx: ExternalCardApprovalContext) => Promise<'deny' | 'ignore'>
   turn: ActiveTurnController
   sid: string | undefined
   chatId: string
@@ -51,7 +52,7 @@ export function dispatchConfirmationCard(params: {
   }
   const cardKey = card.key
   if (isOwnMcpConfirmationCard(card, mcpServerName, knownToolNames, sid, turn.turnNonce)) {
-    const allowBtn = pickSafeAllowCardButton(card.buttons)
+    const allowBtn = pickMcpAllowCardButton(card.buttons)
     if (!allowBtn || isAborted()) return
     turn.pressedCards.add(cardKey)
     void daemon.pressCard(chatId, cardKey, allowBtn.id, turn.turnId).then((ok) => {
@@ -77,10 +78,8 @@ export function dispatchConfirmationCard(params: {
         turn.pressedCards.delete(cardKey)
         return
       }
-      if (decision === 'ignore') return
-      const targetBtn = decision === 'allow'
-        ? pickSafeAllowCardButton(card.buttons)
-        : pickDenyCardButton(card.buttons)
+      if (decision !== 'deny') return
+      const targetBtn = pickDenyCardButton(card.buttons)
       if (!targetBtn) return
       if (isAborted()) {
         turn.pressedCards.delete(cardKey)
@@ -97,23 +96,9 @@ export function dispatchConfirmationCard(params: {
 export async function coalesceIncomingToolCalls(
   turn: ActiveTurnController,
   firstCall: PendingToolCall,
-  getInFlightMcpCalls?: (sid?: string) => number,
-  signal?: AbortSignal,
 ): Promise<PendingToolCall[]> {
-  const batch: PendingToolCall[] = firstCall.aborted ? [] : [firstCall]
-  const deadline = Date.now() + 220
-  await new Promise(r => setTimeout(r, 35))
-  batch.push(...turn.drainQueuedToolCalls())
-
-  while (!signal?.aborted && Date.now() < deadline) {
-    const liveCount = batch.reduce((acc, c) => acc + (c.aborted ? 0 : 1), 0)
-    const inFlight = getInFlightMcpCalls?.(turn.sessionId) ?? 0
-    const quietMs = Date.now() - turn.lastToolCallArrivedAt
-    const awaitingMore = inFlight > (turn.awaitingResults.size + liveCount)
-      || (liveCount > 1 && quietMs < 45)
-    if (!awaitingMore) break
-    await new Promise(r => setTimeout(r, 15))
-    batch.push(...turn.drainQueuedToolCalls())
-  }
-  return batch.filter(c => !c.aborted)
+  // Batch callbacks already queued for this session. A later callback stays
+  // in the turn queue for the next step. Never sleep waiting for a sibling.
+  await setImmediate()
+  return [firstCall, ...turn.drainQueuedToolCalls()].filter(call => !call.aborted)
 }

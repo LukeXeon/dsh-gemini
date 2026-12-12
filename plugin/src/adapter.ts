@@ -60,7 +60,7 @@ import {
   isOwnMcpConfirmationCard,
   materializeImages,
   pickDenyCardButton,
-  pickSafeAllowCardButton,
+  pickMcpAllowCardButton,
   type GeminiReplayState,
 } from './adapter-prompt.js'
 import { buildReplayEnvelope, resolveFinalReplayState } from './turn-replay.js'
@@ -93,7 +93,7 @@ export {
   isGeminiReplayState,
   isOwnMcpConfirmationCard,
   pickDenyCardButton,
-  pickSafeAllowCardButton,
+  pickMcpAllowCardButton,
   type ActiveSessionRegistry,
   type ExternalCardApprovalContext,
   type GeminiReplayState,
@@ -114,9 +114,8 @@ export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
     warn(message: string): void
     debug?(message: string): void
   }
-  getInFlightMcpCalls?: (sid?: string) => number
   onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined, token?: symbol) => void
-  decideExternalCardApproval?: (ctx: ExternalCardApprovalContext) => Promise<'allow' | 'deny' | 'ignore'>
+  decideExternalCardApproval?: (ctx: ExternalCardApprovalContext) => Promise<'deny' | 'ignore'>
 }
 
 /**
@@ -134,12 +133,11 @@ export class DeepGeminiAdapter {
   private readonly streamIdleTimeoutMs: number
   private readonly freeAuxClient?: FreeAuxClient
   private readonly logger?: AdapterExtraOptions['logger']
-  private readonly getInFlightMcpCalls?: (sid?: string) => number
   private readonly pendingDeferredReminders = new Map<string, string[]>()
   private readonly onActiveToolsChange?: (sessionKey: string, tools: readonly DshToolDefinition[] | undefined, token?: symbol) => void
   private readonly decideExternalCardApproval?: (
     ctx: ExternalCardApprovalContext,
-  ) => Promise<'allow' | 'deny' | 'ignore'>
+  ) => Promise<'deny' | 'ignore'>
 
   constructor(
     private readonly daemon: DaemonClient,
@@ -162,7 +160,6 @@ export class DeepGeminiAdapter {
       ? extraOptions.streamIdleTimeoutMs
       : DEFAULT_STREAM_IDLE_TIMEOUT_MS
     this.logger = extraOptions.logger
-    this.getInFlightMcpCalls = extraOptions.getInFlightMcpCalls
     this.onActiveToolsChange = extraOptions.onActiveToolsChange
     this.decideExternalCardApproval = extraOptions.decideExternalCardApproval
     this.freeAuxClient = extraOptions.freeAuxClient ?? (
@@ -671,13 +668,7 @@ export class DeepGeminiAdapter {
             finishedReason = 'aborted'
             break
           }
-          const batch = await coalesceIncomingToolCalls(
-            turn,
-            item.call,
-            this.getInFlightMcpCalls,
-            options.signal,
-          )
-          const activeBatch = batch.filter(c => !c.aborted)
+          const activeBatch = await coalesceIncomingToolCalls(turn, item.call)
           if (options.signal?.aborted) {
             for (const c of activeBatch) {
               if (!c.aborted) turn.awaitingResults.set(c.callId, c)

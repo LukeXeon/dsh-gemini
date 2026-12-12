@@ -427,7 +427,7 @@ export class McpBridgeServer {
 
   private createSdkServer(requestSignal: AbortSignal): McpServer {
     const mcp = new McpServer(
-      { name: 'deepgemini-bridge', version: '0.4.0' },
+      { name: 'deepgemini-bridge', version: '0.4.1' },
       { capabilities: { tools: { listChanged: true } } },
     )
     mcp.oninitialized = () => {

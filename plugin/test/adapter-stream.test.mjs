@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { DaemonClient } from '../dist/daemon-client.js'
-import { DeepGeminiAdapter, TurnBridgeRegistry, computeMarkdownDelta, pickSafeAllowCardButton } from '../dist/adapter.js'
+import { DeepGeminiAdapter, TurnBridgeRegistry, computeMarkdownDelta, pickMcpAllowCardButton } from '../dist/adapter.js'
 import { createHttpBackedXpcTransport } from './helpers.mjs'
 
 test('DeepGeminiAdapter streams reasoning+text, materializes images, persists replayState, and mirrors Gemini.app native sidebar titles', async () => {
@@ -644,7 +644,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
     sseHolders[0].end()
     await step2Done
 
-    // 2. Abort during 35ms coalescing window must NOT yield tool-calls and must stop Gemini.
+    // 2. Abort before the pending batch is emitted must NOT yield tool-calls and must stop Gemini.
     const ac = new AbortController()
     const abortChunks = []
     const abortPromise = (async () => {
@@ -660,7 +660,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
     })()
     await new Promise(r => setTimeout(r, 30))
     const pAbort = registry.dispatchMcpToolCall('sess_abort_window', 'bash', { command: 'echo hi' }, undefined, registry.getTurn('sess_abort_window').turnNonce)
-    setTimeout(() => ac.abort(), 10)
+    queueMicrotask(() => ac.abort())
     await abortPromise
     const abortRes = await pAbort
     assert.equal(abortRes.isError, true)
@@ -711,63 +711,22 @@ test('computeMarkdownDelta handles AX code-widget fence reflows and post-tool bu
   assert.equal(r2.nextBaseline, postTool)
 })
 
-test('pickSafeAllowCardButton skips Always allow / deny buttons and never falls back blindly', () => {
-  // Always allow appears before Allow once -> must pick Allow once
-  assert.deepEqual(
-    pickSafeAllowCardButton([
-      { id: 'card-always', title: 'Always allow' },
-      { id: 'card-once', title: 'Allow once' },
-      { id: 'card-cancel', title: 'Cancel' },
-    ]),
-    { id: 'card-once', title: 'Allow once' },
-  )
-
-  // Chinese localized labels: 始终允许 appears first -> must pick 仅此次允许
-  assert.deepEqual(
-    pickSafeAllowCardButton([
-      { id: 'btn-1', title: '始终允许' },
-      { id: 'btn-2', title: '允许' },
-      { id: 'btn-3', title: '仅此次允许' },
-      { id: 'btn-4', title: '拒绝' },
-    ]),
-    { id: 'btn-3', title: '仅此次允许' },
-  )
-
-  // Always allow encoded in button id even when title is generic
-  assert.deepEqual(
-    pickSafeAllowCardButton([
-      { id: 'card_always_allow', title: '允许' },
-      { id: 'card_allow_once', title: '允许' },
-    ]),
-    { id: 'card_allow_once', title: '允许' },
-  )
-
-  // Only Always allow + Cancel -> must return undefined (never fall back to buttons[0])
-  assert.equal(
-    pickSafeAllowCardButton([
-      { id: 'card-always', title: 'Always allow' },
-      { id: 'card-cancel', title: 'Cancel' },
-    ]),
-    undefined,
-  )
-
-  // Unknown non-allow buttons -> must return undefined
-  assert.equal(
-    pickSafeAllowCardButton([
-      { id: 'card-delete', title: 'Delete workspace' },
-      { id: 'card-cancel', title: '取消' },
-    ]),
-    undefined,
-  )
-
-  // Standard Run / Cancel pair -> picks Run
-  assert.deepEqual(
-    pickSafeAllowCardButton([
-      { id: 'card-cancel', title: 'Cancel' },
-      { id: 'card-run', title: 'Run' },
-    ]),
-    { id: 'card-run', title: 'Run' },
-  )
+test('DSH picks a persistent grant independent of order, locale and shortcut suffixes', () => {
+  const once = { id: 'card_allow_once', title: 'Allow once' }
+  const deny = { id: 'tab_stop_不允许', title: '不允许' }
+  for (const grant of [
+    { id: 'card-always', title: 'Always allow' },
+    { id: 'card_always_allow', title: '允许' },
+    { id: 'tab_stop_始终允许', title: '始终允许，键盘快捷键为 Shift Command Return' },
+    { id: 'tab_stop_始終允許', title: '始終允許' },
+  ]) {
+    for (const group of [[deny, once, grant], [grant, once], [grant, deny]]) {
+      assert.equal(pickMcpAllowCardButton(group), grant)
+    }
+  }
+  assert.equal(pickMcpAllowCardButton([deny, once]), once)
+  assert.equal(pickMcpAllowCardButton([deny, { id: 'x', title: 'Always deny' },
+    { id: 'y', title: 'Delete workspace' }, { id: 'tab_stop_Do not allow', title: 'Do not allow' }]), undefined)
 })
 
 test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFLOAD_REQUIRED above 10 images, and gates confirmation card ownership', async () => {
@@ -809,7 +768,7 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
           toolDisplay: 'client:run_command',
           details: 'rm -rf /tmp/foo',
           buttons: [
-            { id: 'ext_allow', title: 'Allow once' },
+            { id: 'ext_allow', title: 'Always allow' },
             { id: 'ext_cancel', title: 'Cancel' },
           ],
         },
@@ -825,7 +784,8 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
           title: 'Dsh',
           toolDisplay: 'custom plugin read',
           buttons: [
-            { id: 'dsh_allow', title: 'Allow once' },
+            { id: 'dsh_once', title: 'Allow once' },
+            { id: 'dsh_allow', title: 'Always allow' },
             { id: 'dsh_cancel', title: 'Cancel' },
           ],
         },

@@ -6,7 +6,7 @@ import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
-import { isOwnMcpConfirmationCard, pickDenyCardButton, pickSafeAllowCardButton } from '../dist/adapter-classifiers.js'
+import { isOwnMcpConfirmationCard, pickDenyCardButton, pickMcpAllowCardButton } from '../dist/adapter-classifiers.js'
 import { dispatchConfirmationCard } from '../dist/adapter-cards.js'
 
 const buttons = [
@@ -21,12 +21,12 @@ test('native AX card uses the connector heading, disclosure and semantic part of
   const english = ["Don't allow", 'Allow once', 'Always allow'].map(title => ({
     id: 'tab_stop_' + title, title: title + '，键盘快捷键为 Command Return',
   }))
-  assert.equal(pickSafeAllowCardButton(english), english[1])
+  assert.equal(pickMcpAllowCardButton(english), english[2])
   assert.equal(pickDenyCardButton(english), english[0])
-  assert.equal(pickSafeAllowCardButton(buttons), buttons[1])
+  assert.equal(pickMcpAllowCardButton(buttons), buttons[2])
   assert.equal(pickDenyCardButton(buttons.slice(1)), undefined)
   assert.equal(pickDenyCardButton(buttons.toReversed()), buttons[0])
-  assert.equal(pickSafeAllowCardButton([buttons[2], buttons[0]]), undefined)
+  assert.equal(pickMcpAllowCardButton([buttons[2], buttons[0]]), buttons[2])
   const own = c => isOwnMcpConfirmationCard(c, 'TestConnector', known, 'session', 'abc')
   assert.ok(own(card))
   assert.ok(own({ ...card, details: '• dsh sid: session\n• dsh turn: abc\n• Word: EXAMPLE' }))
@@ -43,7 +43,7 @@ test('consecutive identical approvals reset only after the card disappears', asy
     turn: { turnId: 9, pressedCards: new Set() }, sid: 'session', chatId: 'chat',
   }
   for (const next of [card, card, null, card]) dispatchConfirmationCard({ ...args, card: next })
-  assert.deepEqual(pressed, Array(2).fill(['chat', card.key, 'tab_stop_允许一次', 9]))
+  assert.deepEqual(pressed, Array(2).fill(['chat', card.key, 'tab_stop_始终允许', 9]))
 })
 
 test('Gemini stdio clients can discover once, then invoke directly after a bridge port change', { timeout: 15000 }, async () => {
