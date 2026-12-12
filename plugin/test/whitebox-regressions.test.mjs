@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../dist/index.js'
 import {
-  GeminiDesktopAdapter,
+  DeepGeminiAdapter,
   isGeminiReplayState,
   isOwnMcpConfirmationCard,
 } from '../dist/adapter.js'
@@ -64,7 +64,7 @@ test('P0-1a: retryWithFreshChat releases session lock and concurrency slot on ma
   }
 
   const registry = new TurnBridgeRegistry()
-  const adapter = new GeminiDesktopAdapter(mockDaemon, registry, () => attachments, 'dsh')
+  const adapter = new DeepGeminiAdapter(mockDaemon, registry, () => attachments, 'dsh')
   const imgBlock = {
     type: 'image',
     attachment: { attachmentId: 'img_1', mediaType: 'image/png', width: 1, height: 1, bytes: 8 },
@@ -124,7 +124,7 @@ test('P0-1b: multi-step turn unconditionally clears activeTurnTools on completio
     async pressCard() { return true },
   }
 
-  const adapter = new GeminiDesktopAdapter(
+  const adapter = new DeepGeminiAdapter(
     mockDaemon,
     registry,
     () => undefined,
@@ -188,7 +188,7 @@ test('P0-2: runEphemeralAuxiliaryStream emits TIMEOUT error when idle timeout cl
       async deleteChat() { return true },
     }
 
-    const adapter = new GeminiDesktopAdapter(
+    const adapter = new DeepGeminiAdapter(
       mockDaemon,
       new TurnBridgeRegistry(),
       () => undefined,
@@ -490,7 +490,7 @@ test('P1-5: MCP tool call aborted inside coalescing window is skipped without em
     async pressCard() { return true },
   }
 
-  const adapter = new GeminiDesktopAdapter(mockDaemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(mockDaemon, registry, () => undefined, 'dsh')
   const chunks = await drainStream(adapter, {
     provider: 'gemini-desktop',
     model: 'Gemini 3.1 Pro',
@@ -508,7 +508,7 @@ test('P1-5: MCP tool call aborted inside coalescing window is skipped without em
 test('P1-6: spawnTarget attaches error listener so async ENOENT never crashes host process', async () => {
   const warnings = []
   spawnTarget(
-    { kind: 'bin', path: '/nonexistent/dsh-gemini-whitebox-test-binary-404' },
+    { kind: 'bin', path: '/nonexistent/deepgemini-whitebox-test-binary-404' },
     { warn: (msg) => warnings.push(msg) },
   )
   for (let i = 0; i < 40 && warnings.length === 0; i++) {
@@ -802,7 +802,7 @@ test('P2-13: SessionTitleTracker.dispose stops post-turn polling and session-una
 })
 
 test('P2-14: SessionSyncStore and persistModelCatalog clean up orphan .tmp files on rename failure and enforce 0700/0600 modes', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-atomic-'))
+  const dir = await mkdtemp(join(tmpdir(), 'deepgemini-atomic-'))
   try {
     // Create directories at the target file paths so renameSync(tmp, target) throws EISDIR
     const syncTargetDir = join(dir, 'sync-as-dir.json')

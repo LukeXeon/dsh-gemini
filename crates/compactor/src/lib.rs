@@ -383,7 +383,7 @@ mod tests {
             "messages": msgs,
             "maxChars": 3200,
             "archiveInfo": {
-                "path": "/tmp/dsh-gemini-compaction/sess_rs/compact-1.md",
+                "path": "/tmp/deepgemini-compaction/sess_rs/compact-1.md",
                 "messageCount": 42,
                 "lineCount": 180
             }
@@ -402,7 +402,7 @@ mod tests {
         );
         assert!(out.contains("clippy error: unused variable x"));
         assert!(out.contains("解析 apply_patch、todo_write"));
-        assert!(out.contains("/tmp/dsh-gemini-compaction/sess_rs/compact-1.md"));
+        assert!(out.contains("/tmp/deepgemini-compaction/sess_rs/compact-1.md"));
         let repeat_count = out.matches("正在检查第 ").count();
         assert!(
             repeat_count <= 2,

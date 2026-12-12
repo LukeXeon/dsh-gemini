@@ -2,8 +2,9 @@ import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { launchAgentLabel } from './installation.js'
 
-export const DEFAULT_XPC_SERVICE_NAME = 'io.dsh.gemini-daemon.xpc'
+export const DEFAULT_XPC_SERVICE_NAME = launchAgentLabel() + '.xpc'
 
 export interface XpcStreamLike {
   readonly initialReply: string
@@ -38,13 +39,13 @@ export function setXpcTransportFactoryForTest(
 function resolveAddonPath(): string {
   const here = dirname(fileURLToPath(import.meta.url))
   const candidates = [
-    resolve(here, '..', 'native', 'dsh-gemini-xpc.node'),
-    resolve(here, '..', '..', 'native', 'dsh-gemini-xpc.node'),
+    resolve(here, '..', 'native', 'deepgemini-xpc.node'),
+    resolve(here, '..', '..', 'native', 'deepgemini-xpc.node'),
   ]
   for (const p of candidates) {
     if (existsSync(p)) return p
   }
-  return join(resolve(here, '..', 'native'), 'dsh-gemini-xpc.node')
+  return join(resolve(here, '..', 'native'), 'deepgemini-xpc.node')
 }
 
 export function loadNativeXpcBinding(): NativeBindingModule {

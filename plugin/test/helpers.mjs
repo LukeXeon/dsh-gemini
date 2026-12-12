@@ -31,7 +31,7 @@ export function createHttpBackedXpcTransport(baseUrl, getAuthToken) {
     }
   }
   return {
-    serviceName: 'io.dsh.gemini-daemon.xpc.test',
+    serviceName: 'io.deepgemini.daemon.xpc.test',
     async request(method, payloadJson, timeoutMs) {
       const payload = payloadJson ? JSON.parse(payloadJson) : {}
       const r = route(method, payload)
@@ -121,7 +121,7 @@ export function createMcpCaptureXpcTransport(overrides = {}) {
   return {
     registrations,
     transport: {
-      serviceName: 'io.dsh.gemini-daemon.xpc.test',
+      serviceName: 'io.deepgemini.daemon.xpc.test',
       async request(method, payloadJson) {
         const payload = payloadJson ? JSON.parse(payloadJson) : {}
         if (overrides[method]) {

@@ -1,8 +1,9 @@
 {
-  "name": "@dsh-gemini/daemon-web",
-  "version": "0.1.0",
+  "name": "@deepgemini/daemon-web",
+  "version": "0.3.0",
   "private": true,
-  "description": "React + TypeScript frontend for the DSH Gemini macOS Tauri control panel",
+  "packageManager": "pnpm@11.28.5",
+  "description": "React + TypeScript frontend for the DeepGemini macOS Tauri control panel",
   "type": "module",
   "scripts": {
     "dev": "vite",

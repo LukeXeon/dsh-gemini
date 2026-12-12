@@ -163,12 +163,12 @@ async function* runBusyOrUnboundCompactionFallback(
 ): AsyncIterable<StreamChunk> {
   if (deps.freeAuxClient) {
     deps.logger?.debug?.(
-      `dsh-gemini compaction routing to free auxiliary cascade for session ${sessionLabel} (reason=${reason})`,
+      `deepgemini compaction routing to free auxiliary cascade for session ${sessionLabel} (reason=${reason})`,
     )
     const outcome = await deps.freeAuxClient.completeCompaction(options)
     if (outcome.ok) {
       deps.logger?.debug?.(
-        `dsh-gemini compaction succeeded via free auxiliary model (${outcome.source}) for session ${sessionLabel}`,
+        `deepgemini compaction succeeded via free auxiliary model (${outcome.source}) for session ${sessionLabel}`,
       )
       const finalText = archiveInfo
         ? `${outcome.text}\n\n${formatCompactionArchiveHint(archiveInfo)}`
@@ -181,11 +181,11 @@ async function* runBusyOrUnboundCompactionFallback(
       return
     }
     deps.logger?.debug?.(
-      `dsh-gemini free auxiliary cascade unavailable (${outcome.message}); falling back to local compactor for session ${sessionLabel}`,
+      `deepgemini free auxiliary cascade unavailable (${outcome.message}); falling back to local compactor for session ${sessionLabel}`,
     )
   } else {
     deps.logger?.debug?.(
-      `dsh-gemini compaction falling back to local compactor for session ${sessionLabel} (reason=${reason})`,
+      `deepgemini compaction falling back to local compactor for session ${sessionLabel} (reason=${reason})`,
     )
   }
   const localSummary = buildStructuredCompactionSummary(
@@ -327,7 +327,7 @@ export async function* runCompactionStream(
         break
       }
       if (ev.type === 'error') {
-        errorMessage = ev.message || 'Gemini Desktop compaction stream error'
+        errorMessage = ev.message || 'DeepGemini compaction stream error'
         if (isMissingChatError(ev.message)) {
           deps.syncStore.markChatMissing(boundChatId, compactSid)
         }
@@ -363,7 +363,7 @@ export async function* runCompactionStream(
       aborted = true
     } else {
       const msg = err instanceof Error ? err.message : String(err)
-      errorMessage = msg || 'Gemini Desktop compaction stream failed'
+      errorMessage = msg || 'DeepGemini compaction stream failed'
       if (isMissingChatError(msg)) {
         deps.syncStore.markChatMissing(boundChatId, compactSid)
       }
@@ -386,7 +386,7 @@ export async function* runCompactionStream(
     if (blockOpened) {
       yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedSummary } }
     }
-    yield finishError('Gemini Desktop compaction timed out waiting for response', 'TIMEOUT')
+    yield finishError('DeepGemini compaction timed out waiting for response', 'TIMEOUT')
     return
   }
 
@@ -400,7 +400,7 @@ export async function* runCompactionStream(
 
   if (blockOpened && (!completed || errorMessage)) {
     yield { type: 'block-end', index: 0, block: { type: 'text', text: emittedSummary } }
-    yield finishError(errorMessage ?? 'Gemini Desktop compaction stream ended unexpectedly')
+    yield finishError(errorMessage ?? 'DeepGemini compaction stream ended unexpectedly')
     return
   }
 
@@ -556,7 +556,7 @@ export async function* runEphemeralAuxiliaryStream(
     }
   } catch (err: unknown) {
     if (timedOut) {
-      errorMessage = 'Gemini Desktop auxiliary request timed out waiting for response'
+      errorMessage = 'DeepGemini auxiliary request timed out waiting for response'
     } else if (options.signal?.aborted || sseAbort.signal.aborted) {
       aborted = true
     } else {
@@ -588,7 +588,7 @@ export async function* runEphemeralAuxiliaryStream(
 
   if (timedOut) {
     yield finishError(
-      errorMessage ?? 'Gemini Desktop auxiliary request timed out waiting for response',
+      errorMessage ?? 'DeepGemini auxiliary request timed out waiting for response',
       'TIMEOUT',
     )
     return
@@ -605,7 +605,7 @@ export async function* runEphemeralAuxiliaryStream(
   }
 
   if (!emittedText.trim()) {
-    yield finishError('Gemini Desktop returned an empty response', 'EMPTY_RESPONSE')
+    yield finishError('DeepGemini returned an empty response', 'EMPTY_RESPONSE')
     return
   }
 

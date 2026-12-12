@@ -37,7 +37,7 @@ test('apply() registers adapter without slash commands, starts MCP bridge, and c
 
   apply(mockCtx, { autoRegisterMcp: false, autoStartDaemon: false })
   assert.deepEqual(registered.providers, ['gemini-desktop'])
-  assert.equal(registered.adapter.providerInfo('gemini-desktop').name, 'Gemini Desktop')
+  assert.equal(registered.adapter.providerInfo('gemini-desktop').name, 'DeepGemini')
   assert.equal(registeredCmd, null)
   for (const c of cleanups) c()
   assert.equal(disposedAdapter, true)
@@ -220,7 +220,7 @@ test('Session lifecycle events stop running chats, clean archived Gemini chats (
   }
 })
 
-test('WebServer /dsh-gemini/status route and client.js composer dock slot integrate cleanly without leaking secrets', async () => {
+test('WebServer /deepgemini/status route and client.js composer dock slot integrate cleanly without leaking secrets', async () => {
   let registeredRoute = null
   const cleanups = []
 
@@ -278,7 +278,7 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
     agentDefaultModel: { currentSelection: () => ({ provider: 'gemini-desktop', model: 'Gemini 3.1 Pro' }) },
     webServer: {
       register(route) {
-        if (route.path === '/dsh-gemini/status') registeredRoute = route
+        if (route.path === '/deepgemini/status') registeredRoute = route
         return () => {
           if (registeredRoute === route) registeredRoute = null
         }
@@ -316,9 +316,9 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
   for (let i = 0; i < 30 && !statusNegotiatedToken; i++) await new Promise(r => setTimeout(r, 15))
 
   try {
-    assert.ok(registeredRoute, '/dsh-gemini/status route must be registered on webServer')
+    assert.ok(registeredRoute, '/deepgemini/status route must be registered on webServer')
     assert.equal(registeredRoute.auth, 'required')
-    assert.equal(registeredRoute.path, '/dsh-gemini/status')
+    assert.equal(registeredRoute.path, '/deepgemini/status')
 
     // Invoke route handler and verify response payload + zero secret leakage
     let statusCode = 0
@@ -364,7 +364,7 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
     const runner = new Function('window', 'navigator', clientCode)
     runner(fakeWindow, { language: 'zh-CN' })
     assert.ok(loadedModule)
-    assert.equal(loadedModule.id, '@dsh-gemini/plugin')
+    assert.equal(loadedModule.id, 'deepgemini')
 
     const clientPlugin = loadedModule.factory((id) => {
       assert.equal(id, 'react')
@@ -403,12 +403,12 @@ test('WebServer /dsh-gemini/status route and client.js composer dock slot integr
         },
       },
     })
-    assert.equal(slotRegs.get('conversation.composer.dock')?.spec.id, 'dsh-gemini-status')
-    assert.equal(slotRegs.get('shell.quota-notice')?.spec.id, 'dsh-gemini-quota-notice')
+    assert.equal(slotRegs.get('conversation.composer.dock')?.spec.id, 'deepgemini-status')
+    assert.equal(slotRegs.get('shell.quota-notice')?.spec.id, 'deepgemini-quota-notice')
     assert.equal(typeof slotRegs.get('shell.quota-notice')?.spec.select, 'function')
-    assert.deepEqual(localeRegs, ['dsh-gemini:en', 'dsh-gemini:zh'])
+    assert.deepEqual(localeRegs, ['deepgemini:en', 'deepgemini:zh'])
 
-    // Verify SSE negotiation on `/dsh-gemini/status` when Accept: text/event-stream is sent
+    // Verify SSE negotiation on `/deepgemini/status` when Accept: text/event-stream is sent
     let sseCode = 0
     let sseChunks = ''
     let sseCloseCb = null
@@ -451,7 +451,7 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
     }
     // Evaluate client.js in-process against the mock __ModuleLoader__
     new Function(clientSrc)()
-    assert.ok(loadedModule && loadedModule.id === '@dsh-gemini/plugin')
+    assert.ok(loadedModule && loadedModule.id === 'deepgemini')
 
     let currentHooks = []
     let stateValues = []
@@ -540,7 +540,7 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
     const first = renderWithProps()
     assert.equal(first.tree, null)
 
-    // Render 2: after `/dsh-gemini/status` resolves (`status !== null` -> renders pill)
+    // Render 2: after `/deepgemini/status` resolves (`status !== null` -> renders pill)
     stateValues[0] = {
       provider: 'gemini-desktop',
       defaultProvider: 'gemini-desktop',
@@ -595,8 +595,8 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
     }
     const styleNode = opened.tree.children.find(c => c && c.type === 'style')
     const cssText = styleNode ? serialize(styleNode) : ''
-    assert.ok(cssText.includes('anchor-name:--dsh-gemini-status'), 'Should anchor pill via CSS Anchor Positioning')
-    assert.ok(cssText.includes('position-anchor:--dsh-gemini-status'), 'Popover should bind to pill anchor without frame-1 jump')
+    assert.ok(cssText.includes('anchor-name:--deepgemini-status'), 'Should anchor pill via CSS Anchor Positioning')
+    assert.ok(cssText.includes('position-anchor:--deepgemini-status'), 'Popover should bind to pill anchor without frame-1 jump')
     assert.ok(cssText.includes('var(--dsw-specific-menu)'), 'Popover should match DSH native menu surface token')
     assert.ok(cssText.includes('var(--dsw-elevation-prominent)'), 'Popover should match DSH native prominent elevation shadow')
 
@@ -604,7 +604,7 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
     const dialogNode = portalNode && portalNode.children ? portalNode.children[0] : portalNode
     assert.equal(dialogNode.props.role, 'dialog')
     assert.equal(dialogNode.props.style, undefined, 'Should not set stale left:16px inline coordinates before measurement')
-    const expandBtn = findNode(dialogNode, n => n.type === 'button' && n.props?.['data-dsh-gemini-expand'] === 'true')
+    const expandBtn = findNode(dialogNode, n => n.type === 'button' && n.props?.['data-deepgemini-expand'] === 'true')
     assert.ok(expandBtn, 'Popover header should render an expand button next to Gemini title')
     const dialogText = serialize(dialogNode)
     assert.ok(dialogText.includes('85%'), 'Popover should display quota percentage')
@@ -616,20 +616,20 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
     // Render 4: expand into in-tab framed iframe modal and verify collapse/close controls
     stateValues[1] = 'expanded'
     stateValues[2] = 'open'
-    stateValues[4] = '/dsh-gemini/ui/?embed=1&theme=dark'
+    stateValues[4] = '/deepgemini/ui/?embed=1&theme=dark'
     const expandedRender = renderWithProps()
     const modalPortal = expandedRender.tree.children[expandedRender.tree.children.length - 1]
     const modalRoot = modalPortal && modalPortal.children ? modalPortal.children[0] : modalPortal
-    assert.equal(modalRoot.props['data-dsh-gemini-modal'], 'true')
+    assert.equal(modalRoot.props['data-deepgemini-modal'], 'true')
     const iframeNode = findNode(modalRoot, n => n.type === 'iframe')
     assert.ok(iframeNode, 'Expanded modal should render an iframe')
-    assert.equal(iframeNode.props.src, '/dsh-gemini/ui/?embed=1&theme=dark')
+    assert.equal(iframeNode.props.src, '/deepgemini/ui/?embed=1&theme=dark')
     assert.ok(
-      findNode(modalRoot, n => n.type === 'button' && n.props?.['data-dsh-gemini-collapse'] === 'true'),
+      findNode(modalRoot, n => n.type === 'button' && n.props?.['data-deepgemini-collapse'] === 'true'),
       'Expanded modal outer frame should provide a collapse button',
     )
     assert.ok(
-      findNode(modalRoot, n => n.type === 'button' && n.props?.['data-dsh-gemini-close'] === 'true'),
+      findNode(modalRoot, n => n.type === 'button' && n.props?.['data-deepgemini-close'] === 'true'),
       'Expanded modal outer frame should provide a close button',
     )
   } finally {
@@ -638,7 +638,7 @@ test('client.js GeminiComposerPill preserves identical React hook order across n
   }
 })
 
-test('apply() registers /dsh-gemini/status inside webServer inject scope effect and disposes when that scope unloads', () => {
+test('apply() registers /deepgemini/status inside webServer inject scope effect and disposes when that scope unloads', () => {
   let registered = 0
   let disposed = 0
   let webScopeEffectCleanup = null

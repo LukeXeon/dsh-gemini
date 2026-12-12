@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DaemonClient } from '../dist/daemon-client.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry, classifyGeminiFailureCode } from '../dist/adapter.js'
+import { DeepGeminiAdapter, TurnBridgeRegistry, classifyGeminiFailureCode } from '../dist/adapter.js'
 import { createHttpBackedXpcTransport } from './helpers.mjs'
 
 test('Aborted turn after daemon started reuses chatId and does not re-concatenate the aborted message', async () => {
@@ -48,7 +48,7 @@ test('Aborted turn after daemon started reuses chatId and does not re-concatenat
 
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
-    const adapter = new GeminiDesktopAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
 
     // Case 1: First turn delivered to Gemini (`started` received), then aborted before any output.
     const ac1 = new AbortController()
@@ -237,7 +237,7 @@ test('SessionTurnQueue allows concurrent sessions A + B and auxiliary turns via 
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`, () => 'daemon-secret-123'))
     const registry = new TurnBridgeRegistry()
-    const adapter = new GeminiDesktopAdapter(
+    const adapter = new DeepGeminiAdapter(
       client,
       registry,
       () => undefined,
@@ -411,7 +411,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
 
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
-    const adapter = new GeminiDesktopAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
 
     // 1. Parent session turn 1 creates chat_gen_1
     const parentChunks = []
@@ -553,7 +553,7 @@ test('Adapter isolates subagent_fork from parent chatId, fakes /compact without 
 })
 
 test('First-message blind-spot abort, concurrent session-title deferral, no-chatId environment preservation, and disk sync persistence across restarts', async () => {
-  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-gemini-sync-test-'))
+  const tempDir = await mkdtemp(join(tmpdir(), 'deepgemini-sync-test-'))
   const syncStatePath = join(tempDir, 'session_sync.json')
   const requests = []
   const cancelledTurnIds = []
@@ -624,7 +624,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
 
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
-    const adapter1 = new GeminiDesktopAdapter(
+    const adapter1 = new DeepGeminiAdapter(
       client,
       new TurnBridgeRegistry(),
       () => undefined,
@@ -782,7 +782,7 @@ test('First-message blind-spot abort, concurrent session-title deferral, no-chat
 
     // Simulate `dsh web` process restart: brand-new adapter instance reading `syncStatePath` from disk,
     // while DSH's `messages` ONLY holds Turn 2's older `replayState` (because DSH discards `abortReplayState`)!
-    const adapterAfterRestart = new GeminiDesktopAdapter(
+    const adapterAfterRestart = new DeepGeminiAdapter(
       client,
       new TurnBridgeRegistry(),
       () => undefined,

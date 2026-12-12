@@ -1,7 +1,7 @@
-//! Native macOS XPC transport for `dsh-gemini`, built on `rama-net-apple-xpc`.
+//! Native macOS XPC transport for `deepgemini`, built on `rama-net-apple-xpc`.
 //!
 //! Supports:
-//! - LaunchAgent-backed `MachServices` (`io.dsh.gemini-daemon.xpc`) with on-demand launch
+//! - LaunchAgent-backed `MachServices` (`io.deepgemini.daemon.xpc`) with on-demand launch
 //! - Anonymous XPC endpoints (`XpcEndpoint::anonymous_channel`) for in-process end-to-end tests
 //! - Same-UID kernel peer verification via `XpcConnection::euid()`
 //! - Request/reply RPC and full-duplex reverse-endpoint event streams with instant disconnect detection
@@ -19,8 +19,23 @@ use rama_net_apple_xpc::{
 };
 use tokio::sync::{mpsc, watch};
 
-pub const DEFAULT_MACH_SERVICE_NAME: &str = "io.dsh.gemini-daemon.xpc";
-pub const LAUNCH_AGENT_LABEL: &str = "io.dsh.gemini-daemon";
+pub const DEFAULT_MACH_SERVICE_NAME: &str = "io.deepgemini.daemon.xpc";
+pub const LAUNCH_AGENT_LABEL: &str = "io.deepgemini.daemon";
+/// Upgrading an installed LaunchAgent in place must not orphan a running
+/// daemon or invalidate its signed macOS identity. New installs use DeepGemini.
+pub fn installed_mach_service_name() -> &'static str {
+    let Some(home) = std::env::var_os("HOME") else {
+        return DEFAULT_MACH_SERVICE_NAME;
+    };
+    let agents = std::path::Path::new(&home).join("Library/LaunchAgents");
+    if !agents.join("io.deepgemini.daemon.plist").exists()
+        && agents.join("io.dsh.gemini-daemon.plist").is_file()
+    {
+        return "io.dsh.gemini-daemon.xpc";
+    }
+    DEFAULT_MACH_SERVICE_NAME
+}
+
 const STREAM_EOF_ACK_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 const KEY_METHOD: &str = "method";
@@ -231,7 +246,7 @@ impl XpcServer {
     ) -> Result<Self, XpcError> {
         let mut listener = XpcListener::bind(
             XpcListenerConfig::new(service_name.to_string())
-                .with_target_queue_label("io.dsh.gemini.xpc.listener".into()),
+                .with_target_queue_label("io.deepgemini.xpc.listener".into()),
         )?;
         let expected_uid = unsafe { libc::geteuid() };
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -282,7 +297,7 @@ impl XpcServer {
         on_disconnect: Option<PeerDisconnectHook>,
     ) -> Result<(Self, XpcEndpoint), XpcError> {
         let (mut listener_conn, endpoint) =
-            XpcEndpoint::anonymous_channel(Some("io.dsh.gemini.xpc.anon-listener"))?;
+            XpcEndpoint::anonymous_channel(Some("io.deepgemini.xpc.anon-listener"))?;
         let expected_uid = unsafe { libc::geteuid() };
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -467,7 +482,7 @@ impl XpcClient {
     pub fn connect_mach_service(service_name: &str) -> Result<Self, XpcError> {
         let conn = XpcConnection::connect(
             XpcClientConfig::new(service_name.to_string())
-                .with_target_queue_label("io.dsh.gemini.xpc.client".into()),
+                .with_target_queue_label("io.deepgemini.xpc.client".into()),
         )?;
         Ok(Self {
             conn: Arc::new(conn),
@@ -514,7 +529,7 @@ impl XpcClient {
         timeout: Option<Duration>,
     ) -> Result<XpcStream, XpcError> {
         let (mut listener_conn, endpoint) =
-            XpcEndpoint::anonymous_channel(Some("io.dsh.gemini.xpc.stream-rx"))?;
+            XpcEndpoint::anonymous_channel(Some("io.deepgemini.xpc.stream-rx"))?;
         let (tx, rx) = mpsc::unbounded_channel::<Result<XpcStreamEvent, XpcError>>();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
 

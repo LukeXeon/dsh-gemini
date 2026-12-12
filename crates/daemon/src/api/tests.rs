@@ -1,5 +1,5 @@
 use super::*;
-use dsh_gemini_xpc::{XpcClient, XpcServer};
+use deepgemini_xpc::{XpcClient, XpcServer};
 
 #[test]
 fn idle_fallback_does_not_fire_while_waiting_input_or_showing_card() {
@@ -117,7 +117,7 @@ fn reset_token_usage_guards_against_stale_telemetry_overwrites() {
 #[test]
 fn persisted_token_usage_loads_on_daemon_start_and_reset_persists_offline() {
     let dir = std::env::temp_dir().join(format!(
-        "dsh-gemini-usage-test-{}-{}",
+        "deepgemini-usage-test-{}-{}",
         std::process::id(),
         now_ms()
     ));

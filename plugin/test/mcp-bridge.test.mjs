@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
 import { apply } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry, convertToolContentToMcpBlocks } from '../dist/adapter.js'
+import { DeepGeminiAdapter, TurnBridgeRegistry, convertToolContentToMcpBlocks } from '../dist/adapter.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
 import { createHttpBackedXpcTransport, createMcpCaptureXpcTransport } from './helpers.mjs'
@@ -146,7 +146,7 @@ test('McpBridgeServer appends passive-wait wakeup hint on repeated still-running
     const first = await poll()
     assert.equal(first, '(no new output)\n[status: running]')
     const second = await poll()
-    assert.match(second, /\[dsh-gemini hint: job bash-abc is still running after 2 checks\. Stop polling job_output/)
+    assert.match(second, /\[deepgemini hint: job bash-abc is still running after 2 checks\. Stop polling job_output/)
     const third = await poll()
     assert.equal(third, 'build ok\n[status: completed, exit code: 0]')
   } finally {
@@ -506,7 +506,7 @@ test('Multimodal MCP tool results forward DSH ImageBlocks as base64 MCP image bl
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const bridge = new TurnBridgeRegistry()
-    const adapter = new GeminiDesktopAdapter(client, bridge, () => attachments, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, bridge, () => attachments, 'dsh')
 
     const step1Chunks = []
     const step1Done = (async () => {

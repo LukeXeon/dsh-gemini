@@ -8,7 +8,7 @@ import { apply } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import {
-  GeminiDesktopAdapter,
+  DeepGeminiAdapter,
   TurnBridgeRegistry,
   classifyGeminiFailureCode,
 } from '../dist/adapter.js'
@@ -19,7 +19,7 @@ import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
 import { createHttpBackedXpcTransport } from './helpers.mjs'
 
 test('First-turn error rollback + DSH native retry + leading user-approval notice preserve prompt and attachments cleanly', async () => {
-  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-gemini-retry-test-'))
+  const tempDir = await mkdtemp(join(tmpdir(), 'deepgemini-retry-test-'))
   const syncStatePath = join(tempDir, 'session_sync.json')
   const turnPayloads = []
   let failFirstAttempt = true
@@ -61,7 +61,7 @@ test('First-turn error rollback + DSH native retry + leading user-approval notic
       },
     }
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
-    const adapter = new GeminiDesktopAdapter(
+    const adapter = new DeepGeminiAdapter(
       client,
       new TurnBridgeRegistry(),
       () => attachments,
@@ -232,7 +232,7 @@ test('Multi-step allowPostToolReplacement survives intermediate unchanged observ
   try {
     registry = new TurnBridgeRegistry()
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
-    const adapter = new GeminiDesktopAdapter(client, registry, () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, registry, () => undefined, 'dsh')
 
     let callId = ''
     for await (const ch of adapter.stream({
@@ -513,7 +513,7 @@ test('P1-3 & P1-4: dispatchMcpToolCall enforces isToolAllowedForTurn with sid, a
     async stopChat() { return true },
     async pressCard() { return true },
   }
-  const adapter = new GeminiDesktopAdapter(mockDaemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(mockDaemon, registry, () => undefined, 'dsh')
   const ac = new AbortController()
   const turnPromise = (async () => {
     const out = []
@@ -600,7 +600,7 @@ test('P1-5 & P2-6: Reused-session EMPTY_RESPONSE rolls back syncedCount for Retr
     async stopChat() { return true },
     async pressCard() { return true },
   }
-  const adapter = new GeminiDesktopAdapter(mockDaemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(mockDaemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
   const drain = async (opts) => {
     const out = []
     for await (const ch of adapter.stream(opts)) out.push(ch)

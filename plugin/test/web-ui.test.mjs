@@ -37,14 +37,14 @@ function createMockWebServer() {
 }
 
 test('registerWebUiRoutes serves static UI assets, blocks path traversal, and bridges invoke commands', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-webui-'))
+  const dir = await mkdtemp(join(tmpdir(), 'deepgemini-webui-'))
   await mkdir(join(dir, 'assets'), { recursive: true })
-  await writeFile(join(dir, 'index.html'), '<!doctype html><html><body>DSH Gemini UI</body></html>', 'utf8')
+  await writeFile(join(dir, 'index.html'), '<!doctype html><html><body>DeepGemini UI</body></html>', 'utf8')
   await writeFile(join(dir, 'assets', 'app.js'), 'console.log("ok")', 'utf8')
 
   const xpcCalls = []
   const fakeTransport = {
-    serviceName: 'io.dsh.gemini.test',
+    serviceName: 'io.deepgemini.test',
     async request(method, payload) {
       xpcCalls.push({ method, payload: JSON.parse(payload) })
       if (method === 'dashboard') {
@@ -84,18 +84,18 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
   const baseUrl = `http://127.0.0.1:${server.address().port}`
 
   try {
-    // 1. Exact /dsh-gemini/ui redirects to /dsh-gemini/ui/ preserving query string
-    const redir = await fetch(`${baseUrl}/dsh-gemini/ui?embed=1&theme=dark`, { redirect: 'manual' })
+    // 1. Exact /deepgemini/ui redirects to /deepgemini/ui/ preserving query string
+    const redir = await fetch(`${baseUrl}/deepgemini/ui?embed=1&theme=dark`, { redirect: 'manual' })
     assert.equal(redir.status, 302)
-    assert.equal(redir.headers.get('location'), '/dsh-gemini/ui/?embed=1&theme=dark')
+    assert.equal(redir.headers.get('location'), '/deepgemini/ui/?embed=1&theme=dark')
 
     // 2. Static index.html and asset serving
-    const htmlRes = await fetch(`${baseUrl}/dsh-gemini/ui/?embed=1`)
+    const htmlRes = await fetch(`${baseUrl}/deepgemini/ui/?embed=1`)
     assert.equal(htmlRes.status, 200)
     assert.match(htmlRes.headers.get('content-type') || '', /text\/html/)
-    assert.ok((await htmlRes.text()).includes('DSH Gemini UI'))
+    assert.ok((await htmlRes.text()).includes('DeepGemini UI'))
 
-    const jsRes = await fetch(`${baseUrl}/dsh-gemini/ui/assets/app.js`)
+    const jsRes = await fetch(`${baseUrl}/deepgemini/ui/assets/app.js`)
     assert.equal(jsRes.status, 200)
     assert.match(jsRes.headers.get('content-type') || '', /javascript/)
     assert.match(jsRes.headers.get('cache-control') || '', /immutable/)
@@ -106,7 +106,7 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
         {
           hostname: '127.0.0.1',
           port: server.address().port,
-          path: '/dsh-gemini/ui/%2e%2e%2fpackage.json',
+          path: '/deepgemini/ui/%2e%2e%2fpackage.json',
           method: 'GET',
         },
         (res) => {
@@ -120,7 +120,7 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
     assert.equal(escapeStatus, 403)
 
     // 4. Invoke bridge forwards commands and updates hooks
-    const dashRes = await fetch(`${baseUrl}/dsh-gemini/api/invoke`, {
+    const dashRes = await fetch(`${baseUrl}/deepgemini/api/invoke`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ cmd: 'get_dashboard' }),
@@ -129,9 +129,9 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
     const dashJson = await dashRes.json()
     assert.equal(dashJson.ok, true)
     assert.equal(dashJson.result.status.phase, 'ready')
-    assert.equal(dashJson.result.xpcService, 'io.dsh.gemini.test')
+    assert.equal(dashJson.result.xpcService, 'io.deepgemini.test')
 
-    const resetRes = await fetch(`${baseUrl}/dsh-gemini/api/invoke`, {
+    const resetRes = await fetch(`${baseUrl}/deepgemini/api/invoke`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ cmd: 'reset_token_usage' }),
@@ -141,7 +141,7 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
     assert.equal(resetEpochSeen, 3)
     assert.equal(mutateCount, 1)
 
-    const winRes = await fetch(`${baseUrl}/dsh-gemini/api/invoke`, {
+    const winRes = await fetch(`${baseUrl}/deepgemini/api/invoke`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ cmd: 'set_window', args: { show: true } }),
@@ -149,7 +149,7 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
     assert.equal(winRes.status, 200)
     assert.deepEqual(xpcCalls.at(-1), { method: 'window_set', payload: { show: true } })
 
-    const ensureRes = await fetch(`${baseUrl}/dsh-gemini/api/invoke`, {
+    const ensureRes = await fetch(`${baseUrl}/deepgemini/api/invoke`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ cmd: 'ensure_daemon' }),
@@ -158,7 +158,7 @@ test('registerWebUiRoutes serves static UI assets, blocks path traversal, and br
     assert.equal((await ensureRes.json()).result.online, true)
     assert.equal(ensureDaemonCount, 1)
 
-    const badCmd = await fetch(`${baseUrl}/dsh-gemini/api/invoke`, {
+    const badCmd = await fetch(`${baseUrl}/deepgemini/api/invoke`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ cmd: 'unknown_cmd' }),

@@ -1,16 +1,16 @@
 [package]
-name = "dsh-gemini-daemon"
-version = "0.1.0"
-description = "Local macOS Accessibility daemon driving Gemini.app task mode for DeepSeek Harness (dsh)"
+name = "deepgemini-daemon"
+version.workspace = true
+description = "DeepGemini macOS Accessibility daemon driving Gemini.app task mode for DeepSeek Harness (dsh)"
 edition = "2021"
 rust-version.workspace = true
 
 [[bin]]
-name = "dsh-gemini-daemon"
+name = "deepgemini-daemon"
 path = "src/main.rs"
 
 [dependencies]
-dsh-gemini-xpc = { path = "../xpc" }
+deepgemini-xpc = { path = "../xpc" }
 tokio = { version = "1", features = ["full"] }
 
 serde = { version = "1", features = ["derive"] }

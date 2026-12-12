@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
-# Hot-restart DSH Gemini.app daemon via LaunchAgent WITHOUT interrupting the running DSH Web UI / session.
+# Hot-restart DeepGemini.app daemon via LaunchAgent WITHOUT interrupting the running DSH Web UI / session.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_PATH="${DSH_GEMINI_APP_DIR:-/Applications}/DSH Gemini.app"
-LABEL="io.dsh.gemini-daemon"
-PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
+# shellcheck source=scripts/identity.sh
+source "$ROOT/scripts/identity.sh"
 GUI_DOMAIN="gui/$(id -u)"
 
 "$ROOT/scripts/build-app.sh"
 
 CURRENT_UID="$(id -u)"
-OLD_PIDS="$(pgrep -u "$CURRENT_UID" -x "dsh-gemini-daemon" || true)"
+OLD_PIDS="$(pgrep -u "$CURRENT_UID" -x "deepgemini-daemon" || true)"
 
 perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; exec @ARGV' -- bash -c '
   sleep 2
@@ -24,7 +23,7 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/
   is_daemon_pid() {
     local comm
     comm="$(ps -p "$1" -o comm= 2>/dev/null || true)"
-    [[ "${comm##*/}" == "dsh-gemini-daemon" ]]
+    [[ "${comm##*/}" == "deepgemini-daemon" ]]
   }
 
   launchctl bootout "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || true
@@ -58,4 +57,4 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/
   launchctl kickstart -k "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || open -g -j -a "$APP_PATH" --args --background
 ' _ "$GUI_DOMAIN" "$LABEL" "$PLIST_PATH" "$OLD_PIDS" "$APP_PATH" &
 
-echo "已安排在 2 秒后通过 LaunchAgent 热重启 DSH Gemini.app（旧 PID: ${OLD_PIDS:-无}），DSH 会话不会中断。"
+echo "已安排在 2 秒后通过 LaunchAgent 热重启 DeepGemini.app（旧 PID: ${OLD_PIDS:-无}），DSH 会话不会中断。"

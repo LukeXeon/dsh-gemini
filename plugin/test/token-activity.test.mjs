@@ -12,7 +12,7 @@ import {
 } from '../dist/token-activity.js'
 
 test('TokenUsageTracker buckets by local calendar date, hour, and model and persists across restarts', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-tok-test-'))
+  const dir = await mkdtemp(join(tmpdir(), 'deepgemini-tok-test-'))
   const storagePath = join(dir, 'token_usage.json')
   try {
     // Construct explicit local timestamps at 23:45 and next-day 00:15 to guard against UTC date-shift bugs.
@@ -55,7 +55,7 @@ test('TokenUsageTracker buckets by local calendar date, hour, and model and pers
 })
 
 test('Historical sessionPersistence backfill handles fork offsets, non-Gemini filtering, race interleaving, and reset epochs', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-backfill-test-'))
+  const dir = await mkdtemp(join(tmpdir(), 'deepgemini-backfill-test-'))
   const storagePath = join(dir, 'token_usage.json')
   try {
     const tDay1 = new Date(2026, 11, 8, 14, 20, 0).getTime()
@@ -327,7 +327,7 @@ test('React + TypeScript TokenActivityCard renders 36-week ECharts heatmap, stre
 })
 
 test('TokenUsageTracker: auxiliary turns with affectsSessionWatermark=false do not inflate countedTurns watermark', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-aux-wm-'))
+  const dir = await mkdtemp(join(tmpdir(), 'deepgemini-aux-wm-'))
   const storagePath = join(dir, 'token_usage.json')
   try {
     const t1 = new Date(2026, 11, 10, 9, 0, 0).getTime()
@@ -409,7 +409,7 @@ test('TokenUsageTracker: auxiliary turns with affectsSessionWatermark=false do n
 })
 
 test('backfillFromSessionPersistence aborts without ingesting or flushing when resetEpoch changes mid-flight', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-epoch-race-'))
+  const dir = await mkdtemp(join(tmpdir(), 'deepgemini-epoch-race-'))
   const storagePath = join(dir, 'token_usage.json')
   try {
     const tHist = new Date(2026, 11, 9, 12, 0, 0).getTime()
@@ -510,7 +510,7 @@ test('estimateTurnUsage includes tools schema and tool-call arguments, and Token
   assert.ok((cachedStep.cacheReadTokens ?? 0) > baseNoTools.inputTokens * 0.5, 'cached step must include tools schema in cacheReadTokens')
   assert.ok(cachedStep.inputTokens < (cachedStep.cacheReadTokens ?? 0), 'only unsynced delta messages belong in inputTokens')
 
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-gemini-v2-upgrade-'))
+  const dir = await mkdtemp(join(tmpdir(), 'deepgemini-v2-upgrade-'))
   const storagePath = join(dir, 'token_usage.json')
   try {
     const tracker = new TokenUsageTracker({ storagePath })

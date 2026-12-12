@@ -374,7 +374,7 @@ export class McpBridgeServer {
       })
     })
     // Prevent Node's default 5-minute requestTimeout from dropping long-lived Streamable HTTP
-    // SSE streams (`GET /mcp`) or causing `Client stream disconnected` in Gemini Desktop.
+    // SSE streams (`GET /mcp`) or causing `Client stream disconnected` in DeepGemini.
     srv.requestTimeout = 0
     srv.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS
     srv.headersTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS + 1_000
@@ -427,7 +427,7 @@ export class McpBridgeServer {
 
   private createSdkServer(requestSignal: AbortSignal): McpServer {
     const mcp = new McpServer(
-      { name: 'dsh-gemini-bridge', version: '0.1.0' },
+      { name: 'deepgemini-bridge', version: '0.3.0' },
       { capabilities: { tools: { listChanged: true } } },
     )
     mcp.oninitialized = () => {
@@ -754,7 +754,7 @@ export class McpBridgeServer {
     }
     this.jobRunningPolls.set(key, count)
     if (count < JOB_RUNNING_POLL_HINT_THRESHOLD) return res
-    const hint = `\n[dsh-gemini hint: job ${jobId} is still running after ${count} checks. Stop polling job_output — briefly report status and end your turn; DSH will automatically wake you as soon as this job finishes, or if it stalls with no progress.]`
+    const hint = `\n[deepgemini hint: job ${jobId} is still running after ${count} checks. Stop polling job_output — briefly report status and end your turn; DSH will automatically wake you as soon as this job finishes, or if it stalls with no progress.]`
     const content = res.content.map(b => ({ ...b }))
     for (let i = content.length - 1; i >= 0; i--) {
       const blk = content[i]

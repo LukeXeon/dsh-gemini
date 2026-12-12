@@ -2,17 +2,18 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { readFile, readdir } from 'node:fs/promises'
+import { defaultConnectorName } from '../dist/installation.js'
 import { apply, Config } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
 import { ensureDaemonRunning } from '../dist/daemon-launcher.js'
 import { McpBridgeServer } from '../dist/mcp-bridge.js'
 import { TokenUsageTracker } from '../dist/tokenizer.js'
-import { loadNativeXpcBinding, setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
+import { DEFAULT_XPC_SERVICE_NAME, loadNativeXpcBinding, setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
 import { createHttpBackedXpcTransport, createMcpCaptureXpcTransport } from './helpers.mjs'
 
 test('Native macOS XPC N-API addon loads cleanly and completes real anonymous XPC RPC + stream round-trip', async () => {
   const binding = loadNativeXpcBinding()
-  assert.equal(binding.defaultXpcServiceName(), 'io.dsh.gemini-daemon.xpc')
+  assert.equal(binding.defaultXpcServiceName(), DEFAULT_XPC_SERVICE_NAME)
   const ok = await binding.selfTestAnonymousXpc()
   assert.equal(ok, true)
 })
@@ -21,7 +22,7 @@ test('DaemonClient XPC transport handles RPC, streaming events, and AbortSignal 
   let streamClosed = false
   let resolveSecond = null
   const client = new DaemonClient({
-    serviceName: 'io.dsh.gemini-daemon.xpc.unit',
+    serviceName: 'io.deepgemini.daemon.xpc.unit',
     async request(method, payloadJson) {
       if (method === 'health') return JSON.stringify({ phase: 'ready', models: ['Gemini 3.1 Pro'] })
       if (method === 'stop_turn') {
@@ -70,7 +71,7 @@ test('DaemonClient XPC transport handles RPC, streaming events, and AbortSignal 
 })
 
 test('dist output only imports node builtins, relative modules, or declared dependencies', async () => {
-  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'))
   const allowedDeps = new Set(Object.keys(pkg.dependencies ?? {}))
   const distDir = new URL('../dist/', import.meta.url)
   const files = (await readdir(distDir)).filter(f => f.endsWith('.js'))
@@ -142,7 +143,7 @@ test('Config exports zero-knob native Schemastery AST for cordis_inspect and Sta
   const defaults = Config['~standard'].validate(undefined)
   assert.equal(defaults.issues, undefined)
   assert.equal(defaults.value.provider, 'gemini-desktop')
-  assert.equal(defaults.value.mcpServerName, 'DshBridge')
+  assert.equal(defaults.value.mcpServerName, defaultConnectorName())
   assert.equal(defaults.value.cleanupChatOnArchive, true)
   assert.equal(defaults.value.autoRegisterMcp, true)
 
@@ -151,16 +152,20 @@ test('Config exports zero-knob native Schemastery AST for cordis_inspect and Sta
 })
 
 test('Plugin manifest declares darwin-only bundle platform and ships package README.md for Plugin Manager detail page', async () => {
-  const pkgPath = new URL('../package.json', import.meta.url)
-  const readmePath = new URL('../README.md', import.meta.url)
+  const pkgPath = new URL('../../package.json', import.meta.url)
+  const readmePath = new URL('../../README.md', import.meta.url)
   const pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
-  assert.equal(pkg.private, true)
+  assert.equal(pkg.name, 'deepgemini')
+  assert.notEqual(pkg.private, true)
   assert.equal(pkg.engines?.node, '>=24.9.0')
-  assert.ok(typeof pkg.scripts?.prepare === 'string' && pkg.scripts.prepare.includes('tsc'))
+  assert.equal(pkg.scripts?.prepare, pkg.scripts.build)
+  assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
+  assert.equal(pkg.exports['./client'], './plugin/client.js')
+  assert.ok(pkg.files.includes('plugin/native/deepgemini-daemon'))
   assert.deepEqual(pkg.dsh?.bundle?.platforms, ['darwin'])
   assert.ok(Array.isArray(pkg.files) && pkg.files.includes('README.md'))
   const readme = (await readFile(readmePath, 'utf8')).trim()
-  assert.ok(readme.length > 100, 'plugin/README.md must contain non-empty documentation')
+  assert.ok(readme.length > 100, 'README.md must contain non-empty documentation')
 })
 
 test('apply() negotiates ephemeral loopback port + in-memory token over XPC and auto-re-registers after daemon restart', async () => {

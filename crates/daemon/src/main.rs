@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use dsh_gemini_xpc::{XpcClient, XpcServer, DEFAULT_MACH_SERVICE_NAME};
+use deepgemini_xpc::{installed_mach_service_name, XpcClient, XpcServer};
 use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
 use serde_json::json;
 use tauri::image::Image;
@@ -36,15 +36,15 @@ struct ManagedState {
 }
 
 fn xpc_service_name() -> String {
-    std::env::var("DSH_GEMINI_XPC_SERVICE")
+    std::env::var("DEEPGEMINI_XPC_SERVICE")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_MACH_SERVICE_NAME.to_string())
+        .unwrap_or_else(|| installed_mach_service_name().to_string())
 }
 
 #[derive(Parser)]
-#[command(name = "dsh-gemini-daemon ctl", no_binary_name = true)]
+#[command(name = "deepgemini-daemon ctl", no_binary_name = true)]
 struct CtlCli {
     #[command(subcommand)]
     command: Option<CtlCommand>,
@@ -168,7 +168,7 @@ fn run_ctl_cli(args: &[String]) -> i32 {
     })
 }
 
-/// Acquire a non-blocking exclusive file lock on `~/.dsh-gemini/daemon.lock` so concurrent
+/// Acquire a non-blocking exclusive file lock on `~/.deepgemini/daemon.lock` so concurrent
 /// auto-starts from DSH never spawn duplicate daemon processes.
 fn acquire_instance_lock() -> anyhow::Result<Option<std::fs::File>> {
     let dir = types::data_dir();
@@ -316,7 +316,7 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let background_launch = cli_args.iter().any(|a| a == "--background")
-        || std::env::var("DSH_GEMINI_BACKGROUND")
+        || std::env::var("DEEPGEMINI_BACKGROUND")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
@@ -326,7 +326,7 @@ fn main() {
             if !background_launch {
                 let _ = run_ctl_cli(&["panel".to_string()]);
             }
-            log::info!("another dsh-gemini-daemon instance is already running; exiting cleanly");
+            log::info!("another deepgemini-daemon instance is already running; exiting cleanly");
             return;
         }
         Err(e) => {
@@ -336,10 +336,10 @@ fn main() {
     };
 
     let xpc_service = xpc_service_name();
-    let keep_hidden = std::env::var("DSH_GEMINI_KEEP_HIDDEN")
+    let keep_hidden = std::env::var("DEEPGEMINI_KEEP_HIDDEN")
         .map(|v| v != "0" && v.to_lowercase() != "false")
         .unwrap_or(true);
-    let use_virtual_display = std::env::var("DSH_GEMINI_VIRTUAL_DISPLAY")
+    let use_virtual_display = std::env::var("DEEPGEMINI_VIRTUAL_DISPLAY")
         .map(|v| v != "0" && v.to_lowercase() != "false")
         .unwrap_or(true);
 
@@ -347,7 +347,7 @@ fn main() {
     // Creating VirtualDisplayOwner right here on the main thread before Tauri takes over the
     // NSApplication run loop guarantees topology callbacks and clean teardown on exit.
     let mtm =
-        MainThreadMarker::new().expect("dsh-gemini-daemon must start on the macOS main thread");
+        MainThreadMarker::new().expect("deepgemini-daemon must start on the macOS main thread");
     gemini::power::disable_app_nap();
     gemini::app::set_background_guard_active(keep_hidden);
     gemini::app::install_workspace_focus_tracker();
@@ -421,7 +421,7 @@ fn main() {
 
             // Start the native macOS XPC MachService listener + driver event pump on a background Tokio runtime.
             std::thread::Builder::new()
-                .name("dsh-gemini-xpc".into())
+                .name("deepgemini-xpc".into())
                 .spawn(move || {
                     let rt = match tokio::runtime::Builder::new_multi_thread()
                         .enable_all()
@@ -497,7 +497,7 @@ fn main() {
                         ) {
                             Ok(_server) => {
                                 log::info!(
-                                    "dsh-gemini-daemon listening on macOS XPC MachService: {server_xpc_service}"
+                                    "deepgemini-daemon listening on macOS XPC MachService: {server_xpc_service}"
                                 );
                                 std::future::pending::<()>().await;
                             }
@@ -518,7 +518,7 @@ fn main() {
             let hide_gemini_item = MenuItem::with_id(app, "hide_gemini", "隐藏 Gemini 到后台", true, None::<&str>)?;
             let restart_item = MenuItem::with_id(app, "restart_gemini", "重启 Gemini", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出 DSH Gemini", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 DeepGemini", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,
@@ -535,9 +535,9 @@ fn main() {
 
             let tray_icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
             let tray_state = app_state.clone();
-            let _tray = TrayIconBuilder::with_id("dsh-gemini-tray")
+            let _tray = TrayIconBuilder::with_id("deepgemini-tray")
                 .icon_templated(tray_icon)
-                .tooltip("DSH Gemini")
+                .tooltip("DeepGemini")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -582,14 +582,14 @@ fn main() {
             _ => {}
         })
         .build(tauri::generate_context!())
-        .expect("failed to build DSH Gemini Tauri application");
+        .expect("failed to build DeepGemini Tauri application");
 
     app.run(move |app_handle, event| match event {
         RunEvent::Reopen { .. } => {
             show_control_panel(app_handle);
         }
         RunEvent::Exit => {
-            log::info!("shutting down DSH Gemini daemon...");
+            log::info!("shutting down DeepGemini daemon...");
             gemini::power::release_all();
             shutdown_gemini.shutdown(false);
             VIRTUAL_DISPLAY_OWNER.with(|slot| {

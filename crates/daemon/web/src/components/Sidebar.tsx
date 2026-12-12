@@ -135,7 +135,7 @@ export function Sidebar({
           <Sparkles size={14} aria-hidden="true" />
         </div>
         <div className="brand-copy">
-          <div className="brand-title">DSH Gemini</div>
+          <div className="brand-title">DeepGemini</div>
           <div className="brand-sub">编码控制台</div>
         </div>
       </div>

@@ -13,7 +13,7 @@ import { DEFAULT_IMAGE_REQUEST_TARGET } from './adapter-prompt.js'
 import { estimateImageVisualTokens } from './tokenizer.js'
 
 /**
- * Canonical DSH `ResolvedNormalRetryPolicy` for Gemini Desktop routes.
+ * Canonical DSH `ResolvedNormalRetryPolicy` for DeepGemini routes.
  * Includes flat backoff fields (`initialDelayMs`, `maxDelayMs`, `jitterRatio`) required by
  * `@deepseek-ai/dsh-llm-retry` so retries are bounded and exponentially backed off.
  */
@@ -87,7 +87,7 @@ export function persistModelCatalog(
   }
 }
 
-/** Computes scaled target image dimensions bounded by Gemini Desktop's request budget. */
+/** Computes scaled target image dimensions bounded by DeepGemini's request budget. */
 export function resolveGeminiImageRequestTarget(image: ImageAttachmentRef): ImageRequestTarget {
   const scale = Math.min(
     1,
@@ -107,7 +107,7 @@ export function buildGeminiModelList(provider: string, cachedModels: readonly st
   return list.map(id => ({
     provider,
     id,
-    name: id === 'default' ? 'Gemini Desktop (Default)' : id,
+    name: id === 'default' ? 'DeepGemini (Default)' : id,
     description: 'Gemini.app Task Mode + Native MCP via DSH Tools',
     inputModalities: ['text', 'image'] as const,
   }))
@@ -117,7 +117,7 @@ export function resolveGeminiModelInfo(provider: string, model: string): LlmReso
   return {
     provider,
     id: model,
-    name: model === 'default' ? 'Gemini Desktop (Default)' : model,
+    name: model === 'default' ? 'DeepGemini (Default)' : model,
     inputModalities: ['text', 'image'],
     context: { contextWindow: 1_048_576 },
     defaultMaxTokens: 65_536,

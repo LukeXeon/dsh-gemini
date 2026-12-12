@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Quick helper to show/hide/toggle/status/restart Gemini.app via native XPC (`dsh-gemini-daemon ctl`).
+# Quick helper to show/hide/toggle/status/restart Gemini.app via native XPC (`deepgemini-daemon ctl`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_BIN="${DSH_GEMINI_APP_DIR:-/Applications}/DSH Gemini.app/Contents/MacOS/dsh-gemini-daemon"
-if [[ ! -x "$APP_BIN" ]]; then
-  APP_BIN="$ROOT/target/release/dsh-gemini-daemon"
+# shellcheck source=scripts/identity.sh
+source "$ROOT/scripts/identity.sh"
+if [[ ! -x "$APP_BIN" && "$LABEL" == "io.dsh.gemini-daemon" ]]; then
+  APP_BIN="$APP_DIR/DSH Gemini.app/Contents/MacOS/dsh-gemini-daemon"
 fi
 if [[ ! -x "$APP_BIN" ]]; then
-  echo "[dsh-gemini] 错误：找不到 dsh-gemini-daemon 可执行文件，请先运行 ./scripts/build-app.sh。" >&2
+  APP_BIN="$ROOT/target/release/deepgemini-daemon"
+fi
+if [[ ! -x "$APP_BIN" ]]; then
+  echo "[deepgemini] 错误：找不到 deepgemini-daemon 可执行文件，请先运行 ./scripts/build-app.sh。" >&2
   exit 1
 fi
 
@@ -39,7 +43,7 @@ case "$CMD" in
     ;;
   panel)
     "$APP_BIN" ctl panel >/dev/null
-    echo "已唤起 DSH Gemini 控制面板"
+    echo "已唤起 DeepGemini 控制面板"
     ;;
   health)
     "$APP_BIN" ctl health

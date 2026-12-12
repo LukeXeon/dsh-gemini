@@ -31,7 +31,7 @@ interface ActiveTurnToolEntry {
 }
 
 /**
- * Single owner of the dynamic MCP tool catalog projected to Gemini Desktop, including
+ * Single owner of the dynamic MCP tool catalog projected to DeepGemini, including
  * per-turn `options.tools` overrides (cleaned up automatically via `ActiveTurnController.dispose()`).
  */
 export class McpToolCatalog {

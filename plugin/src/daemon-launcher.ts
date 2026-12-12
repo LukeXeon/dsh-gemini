@@ -1,12 +1,16 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { DaemonClient } from './daemon-client.js'
+import { launchAgentLabel } from './installation.js'
 import { DEFAULT_XPC_SERVICE_NAME } from './xpc-binding.js'
 
-const LAUNCH_AGENT_PLIST = join(homedir(), 'Library', 'LaunchAgents', 'io.dsh.gemini-daemon.plist')
+const LABEL = launchAgentLabel()
+const LAUNCH_AGENT_PLIST = join(homedir(), 'Library', 'LaunchAgents', LABEL + '.plist')
+const PACKAGE_DIR = fileURLToPath(new URL('../../', import.meta.url))
+const USER_APPS = join(homedir(), 'Applications')
 const inFlightLaunches = new Map<string, Promise<DaemonLaunchResult>>()
 
 export interface DaemonLaunchOptions {
@@ -79,7 +83,7 @@ async function tryBootstrapLaunchAgent(
   let kickOk = false
   if (remaining() > 0) {
     kickOk = await runLaunchctl(
-      ['kickstart', `gui/${uid}/io.dsh.gemini-daemon`],
+      ['kickstart', `gui/${uid}/${LABEL}`],
       Math.min(4_000, remaining()),
     )
   }
@@ -104,17 +108,8 @@ function resolveCandidateTargets(configuredAppPath?: string): Array<{ kind: 'app
   }
 
   add('app', configuredAppPath)
-  add('app', '/Applications/DSH Gemini.app')
-  add('app', join(homedir(), 'Applications', 'DSH Gemini.app'))
-
-  try {
-    const here = dirname(fileURLToPath(import.meta.url))
-    const repoRoot = resolve(here, '..', '..')
-    add('bin', join(repoRoot, 'target', 'release', 'dsh-gemini-daemon'))
-  } catch {
-    // Ignore path resolution errors in synthetic test environments.
-  }
-
+  add('app', join(USER_APPS, 'DeepGemini.app'))
+  add('app', '/Applications/DeepGemini.app')
   return targets
 }
 
@@ -131,16 +126,41 @@ export function spawnTarget(
     : spawn(target.path, ['--background'], {
       detached: true,
       stdio: 'ignore',
-      env: { ...process.env, DSH_GEMINI_BACKGROUND: '1' },
+      env: { ...process.env, DEEPGEMINI_BACKGROUND: '1' },
     })
   child.on('error', (err: unknown) => {
-    logger?.warn(`dsh-gemini failed to spawn daemon (${target.kind}: ${target.path}): ${String(err)}`)
+    logger?.warn(`deepgemini failed to spawn daemon (${target.kind}: ${target.path}): ${String(err)}`)
   })
   child.unref()
 }
 
+// Only used on first activation. The signed .app and its LaunchAgent
+// must outlive pnpm's version-specific virtual store path.
+export async function installPackagedDaemon(
+  packageDir = PACKAGE_DIR,
+  appDir = USER_APPS,
+): Promise<void> {
+  const installer = join(packageDir, 'scripts', 'build-app.sh')
+  const binary = join(packageDir, 'plugin', 'native', 'deepgemini-daemon')
+  if (!existsSync(installer) || !existsSync(binary)) {
+    throw new Error('DeepGemini package is incomplete. Reinstall the macOS bundle.')
+  }
+  await new Promise<void>((resolveInstall, reject) => {
+    execFile('/bin/bash', [installer, '--from-package'], {
+      cwd: packageDir,
+      env: {
+        HOME: homedir(),
+        PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+        DEEPGEMINI_APP_DIR: appDir,
+        DEEPGEMINI_SIGN_IDENTITY: process.env.DEEPGEMINI_SIGN_IDENTITY,
+      },
+      timeout: 30_000,
+    }, err => err ? reject(err) : resolveInstall())
+  })
+}
+
 /**
- * Ensures `dsh-gemini-daemon` is reachable over macOS XPC (`io.dsh.gemini-daemon.xpc`).
+ * Ensures `deepgemini-daemon` is reachable over macOS XPC (`io.deepgemini.daemon.xpc`).
  * When the LaunchAgent is registered, the initial XPC `health` probe automatically triggers
  * launchd on-demand activation without manual process spawning or polling.
  */
@@ -160,41 +180,54 @@ export function ensureDaemonRunning(options: DaemonLaunchOptions): Promise<Daemo
 }
 
 async function ensureDaemonRunningImpl(options: DaemonLaunchOptions): Promise<DaemonLaunchResult> {
+  const { daemon } = options
   const totalTimeoutMs = options.timeoutMs ?? 12_000
-  const deadline = Date.now() + totalTimeoutMs
+  let deadline = Date.now() + totalTimeoutMs
   const remaining = () => deadline - Date.now()
 
   if (remaining() > 0 && await probeHealth(options.daemon, Math.min(2_500, remaining()))) {
     return { online: true, started: false }
   }
 
+  if (daemon.xpcServiceName !== DEFAULT_XPC_SERVICE_NAME && !options.daemonAppPath) {
+    return { online: false, started: false }
+  }
   let launchedTarget: string | undefined
+  if (!options.daemonAppPath && daemon.xpcServiceName === DEFAULT_XPC_SERVICE_NAME && !existsSync(LAUNCH_AGENT_PLIST)) {
+    try {
+      await installPackagedDaemon()
+      deadline = Date.now() + totalTimeoutMs
+    } catch (err) {
+      options.logger?.warn('DeepGemini could not install its bundled helper: ' + String(err))
+      return { online: false, started: false }
+    }
+  }
   const bootstrap = await tryBootstrapLaunchAgent(options.daemon, deadline)
   if (bootstrap.online) {
     launchedTarget = LAUNCH_AGENT_PLIST
-    options.logger?.info(`dsh-gemini bootstrapped LaunchAgent: ${LAUNCH_AGENT_PLIST}`)
+    options.logger?.info(`deepgemini bootstrapped LaunchAgent: ${LAUNCH_AGENT_PLIST}`)
     return { online: true, started: true, target: launchedTarget }
   }
   if (bootstrap.triggered) {
     launchedTarget = LAUNCH_AGENT_PLIST
     options.logger?.info(
-      `dsh-gemini triggered LaunchAgent (${LAUNCH_AGENT_PLIST}); waiting for XPC readiness`,
+      `deepgemini triggered LaunchAgent (${LAUNCH_AGENT_PLIST}); waiting for XPC readiness`,
     )
   } else {
     const candidates = resolveCandidateTargets(options.daemonAppPath)
     const target = candidates[0]
     if (!target) {
       options.logger?.warn(
-        'dsh-gemini XPC daemon is offline and no LaunchAgent or DSH Gemini.app was found; run ./scripts/build-app.sh first.',
+        'DeepGemini helper is unavailable. Reinstall the plugin to restore it.',
       )
       return { online: false, started: false }
     }
     launchedTarget = target.path
-    options.logger?.info(`dsh-gemini auto-starting daemon (${target.kind}): ${target.path}`)
+    options.logger?.info(`deepgemini auto-starting daemon (${target.kind}): ${target.path}`)
     try {
       spawnTarget(target, options.logger)
     } catch (err: unknown) {
-      options.logger?.warn(`dsh-gemini failed to launch daemon: ${String(err)}`)
+      options.logger?.warn(`deepgemini failed to launch daemon: ${String(err)}`)
       return { online: false, started: false, target: target.path }
     }
   }
@@ -211,7 +244,7 @@ async function ensureDaemonRunningImpl(options: DaemonLaunchOptions): Promise<Da
   }
 
   options.logger?.warn(
-    `dsh-gemini daemon did not become reachable over XPC (${options.daemon.xpcServiceName}) within ${totalTimeoutMs}ms`,
+    `deepgemini daemon did not become reachable over XPC (${options.daemon.xpcServiceName}) within ${totalTimeoutMs}ms`,
   )
   return { online: false, started: true, target: launchedTarget }
 }

@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dsh_gemini_xpc::{XpcClient, XpcError, XpcStream, DEFAULT_MACH_SERVICE_NAME};
+use deepgemini_xpc::{installed_mach_service_name, XpcClient, XpcError, XpcStream};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::sync::{watch, Mutex};
@@ -48,26 +48,26 @@ fn classify_xpc_retry(method: &str, err: &XpcError) -> RetryAction {
 
 #[napi]
 pub fn default_xpc_service_name() -> String {
-    DEFAULT_MACH_SERVICE_NAME.to_string()
+    installed_mach_service_name().to_string()
 }
 
 /// Runs the Rust-native local compaction engine (`jieba-rs` + 3-way fused graph + Louvain +
 /// submodular selection with local swap refinement) over a JSON-encoded compaction request.
 #[napi]
 pub fn compact_messages_local(input_json: String) -> Result<String> {
-    dsh_gemini_compactor::compact_messages_json(&input_json).map_err(Error::from_reason)
+    deepgemini_compactor::compact_messages_json(&input_json).map_err(Error::from_reason)
 }
 
 /// Tokenizes text using the Rust-native `jieba-rs` + code identifier hybrid tokenizer.
 #[napi]
 pub fn tokenize_hybrid_native(text: String) -> Vec<String> {
-    dsh_gemini_compactor::tokenize_hybrid(&text)
+    deepgemini_compactor::tokenize_hybrid(&text)
 }
 
 /// Runs a real in-process macOS XPC RPC + reverse-endpoint stream round-trip through `rama-net-apple-xpc`.
 #[napi]
 pub async fn self_test_anonymous_xpc() -> Result<bool> {
-    let handler: dsh_gemini_xpc::XpcRequestHandler = Arc::new(|req| {
+    let handler: deepgemini_xpc::XpcRequestHandler = Arc::new(|req| {
         Box::pin(async move {
             match req.method.as_str() {
                 "ping" => Ok(br#"{"pong":true}"#.to_vec()),
@@ -88,7 +88,7 @@ pub async fn self_test_anonymous_xpc() -> Result<bool> {
     });
 
     let (server, endpoint) =
-        dsh_gemini_xpc::XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler)
+        deepgemini_xpc::XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler)
             .map_err(to_napi_err)?;
     let client = XpcClient::connect_endpoint(&endpoint).map_err(to_napi_err)?;
 
@@ -217,7 +217,7 @@ impl NativeXpcClient {
         let name = service_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_MACH_SERVICE_NAME.to_string());
+            .unwrap_or_else(|| installed_mach_service_name().to_string());
         let client = XpcClient::connect_mach_service(&name).map_err(to_napi_err)?;
         Ok(Self {
             service_name: name,
@@ -405,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn next_event_invalid_utf8_closes_and_clears_stream() {
-        let handler: dsh_gemini_xpc::XpcRequestHandler = Arc::new(|req| {
+        let handler: deepgemini_xpc::XpcRequestHandler = Arc::new(|req| {
             Box::pin(async move {
                 let stream = req
                     .stream
@@ -419,7 +419,7 @@ mod tests {
             })
         });
         let (server, endpoint) =
-            dsh_gemini_xpc::XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler)
+            deepgemini_xpc::XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler)
                 .unwrap();
         let client = XpcClient::connect_endpoint(&endpoint).unwrap();
         let opened = client
@@ -447,14 +447,14 @@ mod tests {
 
     #[tokio::test]
     async fn closed_native_xpc_client_rejects_rpc_stream_and_reconnect() {
-        let handler: dsh_gemini_xpc::XpcRequestHandler =
+        let handler: deepgemini_xpc::XpcRequestHandler =
             Arc::new(|_| Box::pin(async move { Ok(br#"{"ok":true}"#.to_vec()) }));
         let (server, endpoint) =
-            dsh_gemini_xpc::XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler)
+            deepgemini_xpc::XpcServer::bind_anonymous(tokio::runtime::Handle::current(), handler)
                 .unwrap();
         let raw_client = XpcClient::connect_endpoint(&endpoint).unwrap();
         let native = NativeXpcClient {
-            service_name: "io.dsh.gemini-daemon.test.closed".into(),
+            service_name: "io.deepgemini.daemon.test.closed".into(),
             client: Arc::new(parking_lot::Mutex::new(raw_client.clone())),
             closed: AtomicBool::new(false),
         };

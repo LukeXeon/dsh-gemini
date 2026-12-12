@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified multi-language static analysis, formatting, and file-size guard for dsh-gemini:
+# Unified multi-language static analysis, formatting, and file-size guard for deepgemini:
 # 1. Code file line-count limit: every code file MUST be <= 1000 lines (warns at > 900 lines)
 # 2. Rust workspace: rustfmt + clippy (-D warnings)
 # 3. TypeScript / JavaScript plugin: oxlint (--deny-warnings, max-lines <= 1000) + tsc (--noEmit)

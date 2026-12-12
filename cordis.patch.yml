@@ -1,0 +1,4 @@
+# DSH loads the host and the browser module through the same package name.
+- insert:
+    - id: deepgemini
+      name: deepgemini

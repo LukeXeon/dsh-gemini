@@ -1,36 +1,26 @@
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { copyFileSync, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const pluginDir = resolve(__dirname, '..')
-const repoRoot = resolve(pluginDir, '..')
+const root = fileURLToPath(new URL('../../', import.meta.url))
+const outDir = join(root, 'plugin/native')
+const target = resolve(root, process.env.CARGO_TARGET_DIR || 'target')
+execFileSync('cargo', ['build', '--locked', '--release', '--target-dir', target,
+  '-p', 'deepgemini-xpc-napi', '-p', 'deepgemini-daemon',
+], { cwd: root, stdio: 'inherit' })
 
-execFileSync('cargo', ['build', '-p', 'dsh-gemini-xpc-napi', '--release'], {
-  cwd: repoRoot,
-  stdio: 'inherit',
-})
-
-const dylibPath = join(repoRoot, 'target', 'release', 'libdsh_gemini_xpc_napi.dylib')
-if (!existsSync(dylibPath)) {
-  throw new Error(`Expected N-API dylib not found at ${dylibPath}`)
-}
-
-const outDir = join(pluginDir, 'native')
 mkdirSync(outDir, { recursive: true })
-const targetPath = join(outDir, 'dsh-gemini-xpc.node')
-const tmpPath = join(outDir, `.dsh-gemini-xpc.node.tmp.${process.pid}`)
-
-try {
-  // Atomic copy + rename avoids SIGBUS if a live `dsh web` process currently mmaps the `.node` binary.
-  copyFileSync(dylibPath, tmpPath)
-  renameSync(tmpPath, targetPath)
-} catch (err) {
+for (const [source, artifact] of [
+  ['libdeepgemini_xpc_napi.dylib', 'deepgemini-xpc.node'],
+  ['deepgemini-daemon', 'deepgemini-daemon'],
+]) {
+  // Never truncate a live mmap when a development installation is linked.
+  const stage = join(outDir, '.' + artifact + '.tmp.' + process.pid)
   try {
-    unlinkSync(tmpPath)
-  } catch {
-    // ignore cleanup errors
+    copyFileSync(join(target, 'release', source), stage)
+    renameSync(stage, join(outDir, artifact))
+  } finally {
+    rmSync(stage, { force: true })
   }
-  throw err
 }

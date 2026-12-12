@@ -62,10 +62,10 @@ const FINISH_BY_REASON: {
   'turn-teardown': ({ replayState }) => finishAborted(replayState),
   aborted: ({ replayState }) => finishAborted(replayState),
   'idle-timeout': ({ message }) =>
-    finishError(message ?? 'Gemini Desktop stream timed out waiting for response', 'TIMEOUT'),
+    finishError(message ?? 'DeepGemini stream timed out waiting for response', 'TIMEOUT'),
   'missing-done': ({ message }) =>
     finishError(message ?? 'Gemini daemon stream ended unexpectedly without done', 'TRANSPORT'),
-  error: ({ message }) => finishError(message ?? 'Gemini Desktop error'),
+  error: ({ message }) => finishError(message ?? 'DeepGemini error'),
 }
 
 /**

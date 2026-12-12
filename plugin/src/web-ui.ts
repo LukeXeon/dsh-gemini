@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { existsSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,16 +34,7 @@ export interface RegisterWebUiOptions {
 }
 
 export function resolveDefaultWebUiDir(): string {
-  const here = dirname(fileURLToPath(import.meta.url))
-  const packaged = resolve(here, 'web-ui')
-  if (existsSync(join(packaged, 'index.html'))) {
-    return packaged
-  }
-  const repoDev = resolve(here, '..', '..', 'crates', 'daemon', 'web', 'dist')
-  if (existsSync(join(repoDev, 'index.html'))) {
-    return repoDev
-  }
-  return packaged
+  return join(dirname(fileURLToPath(import.meta.url)), 'web-ui')
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -98,7 +88,7 @@ async function dispatchInvokeCommand(
         return {
           status: {
             phase: 'offline',
-            message: '未连接到 DSH Gemini 守护进程',
+            message: '未连接到 DeepGemini 守护进程',
             installed: true,
             running: false,
             hidden: false,
@@ -199,7 +189,7 @@ async function dispatchInvokeCommand(
       }
       const online = await opts.ensureDaemon()
       if (!online) {
-        throw new Error('未能启动 DSH Gemini 后台服务，请检查应用安装状态')
+        throw new Error('未能启动 DeepGemini 后台服务，请检查应用安装状态')
       }
       opts.onMutate?.()
       return { ok: true, online }
@@ -212,8 +202,8 @@ async function dispatchInvokeCommand(
 function resolveStaticAssetPath(baseDir: string, reqUrl: string): string | null {
   const parsed = new URL(reqUrl, 'http://127.0.0.1')
   let pathname = parsed.pathname
-  if (pathname.startsWith('/dsh-gemini/ui')) {
-    pathname = pathname.slice('/dsh-gemini/ui'.length)
+  if (pathname.startsWith('/deepgemini/ui')) {
+    pathname = pathname.slice('/deepgemini/ui'.length)
   }
   let decoded: string
   try {
@@ -236,7 +226,7 @@ export function registerWebUiRoutes(
 ): () => void {
   const disposeInvoke = srv.register({
     kind: 'exact',
-    path: '/dsh-gemini/api/invoke',
+    path: '/deepgemini/api/invoke',
     auth: 'required',
     handler: async (req, res) => {
       if (req.method !== 'POST') {
@@ -271,7 +261,7 @@ export function registerWebUiRoutes(
 
   const disposeUiAssets = srv.register({
     kind: 'prefix',
-    path: '/dsh-gemini/ui',
+    path: '/deepgemini/ui',
     auth: 'required',
     handler: async (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -279,17 +269,17 @@ export function registerWebUiRoutes(
         res.end()
         return
       }
-      const parsed = new URL(req.url || '/dsh-gemini/ui', 'http://127.0.0.1')
-      if (parsed.pathname === '/dsh-gemini/ui') {
+      const parsed = new URL(req.url || '/deepgemini/ui', 'http://127.0.0.1')
+      if (parsed.pathname === '/deepgemini/ui') {
         res.writeHead(302, {
-          location: `/dsh-gemini/ui/${parsed.search}`,
+          location: `/deepgemini/ui/${parsed.search}`,
           'cache-control': 'no-store',
         })
         res.end()
         return
       }
       const baseDir = opts.webUiDir ?? resolveDefaultWebUiDir()
-      const filePath = resolveStaticAssetPath(baseDir, req.url || '/dsh-gemini/ui/')
+      const filePath = resolveStaticAssetPath(baseDir, req.url || '/deepgemini/ui/')
       if (!filePath) {
         res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
         res.end('Forbidden')
@@ -311,7 +301,7 @@ export function registerWebUiRoutes(
         res.end(req.method === 'HEAD' ? undefined : data)
       } catch {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-        res.end('DSH Gemini Web UI asset not found. Build crates/daemon/web first.')
+        res.end('DeepGemini Web UI asset not found. Build crates/daemon/web first.')
       }
     },
   })

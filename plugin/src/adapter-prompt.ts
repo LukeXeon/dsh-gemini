@@ -834,7 +834,7 @@ export async function materializeImages(
   signal?: AbortSignal,
 ): Promise<string[]> {
   if (refs.length === 0 || !attachments) return []
-  const baseDir = process.env.DSH_GEMINI_TMP_DIR?.trim() || join(tmpdir(), 'dsh-gemini-images')
+  const baseDir = process.env.DEEPGEMINI_TMP_DIR?.trim() || join(tmpdir(), 'deepgemini-images')
   await mkdir(baseDir, { recursive: true, mode: 0o700 })
   const nonce = randomUUID()
   const paths: string[] = []
@@ -971,6 +971,7 @@ export function buildDeltaPrompt(
     sid,
     nonce,
     mcpServerName,
+    teamMode: options.tools?.some(t => t.name === 'team_task_list'),
     systemBlock: systemPrefix,
     historyBlock: historyPrefix,
     toolResultsBlock: toolResultsPrefix,

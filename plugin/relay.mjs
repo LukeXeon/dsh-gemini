@@ -47,7 +47,7 @@ async function forward(line) {
     }
     if (!controller.signal.aborted) send(packet)
   } catch {
-    if (id != null && !controller.signal.aborted) fail(id, -32001, 'DSH bridge unavailable. Check DSH Gemini connection before retrying.')
+    if (id != null && !controller.signal.aborted) fail(id, -32001, 'DSH bridge unavailable. Check DeepGemini connection before retrying.')
   } finally {
     if (id != null) requests.delete(id)
   }

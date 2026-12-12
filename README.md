@@ -1,10 +1,10 @@
-# dsh-gemini
+# DeepGemini
 
 在 **DeepSeek Harness（`dsh`）** 中直接使用 **macOS Gemini 桌面版的任务模式（Task Mode）**。Gemini 通过原生 MCP 调用 DSH 的本地工具，工具调用照常经过 DSH 的审批、沙箱、Diff 和 Session Log v4，不需要自建编码 IDE，也不用把工具调用拼进 prompt。
 
 ## 特性
 
-- **原生模型提供方**：在 DSH 模型选择器里显示为 `Gemini Desktop`，使用 Gemini App 的任务模式额度（与普通对话共用同一额度池），不进入 Antigravity / 代码模式。
+- **原生模型提供方**：在 DSH 模型选择器里显示为 `DeepGemini`，使用 Gemini App 的任务模式额度（与普通对话共用同一额度池），不进入 Antigravity / 代码模式。
 - **工具由 DSH 执行**：Gemini 发起的 MCP 工具调用会被转成 DSH 原生 tool-call，显示为 `ToolCallTree` 卡片，支持 ImageBlock 图片回传。
 - **不修改 Gemini.app**：使用 Gemini 自带的「关联应用 → 自定义 → 本地 MCP」界面新建 DSH 连接器并勾选「授予完整文件访问权限」。Gemini 窗口停放在虚拟显示器上，在后台运行。
 - **多会话并发**：多个 DSH 会话可以同时运行，每个会话轮流观察 950ms，出现待确认或已完成的会话优先处理。MCP 回调按 `_dsh_sid` 分发到对应会话。
@@ -19,12 +19,12 @@
 flowchart TB
   subgraph dsh["dsh web"]
     loop@{ shape: subproc, label: "agent-loop<br/>审批 · 沙箱 · Diff · Session Log" }
-    subgraph plugin["@dsh-gemini/plugin"]
-      adapter["GeminiDesktopAdapter"]
+    subgraph plugin["deepgemini"]
+      adapter["DeepGeminiAdapter"]
       bridge["McpBridgeServer<br/>127.0.0.1:0 (动态端口)"]
     end
   end
-  daemon@{ shape: procs, label: "DSH Gemini.app<br/>XPC LaunchAgent" }
+  daemon@{ shape: procs, label: "DeepGemini.app<br/>XPC LaunchAgent" }
   gemini@{ shape: rounded, label: "Gemini.app<br/>任务模式" }
   vd@{ shape: display, label: "虚拟显示器" }
   relay["本地 MCP 连接器<br/>Node.js stdio 转接器"]
@@ -45,17 +45,17 @@ flowchart TB
 
 | 组件 | 目录 | 作用 |
 | --- | --- | --- |
-| `dsh-gemini-xpc` | `crates/xpc/` | 共享 macOS 原生 XPC 传输库（基于 `rama-net-apple-xpc`），实现 Mach 服务 RPC、同 UID 鉴权、对端断连检测与反向匿名端点事件流。 |
-| `DSH Gemini.app` | `crates/daemon/` | Tauri 菜单栏应用与 LaunchAgent XPC 守护进程（`io.dsh.gemini-daemon.xpc`），前端控制面板位于 `crates/daemon/web/`（React + TypeScript）。通过 macOS Accessibility API 操作 Gemini.app，读取额度和模型列表。 |
-| `dsh-gemini-xpc-napi` | `crates/napi/` | 面向 Node.js 的 `napi-rs` 原生 XPC 客户端绑定（编译产物拷贝至 `plugin/native/dsh-gemini-xpc.node`）。 |
-| `@dsh-gemini/plugin` | `plugin/` | DSH Cordis 插件。注册 `Gemini Desktop` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 随机 Bearer Token），提供 `/dsh-gemini/status` 状态接口并在输入框底部显示 5 小时 / 周额度胶囊及额度用尽提示。运行时不依赖 `@deepseek-ai/*` 包。 |
+| `deepgemini-xpc` | `crates/xpc/` | 共享 macOS 原生 XPC 传输库（基于 `rama-net-apple-xpc`），实现 Mach 服务 RPC、同 UID 鉴权、对端断连检测与反向匿名端点事件流。 |
+| `DeepGemini.app` | `crates/daemon/` | Tauri 菜单栏应用与 LaunchAgent XPC 守护进程（`io.deepgemini.daemon.xpc`），前端控制面板位于 `crates/daemon/web/`（React + TypeScript）。通过 macOS Accessibility API 操作 Gemini.app，读取额度和模型列表。 |
+| `deepgemini-xpc-napi` | `crates/napi/` | 面向 Node.js 的 `napi-rs` 原生 XPC 客户端绑定（编译产物拷贝至 `plugin/native/deepgemini-xpc.node`）。 |
+| `deepgemini` | `plugin/` | DSH Cordis 插件。注册 `DeepGemini` 模型提供方，运行本地 MCP 桥（OS 动态端口 + 随机 Bearer Token），提供 `/deepgemini/status` 状态接口并在输入框底部显示 5 小时 / 周额度胶囊及额度用尽提示。运行时不依赖 `@deepseek-ai/*` 包。 |
 | 脚本 | `scripts/` | 构建、多语言静态检查（`lint.sh`）、启动、窗口控制和接力重启。 |
 
-插件启动时获取默认 Agent Preset 工具，在 127.0.0.1 上监听动态端口，并通过 XPC 向守护进程登记地址和随机凭据。守护进程自动完成本地应用关联，只读核对 Gemini 保存的连接器 ID、名称、启动命令和工具目录。默认应用名为 `DshBridge`，已配置的 `mcpServerName` 优先。插件换端口时只需发布新的本地地址。
+插件启动时获取默认 Agent Preset 工具，在 127.0.0.1 上监听动态端口，并通过 XPC 向守护进程登记地址和随机凭据。守护进程自动完成本地应用关联，只读核对 Gemini 保存的连接器 ID、名称、启动命令和工具目录。新安装默认使用 `DeepGemini`，已有连接器会沿用登记过的名称和命令。插件换端口时只需发布新的本地地址。
 
-转接器随 `DSH Gemini.app` 一起分发，复用运行 DSH 的 Node.js。Gemini 的完整文件访问授权适用于本地转接进程，范围包括项目目录外的文件。转接器只转发请求，实际的工具执行仍由 DSH 按项目权限和审批策略处理。
+转接器随 `DeepGemini.app` 一起分发，复用运行 DSH 的 Node.js。Gemini 的完整文件访问授权适用于本地转接进程，范围包括项目目录外的文件。转接器只转发请求，实际的工具执行仍由 DSH 按项目权限和审批策略处理。
 
-Gemini 在添加应用时发现工具，执行时可能另起进程直接调用。每次请求由 `plugin/relay.mjs` 从当前用户私有的 `~/.cache/dsh-gemini/endpoint.json` 读取地址与凭据，转交给插件。端口或工具目录变化不会触发 Gemini 重启。关联失败可从菜单栏面板修复，也可以运行 `"/Applications/DSH Gemini.app/Contents/MacOS/dsh-gemini-daemon" ctl repair-mcp`，随后用 `./scripts/gemini-window.sh health` 检查 `mcpConfig`。
+Gemini 在添加应用时发现工具，执行时可能另起进程直接调用。每次请求由 `plugin/relay.mjs` 从当前用户私有的 `~/.cache/deepgemini/endpoint.json` 读取地址与凭据，转交给插件。端口或工具目录变化不会触发 Gemini 重启。关联失败可从菜单栏面板修复，也可以运行 `"$HOME/Applications/DeepGemini.app/Contents/MacOS/deepgemini-daemon" ctl repair-mcp`，随后用 `./scripts/gemini-window.sh health` 检查 `mcpConfig`。
 
 ### 一轮对话
 
@@ -87,6 +87,7 @@ sequenceDiagram
   P-->>D: 完成 + usage
 ```
 
+- Agent Team 的每个成员使用独立会话和轮次。创建、更新和列出任务时，MCP 回执保留任务 ID、负责人、版本、状态、依赖和写入范围，完整任务说明可用 `team_task_get` 查询。DSH 日志保留原始结果。
 - 同一个 DSH 会话的后续轮次复用同一个 Gemini 对话（`replayState`），`subagent_fork` 使用独立对话。
 - 后台通知随工具结果传递。用户追加输入或运行策略变化会先停止旧轮次，再以新用户消息续跑并携带已完成的工具结果。
 - 仅当授权卡的应用名和当前工具匹配时，才自动处理 Gemini 的一次性确认。实际执行必须匹配活动会话与轮次，交由 DSH 审批和沙箱处理。没有活动轮次的请求不会直接调用宿主工具。
@@ -122,7 +123,7 @@ flowchart TD
 
 ## 已知限制
 
-这些限制来自底层驱动的是 Gemini 桌面客户端的 UI，而不是无状态 HTTP API。
+DeepGemini 依赖 Gemini 桌面客户端的界面和任务状态。
 
 - **上下文压缩区分忙闲路径（三级自动回退）**：Gemini 桌面版在云端管理对话上下文，不支持原地截断。会话空闲或溢出恢复触发压缩（`purpose: 'compaction'`）时，插件会在原 Gemini 对话内请求生成结构化检查点摘要并重锚；若压缩触发于某轮对话进行中（会话互斥锁被占用）或尚未绑定侧栏对话，为避免死锁，插件优先通过零配置多级免费模型级联（宿主免费插件 → OpenCode v2 → Kilo AI → Pollinations）生成摘要，全部免费上游不可用时自动降级到本地抽取式压缩引擎（ConPACT 硬约束保护 + `Intl.Segmenter` + `minisearch` BM25+ + `graphology` 加权 PageRank + 次模预算选句），之后继续复用原 Gemini 对话。
 - **中途切换模型会立即中断当前步**：与普通无状态 API 提供方“下一 step 生效”不同，会话内切换模型或提供方（`model/selection`）时会立即中止当前正在流式或等待工具的 Gemini turn，使新模型立即生效并避免与切换触发的压缩争锁。
@@ -135,37 +136,45 @@ flowchart TD
 - **依赖 macOS 和 Gemini 的界面结构**：控件定位依赖 Gemini 的 Accessibility 树和本地化文案。Gemini 大版本改版导致巡检失败时，需要更新 `crates/daemon/src/gemini/ui.rs` 及 `crates/daemon/src/gemini/ui/`。
 
 > [!IMPORTANT]
-> - 仅支持 macOS，需要在 **系统设置 › 隐私与安全性 › 辅助功能** 中授权 `DSH Gemini.app`。
+> - 仅支持 macOS，需要在 **系统设置 › 隐私与安全性 › 辅助功能** 中授权 `DeepGemini.app`。
 > - 需要已安装并登录支持任务模式的 Gemini.app，并保持它在后台运行。Gemini 的 Dock 图标会一直存在；隐藏时窗口停放在虚拟显示器上渲染。
 
 ## 安装
 
-要求：macOS 14+、已登录的 Gemini 桌面版（支持任务模式）、Rust 1.85+、Node.js >= 24.9.0（推荐 `nvm install 24 && nvm use 24`）。
+需要 macOS 14+、支持任务模式且已登录的 Gemini.app、Node.js 24.9+ 和支持组合包的 DSH。DeepGemini 的仓库根目录就是 DSH 组合包，插件管理器会按包名加载服务端和网页客户端。
+
+### 使用本机架构的预编译包
+
+在 DSH 插件管理器中安装 `deepgemini-0.3.0.tgz` 的绝对路径，或在安装包所在目录执行以下命令。
 
 ```bash
-# 1. 构建并签名菜单栏应用，安装到 /Applications/DSH Gemini.app
-#    没有写权限时可设置 DSH_GEMINI_APP_DIR="$HOME/Applications"
-./scripts/build-app.sh
-
-# 2. 编译 DSH 插件
-(cd plugin && pnpm build)
-
-# 3. 把插件以组合包形式链接进 DSH 的 web profile（只需一次，start.sh 发现未安装时会自动执行）
-dsh plugin --profile web add "link:$PWD/plugin"
+dsh plugin --profile web add "file:$PWD/deepgemini-0.3.0.tgz"
+dsh web
 ```
 
-## 使用
+包内包含 macOS 守护进程、MCP 转接器、XPC 原生扩展和控制面板。第一次启用时插件会把签名应用安装到 `~/Applications/DeepGemini.app`，并在用户的 `~/Library/LaunchAgents` 中注册 XPC 服务。安装包和运行 DSH 的 Node.js 应使用相同的 CPU 架构。请保留本地安装包，方便 pnpm 重新安装依赖。
+
+按系统提示授予 DeepGemini 辅助功能权限，然后在 DSH 模型选择器中选择 **DeepGemini**。插件复用 `gemini-desktop` 路由，已有会话和模型选择继续有效。已有安装也会沿用原来的 LaunchAgent 标识、连接器、缓存和会话目录。首次建立 Gemini 本地连接时会开启转接器的完整文件访问，DSH 按各自的项目策略审批工具。
+
+### 从源码构建
+
+需要 Xcode Command Line Tools、Rust 1.95+ 和 pnpm 11。以下命令从仓库根目录构建本机架构的组合包。
 
 ```bash
-# 启动 DSH Gemini.app 和 dsh web（插件组合包未安装时先链接进 web profile）
-./scripts/start.sh
+pnpm install --frozen-lockfile
+pnpm pack --pack-destination artifacts
+dsh plugin --profile web add "file:$PWD/artifacts/deepgemini-0.3.0.tgz"
 ```
 
-启动后，在 DSH 界面右上角的模型选择器里选择 **Gemini Desktop**。
+开发时可在构建后用 `dsh plugin --profile web add "link:$PWD"` 链接根目录。无需修改 DSH 源码或手写 Cordis 插件路径。用 `dsh --profile web --dump-config` 可检查是否只有一层 `deepgemini`。如果此前手写过指向 `plugin/dist/index.js` 的配置，请先移除旧插件条目和旧组合包，避免同一个提供方被注册两次。
+
+### 停用与卸载
+
+在 DSH 插件管理器中停用，或执行 `dsh plugin --profile web remove deepgemini` 移除组合包。DSH 卸载保留已有的会话数据、菜单栏应用和本地授权。要撤销授权，可在 Gemini 关联应用中移除该连接器，并在系统设置中关闭应用的辅助功能权限。
 
 ### 菜单栏控制面板
 
-`DSH Gemini.app` 常驻 macOS 顶部菜单栏，点击图标打开控制面板：
+`DeepGemini.app` 常驻 macOS 顶部菜单栏，点击图标打开控制面板：
 
 | 分区 | 内容 |
 | --- | --- |
@@ -181,16 +190,16 @@ dsh plugin --profile web add "link:$PWD/plugin"
 
 ## 开发
 
-开发 `dsh-gemini` 本身时，用下面的脚本重启对应组件。脚本先完成全部编译，再脱离父进程，延迟 2 秒替换旧进程。
+开发 `DeepGemini` 本身时，用下面的脚本重启对应组件。脚本先完成全部编译，再脱离父进程，延迟 2 秒替换旧进程。
 
 | 改动范围 | 命令 | 说明 |
 | --- | --- | --- |
-| 只改 `crates/daemon` 或 `crates/xpc` | `./scripts/restart-daemon.sh` | 重新构建 `DSH Gemini.app` 并通过 LaunchAgent 热重启，DSH Web UI 不断线 |
+| 只改 `crates/daemon` 或 `crates/xpc` | `./scripts/restart-daemon.sh` | 重新构建 `DeepGemini.app` 并通过 LaunchAgent 热重启，DSH Web UI 不断线 |
 | 只改 `plugin/` 或 `crates/napi` | `./scripts/restart-all.sh --plugin-only` | 跳过 daemon 编译（仍会构建 `crates/napi` 与 TS），接力重启 daemon 和 `dsh web` |
 | 全量更新 | `./scripts/restart-all.sh` | 重新构建两者，接力重启 LaunchAgent daemon 和 `dsh web`，刷新浏览器即可恢复当前会话 |
 
 > [!WARNING]
-> 在 DSH 里通过 `dsh-gemini` 开发本仓库时，不要直接 `kill` / `pkill` 正在运行的 `dsh-gemini-daemon` 或 `dsh web`，这会立刻切断当前会话的 MCP 工具链路。完整约定见 [AGENTS.md](AGENTS.md)。
+> 在 DSH 里通过 `DeepGemini` 开发本仓库时，不要直接 `kill` / `pkill` 正在运行的 `deepgemini-daemon` 或 `dsh web`，这会立刻切断当前会话的 MCP 工具链路。完整约定见 [AGENTS.md](AGENTS.md)。
 
 ### 测试
 
@@ -200,6 +209,9 @@ dsh plugin --profile web add "link:$PWD/plugin"
 
 # Rust Workspace（crates/xpc + crates/daemon + crates/napi）单元测试
 cargo test --workspace
+
+# 用实际 DSH 在临时目录测试组合包安装、原生 XPC、应用签名和卸载
+./scripts/test-package.sh artifacts/deepgemini-0.3.0.tgz
 
 # TS 插件 + 原生 XPC addon：编译 + 单元测试（需要 Node 24）
 cd plugin && pnpm build && pnpm test

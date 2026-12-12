@@ -1,6 +1,0 @@
-# Bundle layer applied when a DSH profile lists @dsh-gemini/plugin (`dsh plugin --profile web add link:<checkout>/plugin`).
-# Communication with DSH Gemini.app uses native macOS XPC (`io.dsh.gemini-daemon.xpc`).
-# Local MCP bridge binds an ephemeral loopback port (`127.0.0.1:0`) with an in-memory bearer token negotiated over XPC.
-- insert:
-    - id: dsh-gemini
-      name: '@dsh-gemini/plugin'

@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { readdir } from 'node:fs/promises'
 import { apply, Config } from '../dist/index.js'
 import { DaemonClient } from '../dist/daemon-client.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry, deriveFallbackSessionTitle, extractCleanGeminiSidebarTitle } from '../dist/adapter.js'
+import { DeepGeminiAdapter, TurnBridgeRegistry, deriveFallbackSessionTitle, extractCleanGeminiSidebarTitle } from '../dist/adapter.js'
 import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
 import { createHttpBackedXpcTransport } from './helpers.mjs'
 
@@ -179,7 +179,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
   try {
     const backfilled = []
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${dPort}`))
-    const adapter = new GeminiDesktopAdapter(
+    const adapter = new DeepGeminiAdapter(
       client,
       new TurnBridgeRegistry(),
       () => undefined,
@@ -327,7 +327,7 @@ test('Native Gemini.app sidebar session-title sync: live SSE chatTitle, post-Don
       const lateTitles = sessionLogs.sess_late.filter(e => e.type === 'session/title')
       assert.equal(lateTitles.at(-1).data.title, '大型项目架构重构审计')
       assert.equal(lateTitles.at(-1).data.source.kind, 'provider')
-      assert.equal(lateTitles.at(-1).data.source.provider, 'dsh-gemini')
+      assert.equal(lateTitles.at(-1).data.source.provider, 'deepgemini')
 
       // User-pinned title (`source.kind === 'user'`) must NEVER be overwritten!
       for await (const _ of capturedAdapter.stream({

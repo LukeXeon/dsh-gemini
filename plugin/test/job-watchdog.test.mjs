@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { JobStallWatchdog, detectInteractivePrompt } from '../dist/job-watchdog.js'
 
-function createFakeHarness({ provider = 'dsh-gemini', initialStatus = 'idle' } = {}) {
+function createFakeHarness({ provider = 'deepgemini', initialStatus = 'idle' } = {}) {
   let now = 1_000_000
   const listeners = new Set()
   const jobsMap = new Map()
@@ -102,7 +102,7 @@ function createFakeHarness({ provider = 'dsh-gemini', initialStatus = 'idle' } =
       get: (id) => agents.get(id),
       list: () => Array.from(agents.values()),
     },
-    providerId: 'dsh-gemini',
+    providerId: 'deepgemini',
     logger,
     now: () => now,
     tickIntervalMs: 60_000,
@@ -139,7 +139,7 @@ test('detectInteractivePrompt matches common interactive prompts and ignores nor
   assert.ok(detectInteractivePrompt('--More--'))
   assert.ok(detectInteractivePrompt('Overwrite existing file.txt?'))
 
-  assert.equal(detectInteractivePrompt('   Compiling dsh-gemini-daemon v0.2.0'), null)
+  assert.equal(detectInteractivePrompt('   Compiling deepgemini-daemon v0.2.0'), null)
   assert.equal(detectInteractivePrompt('error[E0308]: mismatched types\n  --> src/main.rs:12:5'), null)
   assert.equal(detectInteractivePrompt('Downloading https://example.com/file.tar.gz'), null)
   assert.equal(detectInteractivePrompt(''), null)
@@ -159,9 +159,9 @@ test('JobStallWatchdog wakes idle Gemini early on interactive prompt and include
     assert.equal(h.followups.length, 1)
     const msg = h.followups[0]
     assert.equal(msg.role, 'user')
-    assert.equal(msg.source.kind, 'dsh-gemini')
+    assert.equal(msg.source.kind, 'deepgemini')
     assert.equal(msg.source.form, 'notice')
-    assert.match(msg.content[0].text, /\[dsh-gemini watchdog\]/)
+    assert.match(msg.content[0].text, /\[deepgemini watchdog\]/)
     assert.match(msg.content[0].text, /interactive yes\/no confirmation prompt/)
     assert.match(msg.content[0].text, /remove foo\.txt\? \[y\/N\]/)
     assert.match(msg.content[0].text, /job_kill/)
@@ -276,8 +276,8 @@ test('JobStallWatchdog fires wall-clock check for continuously logging runaway j
   }
 })
 
-test('JobStallWatchdog ignores non-dsh-gemini sessions, non-empty inbox, and settled jobs', () => {
-  // Non-dsh-gemini provider should never be woken.
+test('JobStallWatchdog ignores non-deepgemini sessions, non-empty inbox, and settled jobs', () => {
+  // Non-deepgemini provider should never be woken.
   const other = createFakeHarness({ provider: 'deepseek-official' })
   try {
     other.startJob({ id: 'bash-other', label: 'sleep 999' })

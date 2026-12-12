@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 
 use crate::types::{home_dir, McpConfigHealth};
 
-pub const DEFAULT_SERVER_NAME: &str = "DshBridge";
+pub const DEFAULT_SERVER_NAME: &str = "DeepGemini";
 const RELAY: &[u8] = include_bytes!("../../../../plugin/relay.mjs");
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,7 +34,15 @@ struct Registration {
 static CURRENT: Mutex<Option<Registration>> = Mutex::new(None);
 
 fn relay_dir() -> PathBuf {
-    home_dir().join(".cache/dsh-gemini")
+    // The registered command is part of Gemini's connector identity.
+    // Keep the existing relay location and its grants across the rename.
+    let cache = home_dir().join(".cache");
+    let legacy = cache.join("dsh-gemini");
+    if legacy.join("relay.mjs").is_file() && !cache.join("deepgemini").exists() {
+        legacy
+    } else {
+        cache.join("deepgemini")
+    }
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -279,15 +287,15 @@ mod tests {
     fn only_local_endpoint_and_plain_connector_names() {
         let token = "a".repeat(48);
         let local = "http://127.0.0.1:1234/mcp";
-        assert!(validate("DshBridge", local, &token).is_ok());
+        assert!(validate("DeepGemini", local, &token).is_ok());
         for url in [
             "http://localhost:1234/mcp",
             "http://127.0.0.1:1234@host/mcp",
             "http://127.0.0.1:0/mcp",
         ] {
-            assert!(validate("DshBridge", url, &token).is_err());
+            assert!(validate("DeepGemini", url, &token).is_err());
         }
         assert!(validate("App cmd", local, &token).is_err());
-        assert!(validate("DshBridge", local, "bad").is_err());
+        assert!(validate("DeepGemini", local, "bad").is_err());
     }
 }

@@ -1,74 +1,13 @@
 {
-  "name": "@dsh-gemini/plugin",
-  "version": "0.2.0",
+  "name": "deepgemini-dev",
   "private": true,
-  "description": "DeepSeek Harness (dsh) plugin driving Gemini.app task mode via native MCP + DSH tools pipeline",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "icon": "./icon.svg",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    },
-    "./client": "./client.js",
-    "./package.json": "./package.json",
-    "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
-  },
-  "files": [
-    "dist",
-    "native/dsh-gemini-xpc.node",
-    "client.js",
-    "cordis.patch.yml",
-    "locale/*.json",
-    "icon.svg",
-    "README.md"
-  ],
-  "engines": {
-    "dsh": "^0.2.3-alpha.4",
-    "node": ">=24.9.0"
-  },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml",
-      "platforms": [
-        "darwin"
-      ]
-    },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-chat"
-      ]
-    }
-  },
   "scripts": {
-    "prepare": "node scripts/build-native.mjs && tsc -p tsconfig.json && node scripts/sync-web-ui.mjs",
-    "build": "node scripts/build-native.mjs && tsc -p tsconfig.json && node scripts/sync-web-ui.mjs",
-    "build:native": "node scripts/build-native.mjs",
-    "build:web-ui": "node scripts/sync-web-ui.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "oxlint --deny-warnings src test client.js scripts && tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/*.test.mjs"
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.11",
-    "@types/write-file-atomic": "^4.0.3",
-    "oxlint": "^1.97.0",
-    "typescript": "^7.0.2"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "ai-tokenizer": "^1.0.7",
-    "eventsource-parser": "^4.1.3",
-    "graphology": "^0.26.0",
-    "graphology-communities-louvain": "^2.0.2",
-    "graphology-metrics": "^2.4.2",
-    "minisearch": "^7.2.0",
-    "write-file-atomic": "^8.0.0"
+    "build": "pnpm --dir .. run build",
+    "test": "pnpm --dir .. run test",
+    "lint": "pnpm --dir .. run lint",
+    "typecheck": "pnpm --dir .. run typecheck",
+    "build:native": "pnpm --dir .. run build:native",
+    "build:web-ui": "pnpm --dir .. run build:web-ui"
   }
 }

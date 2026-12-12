@@ -128,7 +128,7 @@ function createWatchdogNotice(text: string, summary: string): UserNoticeMessageL
     role: 'user' as const,
     content: Object.freeze([Object.freeze({ type: 'text' as const, text })]),
     source: Object.freeze({
-      kind: 'dsh-gemini',
+      kind: 'deepgemini',
       form: 'notice' as const,
       summary: boundSummary(summary),
     }),
@@ -136,7 +136,7 @@ function createWatchdogNotice(text: string, summary: string): UserNoticeMessageL
 }
 
 /**
- * Watches DSH background jobs owned by `dsh-gemini` sessions and wakes up idle Gemini turns
+ * Watches DSH background jobs owned by `deepgemini` sessions and wakes up idle Gemini turns
  * when a job appears stalled (interactive stdin wait, prolonged output silence, or runaway wall-clock).
  *
  * Designed to pair with the 15s MCP wait clamp: Gemini ends its turn instead of busy-polling,
@@ -366,7 +366,7 @@ export class JobStallWatchdog {
 
     if (!trigger) return
 
-    // Gate: verify owner agent exists, uses dsh-gemini, is idle, and has an empty inbox.
+    // Gate: verify owner agent exists, uses deepgemini, is idle, and has an empty inbox.
     const agent = this.opts.agents.get(entry.owner)
     if (!agent) {
       this.tracked.delete(entry.id)
@@ -410,10 +410,10 @@ export class JobStallWatchdog {
     try {
       agent.followup(createWatchdogNotice(text, summary))
       this.opts.logger.info(
-        `dsh-gemini job-watchdog woke session ${entry.owner} for ${entry.id} (${trigger.kind}, nudge=${entry.totalNudges}/${this.maxTotalNudges})`,
+        `deepgemini job-watchdog woke session ${entry.owner} for ${entry.id} (${trigger.kind}, nudge=${entry.totalNudges}/${this.maxTotalNudges})`,
       )
     } catch (err: unknown) {
-      this.opts.logger.debug(`dsh-gemini job-watchdog wakeup failed for ${entry.id}: ${String(err)}`)
+      this.opts.logger.debug(`deepgemini job-watchdog wakeup failed for ${entry.id}: ${String(err)}`)
     }
   }
 
@@ -451,7 +451,7 @@ export class JobStallWatchdog {
       : '\nAction: If it is hung, waiting for interactive input, or stuck in a loop, call job_kill (and retry non-interactively if needed). If this is a healthy long-running task (e.g. compilation/download), briefly update the user and end your turn — DSH will wake you on completion or check again later with backoff.'
 
     return {
-      text: `[dsh-gemini watchdog] ${headline}${tailSection}${guidance}`,
+      text: `[deepgemini watchdog] ${headline}${tailSection}${guidance}`,
       summary,
     }
   }

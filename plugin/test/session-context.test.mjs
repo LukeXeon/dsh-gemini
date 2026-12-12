@@ -106,7 +106,7 @@ test('extractSessionContextSnapshot preserves AGENTS.md and CLAUDE.md across DSH
 })
 
 test('SessionSyncStore persists and reloads session context snapshots', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-gemini-ctx-'))
+  const dir = mkdtempSync(join(tmpdir(), 'deepgemini-ctx-'))
   try {
     const statePath = join(dir, 'session_sync.json')
     const store1 = new SessionSyncStore(statePath, 0)
@@ -244,8 +244,8 @@ test('buildDeltaPrompt separates <system-reminder> into <dsh-runtime-reminders> 
 })
 
 test('only named Gemini tools are advertised to new and resumed sessions', () => {
-  const desc = buildCanonicalMcpDescription('DshBridge')
-  assert.match(desc, /DshBridge/)
+  const desc = buildCanonicalMcpDescription('DeepGemini')
+  assert.match(desc, /DeepGemini/)
   assert.doesNotMatch(desc, /execute_mcp|list_mcp/)
   assert.match(desc, /_dsh_sid and _dsh_turn/)
 })

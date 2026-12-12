@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
   AgentDefaultModelLike,
@@ -16,13 +15,14 @@ import type {
   WebServerLike,
 } from './dsh-types.js'
 import { Config, resolvePluginConfig, type PluginConfig } from './config.js'
+import { dataDir } from './installation.js'
 import { DaemonClient, type GeminiStatus } from './daemon-client.js'
 import { ensureDaemonRunning } from './daemon-launcher.js'
 import { McpBridgeServer, type McpToolSchema } from './mcp-bridge.js'
 import { McpToolCatalog } from './mcp-tool-catalog.js'
 import { buildCanonicalMcpDescription } from './adapter-prompt.js'
 import {
-  GeminiDesktopAdapter,
+  DeepGeminiAdapter,
   TurnBridgeRegistry,
 } from './adapter.js'
 import { extractChatIdFromSessionEvents, syncNativeTitleToSession } from './title-backfill.js'
@@ -31,13 +31,9 @@ import { TokenUsageTracker } from './tokenizer.js'
 import { JobStallWatchdog } from './job-watchdog.js'
 import { registerWebUiRoutes } from './web-ui.js'
 
-export const name = 'dsh-gemini'
+export const name = 'deepgemini'
 export const inject = ['llm', 'agents', 'tools'] as const
 export { Config, type PluginConfig }
-
-function dataDir(): string {
-  return join(homedir(), '.dsh-gemini')
-}
 
 interface ArchiveCleanupAttempt {
   cancelled: boolean
@@ -52,13 +48,13 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
   const defaultTokenUsagePath = process.env.NODE_TEST_CONTEXT
     ? undefined
     : join(dataDir(), 'token_usage.json')
-  const daemon = new DaemonClient(process.env.DSH_GEMINI_XPC_SERVICE)
+  const daemon = new DaemonClient(process.env.DEEPGEMINI_XPC_SERVICE)
   const token = randomBytes(24).toString('hex')
   const turnBridge = new TurnBridgeRegistry(ctx.logger)
   const tokenTracker = new TokenUsageTracker({ storagePath: defaultTokenUsagePath })
 
   let mcpRef: McpBridgeServer | null = null
-  let adapterRef: GeminiDesktopAdapter | null = null
+  let adapterRef: DeepGeminiAdapter | null = null
   let presetLeases: AgentPresetScopeLease[] = []
   let presetAcquirePromise: Promise<void> | null = null
   let pluginDisposed = false
@@ -250,10 +246,10 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             nodePath: process.execPath,
           })
           ctx.logger.info(
-            `dsh-gemini re-registered MCP with restarted daemon (changed=${reg.changed}, restarted=${reg.restarted})`,
+            `deepgemini re-registered MCP with restarted daemon (changed=${reg.changed}, restarted=${reg.restarted})`,
           )
         } catch (err: unknown) {
-          ctx.logger.debug(`dsh-gemini MCP re-registration skipped: ${String(err)}`)
+          ctx.logger.debug(`deepgemini MCP re-registration skipped: ${String(err)}`)
         } finally {
           reregisteringMcp = false
         }
@@ -310,12 +306,12 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         const afterCount = afterTools.length
         toolCatalog.syncBaselineSignature(afterTools)
         ctx.logger.info(
-          `dsh-gemini acquired ${acquired.length} preset tool scope(s) (${beforeCount} -> ${afterCount} tools)`,
+          `deepgemini acquired ${acquired.length} preset tool scope(s) (${beforeCount} -> ${afterCount} tools)`,
         )
         mcpRef?.notifyToolsListChanged()
         pushTelemetry()
       } catch (err: unknown) {
-        ctx.logger.warn(`dsh-gemini could not acquire preset scopes: ${String(err)}`)
+        ctx.logger.warn(`deepgemini could not acquire preset scopes: ${String(err)}`)
       } finally {
         presetAcquirePromise = null
       }
@@ -336,7 +332,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       )
       if (importedTurns > 0 && !pluginDisposed) {
         ctx.logger.info(
-          `dsh-gemini backfilled ${importedTurns} historical Gemini turns across ${scannedSessions} sessions`,
+          `deepgemini backfilled ${importedTurns} historical Gemini turns across ${scannedSessions} sessions`,
         )
         pushTelemetry()
       }
@@ -348,7 +344,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     try {
       const disposeRoute = srv.register({
         kind: 'exact',
-        path: '/dsh-gemini/status',
+        path: '/deepgemini/status',
         auth: 'required',
         handler: async (req, res) => {
           if (req.method !== 'GET') {
@@ -434,7 +430,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         disposeRoute()
       }
     } catch (err: unknown) {
-      ctx.logger.debug(`dsh-gemini skipped /dsh-gemini/status route registration: ${String(err)}`)
+      ctx.logger.debug(`deepgemini skipped /deepgemini/status route registration: ${String(err)}`)
       return undefined
     }
   }
@@ -464,14 +460,14 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       webServerRef = webCtx.webServer
       if (typeof webCtx.effect === 'function') {
         webRouteOwnedByInject = true
-        webCtx.effect(() => registerWebRoutes(webCtx.webServer), 'dsh-gemini.webRoutes()')
+        webCtx.effect(() => registerWebRoutes(webCtx.webServer), 'deepgemini.webRoutes()')
       }
     })
     ctx.inject(['jobs'], (jobsCtx) => {
       const jobsService = (jobsCtx.get?.('jobs') as JobRegistryLike | undefined) ?? jobsCtx.jobs
       if (!jobsService) return
       if (typeof jobsCtx.effect === 'function') {
-        jobsCtx.effect(() => startJobWatchdog(jobsService), 'dsh-gemini.jobWatchdog()')
+        jobsCtx.effect(() => startJobWatchdog(jobsService), 'deepgemini.jobWatchdog()')
       } else {
         fallbackJobWatchdogDispose?.()
         fallbackJobWatchdogDispose = startJobWatchdog(jobsService)
@@ -587,7 +583,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
     ? undefined
     : join(dataDir(), 'models.json')
 
-  const adapter = new GeminiDesktopAdapter(
+  const adapter = new DeepGeminiAdapter(
     daemon,
     turnBridge,
     getAttachments,
@@ -664,7 +660,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           )
           if (providerChanged || modelChanged) {
             ctx.logger.info(
-              `dsh-gemini aborting parked/active turn for ${sid} on model/selection (${active.requestedModel ?? 'default'} -> ${nextProvider ?? config.provider}/${nextModel ?? 'default'})`,
+              `deepgemini aborting parked/active turn for ${sid} on model/selection (${active.requestedModel ?? 'default'} -> ${nextProvider ?? config.provider}/${nextModel ?? 'default'})`,
             )
             turnBridge.abortTurn(sid)
           }
@@ -673,7 +669,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         if (ev.type === 'turn/end') {
           const active = turnBridge.getTurn(sid)
           if (!active?.isParked) return
-          ctx.logger.warn(`dsh-gemini reclaiming orphaned parked turn for ${sid} after turn/end`)
+          ctx.logger.warn(`deepgemini reclaiming orphaned parked turn for ${sid} after turn/end`)
           turnBridge.abortTurn(sid)
         }
       }))
@@ -719,7 +715,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           }
         })()
           .catch((err: unknown) => {
-            ctx.logger.debug(`dsh-gemini archive chat cleanup skipped for ${sid}: ${String(err)}`)
+            ctx.logger.debug(`deepgemini archive chat cleanup skipped for ${sid}: ${String(err)}`)
           })
           .finally(() => {
             pendingCleanupTasks.delete(task)
@@ -767,7 +763,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
         await mcp.stop()
         return
       }
-      ctx.logger.info(`dsh-gemini MCP bridge listening on ${mcp.serverUrl} (${toolCatalog.collectTools().length} tools)`)
+      ctx.logger.info(`deepgemini MCP bridge listening on ${mcp.serverUrl} (${toolCatalog.collectTools().length} tools)`)
 
       if (config.autoStartDaemon) {
         await ensureDaemonRunning({
@@ -787,9 +783,9 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
             description: mcpDescription,
             nodePath: process.execPath,
           })
-          ctx.logger.info(`dsh-gemini MCP registered (changed=${reg.changed}, restarted=${reg.restarted})`)
+          ctx.logger.info(`deepgemini MCP registered (changed=${reg.changed}, restarted=${reg.restarted})`)
         } catch (err: unknown) {
-          ctx.logger.warn(`dsh-gemini failed to register MCP with daemon via XPC (${daemon.xpcServiceName}): ${String(err)}`)
+          ctx.logger.warn(`deepgemini failed to register MCP with daemon via XPC (${daemon.xpcServiceName}): ${String(err)}`)
         }
 
       }
@@ -820,7 +816,7 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
           return true
         })
         for (const sid of reaped) {
-          ctx.logger.warn(`dsh-gemini reaped stale parked turn for session ${sid}`)
+          ctx.logger.warn(`deepgemini reaped stale parked turn for session ${sid}`)
         }
       }, 30_000)
       reaperTimer.unref?.()
@@ -866,5 +862,5 @@ export function apply(ctx: DshContext, rawConfig: PluginConfig = {}): void {
       void Promise.allSettled(pendingCleanupTasks)
       void mcp.stop()
     }
-  }, 'dsh-gemini.lifecycle()')
+  }, 'deepgemini.lifecycle()')
 }

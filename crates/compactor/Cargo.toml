@@ -1,7 +1,7 @@
 [package]
-name = "dsh-gemini-compactor"
-version = "0.1.0"
-description = "High-performance Rust extractive & structural compaction engine for DSH Gemini"
+name = "deepgemini-compactor"
+version.workspace = true
+description = "High-performance Rust extractive & structural compaction engine for DeepGemini"
 edition.workspace = true
 rust-version.workspace = true
 

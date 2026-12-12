@@ -94,7 +94,7 @@ export function App() {
         }
       }
     } catch (err) {
-      console.error('[dsh-gemini] get_dashboard failed:', err)
+      console.error('[deepgemini] get_dashboard failed:', err)
       if (seq === pollSeqRef.current) {
         pollFailCountRef.current += 1
         if (pollFailCountRef.current >= POLL_DISCONNECT_THRESHOLD) {
@@ -149,9 +149,9 @@ export function App() {
       if (ev.origin !== window.location.origin) return
       const data = ev.data as { type?: string; theme?: string; topic?: string } | null
       if (!data || typeof data !== 'object') return
-      if (data.type === 'dsh-gemini:theme' && (data.theme === 'dark' || data.theme === 'light')) {
+      if (data.type === 'deepgemini:theme' && (data.theme === 'dark' || data.theme === 'light')) {
         root.dataset.theme = data.theme
-      } else if (data.type === 'dsh-gemini:topic') {
+      } else if (data.type === 'deepgemini:topic') {
         const nextTopic = parseTopicParam(data.topic ?? null)
         if (nextTopic) handleSelectTopic(nextTopic)
       }
@@ -159,7 +159,7 @@ export function App() {
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (!embedded || ev.key !== 'Escape' || ev.defaultPrevented) return
-      window.parent?.postMessage({ type: 'dsh-gemini:close' }, window.location.origin)
+      window.parent?.postMessage({ type: 'deepgemini:close' }, window.location.origin)
     }
 
     window.addEventListener('message', onMessage)

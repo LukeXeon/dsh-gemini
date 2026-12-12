@@ -73,7 +73,7 @@ thread_local! {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "DshGeminiWorkspaceFocusObserver"]
+    #[name = "DeepGeminiWorkspaceFocusObserver"]
     struct WorkspaceFocusObserver;
 
     unsafe impl NSObjectProtocol for WorkspaceFocusObserver {}

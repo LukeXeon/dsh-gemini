@@ -16,7 +16,7 @@ import {
   tokenizeHybrid,
 } from '../dist/local-compactor.js'
 import { archiveCompactionTranscript } from '../dist/compaction-archive.js'
-import { GeminiDesktopAdapter } from '../dist/adapter.js'
+import { DeepGeminiAdapter } from '../dist/adapter.js'
 import { runCompactionStream } from '../dist/auxiliary-local.js'
 import { SessionSyncStore } from '../dist/session-sync.js'
 import { SessionTitleTracker } from '../dist/title-tracker.js'
@@ -166,7 +166,7 @@ test('FreeAuxClient: OpenCode runner lane works and falls through on error', asy
   assert.equal(runnerCalls[0], 'deepseek-v4.1-flash-free')
 })
 
-test('GeminiDesktopAdapter busy compaction: uses FreeAuxClient first, falls back to upgraded local compactor when free pool fails', async () => {
+test('DeepGeminiAdapter busy compaction: uses FreeAuxClient first, falls back to upgraded local compactor when free pool fails', async () => {
   const server = await startMockServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({
@@ -187,7 +187,7 @@ test('GeminiDesktopAdapter busy compaction: uses FreeAuxClient first, falls back
     const registry = new TurnBridgeRegistry()
 
     // Case 1: FreeAuxClient healthy -> returns free LLM summary without touching daemon.
-    const adapterWithFree = new GeminiDesktopAdapter(
+    const adapterWithFree = new DeepGeminiAdapter(
       fakeDaemon,
       registry,
       () => undefined,
@@ -217,7 +217,7 @@ test('GeminiDesktopAdapter busy compaction: uses FreeAuxClient first, falls back
     adapterWithFree.dispose()
 
     // Case 2: All free endpoints fail -> degrades seamlessly to upgraded local-compactor.ts.
-    const adapterWithBrokenFree = new GeminiDesktopAdapter(
+    const adapterWithBrokenFree = new DeepGeminiAdapter(
       fakeDaemon,
       registry,
       () => undefined,
@@ -274,7 +274,7 @@ test('local-compactor: preserves early constraints, deduplicates repetitive turn
   const messages = [
     {
       role: 'user',
-      content: '第一条硬约束：严禁直接 kill 正在运行的 dsh-gemini-daemon 进程。同时我们必须保持零配置自动回退，不要增加任何设置开关。',
+      content: '第一条硬约束：严禁直接 kill 正在运行的 deepgemini-daemon 进程。同时我们必须保持零配置自动回退，不要增加任何设置开关。',
     },
     {
       role: 'assistant',
@@ -605,7 +605,7 @@ test('runCompactionStream: emits block-end and finishError when stream errors or
 })
 
 test('local-compactor: Rust native N-API compactor is loaded and compacts multi-topic long conversations fast', () => {
-  assert.equal(isNativeCompactorAvailable(), true, 'Expected Rust native compactor exported by dsh-gemini-xpc.node')
+  assert.equal(isNativeCompactorAvailable(), true, 'Expected Rust native compactor exported by deepgemini-xpc.node')
 
   const messages = [
     {
@@ -637,7 +637,7 @@ test('local-compactor: Rust native N-API compactor is loaded and compacts multi-
   const summary = buildAdvancedLocalCompactionSummary(messages, {
     maxChars: 2_800,
     archiveInfo: {
-      path: '/tmp/dsh-gemini-compaction/sess_native/compact-1.md',
+      path: '/tmp/deepgemini-compaction/sess_native/compact-1.md',
       messageCount: messages.length,
       lineCount: 400,
     },
@@ -649,7 +649,7 @@ test('local-compactor: Rust native N-API compactor is loaded and compacts multi-
   assert.match(summary, /012_add_idx\.sql/)
   assert.match(summary, /jwt_verifier\.rs/)
   assert.match(summary, /TraceTable\.tsx/)
-  assert.match(summary, /\/tmp\/dsh-gemini-compaction\/sess_native\/compact-1\.md/)
+  assert.match(summary, /\/tmp\/deepgemini-compaction\/sess_native\/compact-1\.md/)
   const heartbeatRepeats = summary.match(/常规心跳巡检完成/g) ?? []
   assert.ok(heartbeatRepeats.length <= 2, `Expected repetitive heartbeat deduplicated, got ${heartbeatRepeats.length}`)
 })

@@ -65,7 +65,7 @@ impl Worker {
             }
             self.set_phase(
                 DriverPhase::NeedsAccessibility,
-                Some("dsh-gemini 需要“辅助功能”权限来操作 Gemini。请在“系统设置 › 隐私与安全性 › 辅助功能”中授权。".into()),
+                Some("DeepGemini 需要“辅助功能”权限来操作 Gemini。请在“系统设置 › 隐私与安全性 › 辅助功能”中授权。".into()),
             );
             return;
         }
@@ -282,7 +282,7 @@ impl Worker {
             self.d.press_new_chat().map_err(|e| e.to_string())?;
         }
         if self.d.ensure_task_mode().is_err() {
-            return Err("当前 Gemini 账号无法使用任务模式（新对话里没有“任务”选项）。dsh-gemini 依赖任务模式工作。".into());
+            return Err("当前 Gemini 账号无法使用任务模式（新对话里没有“任务”选项）。DeepGemini 依赖任务模式工作。".into());
         }
         self.status.task_mode_available = Some(true);
         let models = self.d.list_models().map_err(|e| e.to_string())?;

@@ -5,14 +5,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../dist/index.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
+import { DeepGeminiAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
 import { SessionSyncStore } from '../dist/session-sync.js'
 import { setXpcTransportFactoryForTest } from '../dist/xpc-binding.js'
 import { createMcpCaptureXpcTransport } from './helpers.mjs'
 
 function createMockDaemon(overrides = {}) {
   return {
-    xpcServiceName: 'io.dsh.gemini-daemon.xpc.test',
+    xpcServiceName: 'io.deepgemini.daemon.xpc.test',
     listModels: async () => ({ models: ['Carbon', 'Pro'], currentModel: 'Carbon' }),
     listChats: async () => [],
     stopTurn: async () => ({ stopped: true, submitted: false }),
@@ -61,7 +61,7 @@ test('L0: pre-step compaction interrupts parked Gemini turn with non-error compa
     },
   })
 
-  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const step1 = drain(adapter, {
     provider: 'gemini-desktop',
     model: 'Carbon',
@@ -94,7 +94,7 @@ test('L0: pre-step compaction interrupts parked Gemini turn with non-error compa
   const compactText = compactChunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
   assert.match(compactText, /In-thread Gemini compaction summary/)
   assert.match(compactText, /### 完整历史归档（按需回查）/)
-  assert.match(compactText, /dsh-gemini-compaction\/sess_l0\/compact-/)
+  assert.match(compactText, /deepgemini-compaction\/sess_l0\/compact-/)
   assert.equal(stoppedTurnIds.length, 1, 'parked Gemini turn must be stopped before compaction')
   assert.equal(seenPayloads.length, 2, 'compaction must run directly on Gemini after interrupting parked turn')
   assert.equal(seenPayloads[1].chatId, 'chat_l0')
@@ -116,7 +116,7 @@ test('L1: daemon stream ending without done emits TRANSPORT error; teardown duri
         // Stream terminates without `done` (e.g. daemon crashed / XPC dropped)
       },
     })
-    const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
     const chunks = await drain(adapter, {
       provider: 'gemini-desktop',
       model: 'Carbon',
@@ -139,7 +139,7 @@ test('L1: daemon stream ending without done emits TRANSPORT error; teardown duri
         })
       },
     })
-    const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
     const streamPromise = drain(adapter, {
       provider: 'gemini-desktop',
       model: 'Carbon',
@@ -183,7 +183,7 @@ test('L2: turn epoch (_dsh_turn) rejects stale MCP calls from previous turn whil
     },
   })
 
-  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
 
   // Turn 1 parks on a tool call.
   const step1 = drain(adapter, {
@@ -264,7 +264,7 @@ test('L3: mid-turn human steer interrupts parked Gemini turn and delivers steer 
     },
   })
 
-  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const msg1 = { role: 'user', content: 'Do plan A' }
   const step1 = drain(adapter, {
     provider: 'gemini-desktop',
@@ -332,7 +332,7 @@ test('L3b: mid-turn context injection (user-approval + runtime-context) interrup
     },
   })
 
-  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const msg1 = { role: 'user', content: 'Run full test suite', source: { kind: 'user', rpcId: 'rpc-1' } }
   const step1 = drain(adapter, {
     provider: 'gemini-desktop',
@@ -531,7 +531,7 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
         await new Promise(r => signal?.addEventListener('abort', () => r(), { once: true }))
       },
     })
-    const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
     const p = drain(adapter, {
       provider: 'gemini-desktop',
       model: 'Carbon',
@@ -560,7 +560,7 @@ test('L4 & L5: model/selection and turn/end abort parked turns immediately; reap
 })
 
 test('L7: SessionSyncStore debounces repeated mid-turn deliveries and flushes on demand', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-gemini-l7-'))
+  const dir = mkdtempSync(join(tmpdir(), 'deepgemini-l7-'))
   const syncPath = join(dir, 'session_sync.json')
   try {
     const store = new SessionSyncStore(syncPath, 1_500)
@@ -601,7 +601,7 @@ test('L9: compaction idle watchdog times out stalled stream with TIMEOUT and sto
     },
   })
 
-  const adapter = new GeminiDesktopAdapter(
+  const adapter = new DeepGeminiAdapter(
     daemon,
     new TurnBridgeRegistry(),
     () => undefined,
@@ -671,7 +671,7 @@ test('L10: context-injection stops Gemini BEFORE settling parked MCP tool calls 
   }
 
   const registry = new TurnBridgeRegistry()
-  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
 
   const msg1 = { role: 'user', content: '分析 AsyncReply 并给出重构方案', source: { kind: 'user', rpcId: 'rpc-l10' } }
   const step1Promise = drain(adapter, {
@@ -744,7 +744,7 @@ test('subdir Additional instructions from: reminder defers to next user turn ins
   }
 
   const registry = new TurnBridgeRegistry()
-  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const msg1 = { role: 'user', content: 'read runtime/core/ExecSessionRef.kt' }
 
   const step1Promise = drain(adapter, {
@@ -816,7 +816,7 @@ test('TurnBridgeRegistry rejects prior normally-settled _dsh_turn nonce once act
   }
 
   const registry = new TurnBridgeRegistry()
-  const adapter = new GeminiDesktopAdapter(daemon, registry, () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, registry, () => undefined, 'dsh')
   const step1 = await drain(adapter, {
     provider: 'gemini-desktop',
     model: 'Neon',

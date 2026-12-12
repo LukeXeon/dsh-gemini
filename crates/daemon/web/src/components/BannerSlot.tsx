@@ -86,7 +86,7 @@ export function BannerSlot({
           <div className="banner-title-row">
             <Power size={14} className="banner-icon err" aria-hidden="true" />
             <div className="banner-title">
-              {pollDisconnected ? '与控制面板后端连接中断' : 'DSH Gemini 后台服务未运行'}
+              {pollDisconnected ? '与控制面板后端连接中断' : 'DeepGemini 后台服务未运行'}
             </div>
           </div>
           <div className="banner-desc">
@@ -130,7 +130,7 @@ export function BannerSlot({
             <div className="banner-title">需要授予「辅助功能」权限</div>
           </div>
           <div className="banner-desc">
-            在 macOS 系统设置中勾选 <b>DSH Gemini</b> 后，即可在后台自动驱动 Gemini。
+            在 macOS 系统设置中勾选 <b>DeepGemini</b> 后，即可在后台自动驱动 Gemini。
           </div>
         </div>
         <div className="banner-actions">
@@ -250,7 +250,7 @@ export function BannerSlot({
             <div className="banner-title">本地工具服务未在监听</div>
           </div>
           <div className="banner-desc">
-            请检查 dsh web 是否已加载 Gemini 插件。
+            请检查 dsh web 是否已加载 DeepGemini 插件。
           </div>
         </div>
       </div>,

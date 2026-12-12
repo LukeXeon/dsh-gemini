@@ -34,7 +34,7 @@ pub fn disable_app_nap() -> bool {
     }
     objc2::rc::autoreleasepool(|_| {
         let info = NSProcessInfo::processInfo();
-        let reason = NSString::from_str("DSH Gemini daemon background MCP & AX bridge");
+        let reason = NSString::from_str("DeepGemini daemon background MCP & AX bridge");
         let token = info.beginActivityWithOptions_reason(
             NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
             &reason,
@@ -56,7 +56,7 @@ pub fn set_active_sessions(count: usize) {
             return;
         }
         let ty = CFString::from_static_str("PreventUserIdleSystemSleep");
-        let name = CFString::from_static_str("DSH Gemini active session");
+        let name = CFString::from_static_str("DeepGemini active session");
         let mut id: IOPMAssertionID = 0;
         let rc = unsafe {
             IOPMAssertionCreateWithName(Some(&ty), kIOPMAssertionLevelOn, Some(&name), &mut id)

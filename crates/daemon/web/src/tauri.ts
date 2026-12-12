@@ -13,7 +13,7 @@ function resolveInvokeEndpoint(): string {
   try {
     return new URL('../api/invoke', window.location.href).toString()
   } catch {
-    return '/dsh-gemini/api/invoke'
+    return '/deepgemini/api/invoke'
   }
 }
 

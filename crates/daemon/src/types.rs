@@ -12,7 +12,14 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn data_dir() -> PathBuf {
-    home_dir().join(".dsh-gemini")
+    let home = home_dir();
+    let current = home.join(".deepgemini");
+    let legacy = home.join(".dsh-gemini");
+    if !current.exists() && legacy.is_dir() {
+        legacy
+    } else {
+        current
+    }
 }
 
 pub fn runtime_cache_path() -> PathBuf {

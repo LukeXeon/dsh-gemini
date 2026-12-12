@@ -414,7 +414,7 @@ export class DaemonClient {
           yield JSON.parse(raw) as DaemonStreamEvent
         } catch (err: unknown) {
           console.warn(
-            `dsh-gemini ignored malformed daemon stream frame: ${err instanceof Error ? err.message : String(err)}`,
+            `deepgemini ignored malformed daemon stream frame: ${err instanceof Error ? err.message : String(err)}`,
           )
         }
       }

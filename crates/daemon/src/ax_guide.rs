@@ -1,7 +1,7 @@
 //! Codex-style floating Accessibility authorization window.
 //!
 //! Opens alongside macOS System Settings -> Privacy & Security -> Accessibility and
-//! presents a native `NSDraggingSource` tile for `DSH Gemini.app` so the user can
+//! presents a native `NSDraggingSource` tile for `DeepGemini.app` so the user can
 //! drag the app icon directly into the Accessibility permission list.
 
 use std::cell::{Cell, RefCell};
@@ -74,11 +74,11 @@ pub fn app_bundle_path() -> PathBuf {
     if bundle_path.ends_with(".app") && p.exists() {
         return p;
     }
-    let sys_app = PathBuf::from("/Applications/DSH Gemini.app");
+    let sys_app = PathBuf::from("/Applications/DeepGemini.app");
     if sys_app.exists() {
         return sys_app;
     }
-    let home_app = crate::types::home_dir().join("Applications/DSH Gemini.app");
+    let home_app = crate::types::home_dir().join("Applications/DeepGemini.app");
     if home_app.exists() {
         return home_app;
     }
@@ -104,7 +104,7 @@ pub fn open_system_settings_accessibility() -> Result<(), String> {
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "DshGeminiDraggableAppView"]
+    #[name = "DeepGeminiDraggableAppView"]
     struct DraggableAppView;
 
     unsafe impl NSObjectProtocol for DraggableAppView {}
@@ -202,7 +202,7 @@ impl DraggableAppView {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "DshGeminiGuideActionTarget"]
+    #[name = "DeepGeminiGuideActionTarget"]
     struct GuideActionTarget;
 
     unsafe impl NSObjectProtocol for GuideActionTarget {}
@@ -287,7 +287,7 @@ fn build_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
     // Subtitle
     let subtitle = NSTextField::wrappingLabelWithString(
         &NSString::from_str(
-            "将下方 DSH Gemini.app 图标直接拖入右侧「系统设置 › 辅助功能」列表中，并开启开关。",
+            "将下方 DeepGemini.app 图标直接拖入右侧「系统设置 › 辅助功能」列表中，并开启开关。",
         ),
         mtm,
     );
@@ -340,9 +340,9 @@ fn build_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
         app_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "DSH Gemini.app".to_string())
+            .unwrap_or_else(|| "DeepGemini.app".to_string())
     } else {
-        "DSH Gemini（建议先运行 build-app.sh）".to_string()
+        "DeepGemini（建议先运行 build-app.sh）".to_string()
     };
     let name_lbl = NSTextField::labelWithString(&NSString::from_str(&app_name), mtm);
     name_lbl.setFrame(NSRect::new(

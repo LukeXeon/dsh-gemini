@@ -4,6 +4,7 @@ import type { AttachmentStoreLike, RequestMessage } from './dsh-types.js'
 import type { DaemonClient, DaemonStreamEvent, SendTurnPayload } from './daemon-client.js'
 import type { McpToolContentBlock } from './mcp-bridge.js'
 import { appendNewInput, convertToolContentToMcpBlocks } from './adapter-prompt.js'
+import { projectTeamReceipt } from './team-receipts.js'
 
 const MAX_ABORTED_SESSIONS = 200
 export const MAX_CONCURRENT_GEMINI_TURNS = 12
@@ -344,7 +345,7 @@ export class ActiveTurnController {
     logger?: { warn(message: string): void; debug?(message: string): void },
   ): McpToolResult {
     const log = logger ?? this.logger
-    const msg = `dsh-gemini rejected stale _dsh_turn="${actualNonce}" (expected "${this.turnNonce}") for session ${this.sessionId} tool ${toolName}`
+    const msg = `deepgemini rejected stale _dsh_turn="${actualNonce}" (expected "${this.turnNonce}") for session ${this.sessionId} tool ${toolName}`
     if (!this.warnedNonceMismatch) {
       this.warnedNonceMismatch = true
       log?.warn(msg)
@@ -422,7 +423,7 @@ export class ActiveTurnController {
         if (sawDone) {
           this.push({ kind: 'sse-end' })
         } else if (!sawError) {
-          this.logger?.warn(`dsh-gemini daemon stream for session ${this.sessionId} ended without done event`)
+          this.logger?.warn(`deepgemini daemon stream for session ${this.sessionId} ended without done event`)
           this.push({
             kind: 'sse-error',
             message: 'Gemini daemon stream ended unexpectedly without done',
@@ -565,7 +566,8 @@ export class ActiveTurnController {
         signal,
       )
       if (pending.aborted) continue
-      resolved.unshift({ pending, result: { content, isError: Boolean(m.isError) } })
+      const result = { content, isError: Boolean(m.isError) }
+      resolved.unshift({ pending, result: projectTeamReceipt(pending.name, result) })
     }
     let delivered = 0
     if (resolved.length > 0) {
@@ -796,7 +798,7 @@ export interface ActiveSessionRegistry {
 }
 
 /**
- * Coordinates live Gemini turns between `GeminiDesktopAdapter` and `McpBridgeServer`
+ * Coordinates live Gemini turns between `DeepGeminiAdapter` and `McpBridgeServer`
  * so MCP tool calls are yielded natively to DSH's multi-step `agent-loop`.
  */
 export class TurnBridgeRegistry implements ActiveSessionRegistry {
@@ -930,7 +932,7 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
       }
       if (!turnNonce && exact.turnNonce) {
         this.logger?.debug?.(
-          `dsh-gemini MCP call ${toolName} for session ${sid} omitted _dsh_turn (active="${exact.turnNonce}")`,
+          `deepgemini MCP call ${toolName} for session ${sid} omitted _dsh_turn (active="${exact.turnNonce}")`,
         )
       }
       if (isToolAllowedForTurn && !isToolAllowedForTurn(sid, toolName)) {
@@ -953,7 +955,7 @@ export class TurnBridgeRegistry implements ActiveSessionRegistry {
       }
       if (!turnNonce && soleTurn.turnNonce) {
         this.logger?.debug?.(
-          `dsh-gemini MCP call ${toolName} for sole active session ${soleSid} omitted _dsh_turn (active="${soleTurn.turnNonce}")`,
+          `deepgemini MCP call ${toolName} for sole active session ${soleSid} omitted _dsh_turn (active="${soleTurn.turnNonce}")`,
         )
       }
       if (isToolAllowedForTurn && !isToolAllowedForTurn(soleSid, toolName)) {

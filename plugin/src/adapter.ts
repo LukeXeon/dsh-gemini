@@ -122,7 +122,7 @@ export interface AdapterExtraOptions extends SessionTitleTrackerOptions {
 /**
  * Structural implementation of DSH's `LlmAdapter` contract (zero runtime @deepseek-ai imports).
  */
-export class GeminiDesktopAdapter {
+export class DeepGeminiAdapter {
   private cachedModels: string[] = []
   private lastKnownModel: string | null = null
   private readonly syncStore: SessionSyncStore
@@ -223,7 +223,7 @@ export class GeminiDesktopAdapter {
   }
 
   providerInfo(provider: string): LlmProviderInfo {
-    return { id: provider, name: 'Gemini Desktop' }
+    return { id: provider, name: 'DeepGemini' }
   }
 
   providerRetryPolicy(_provider: string): LlmRetryPolicyLike {
@@ -277,7 +277,7 @@ export class GeminiDesktopAdapter {
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (options.stop && options.stop.length > 0) {
-      this.logger?.warn('dsh-gemini ignoring unsupported stop sequences (Gemini Desktop has no stop-sequence control)')
+      this.logger?.warn('deepgemini ignoring unsupported stop sequences (DeepGemini has no stop-sequence control)')
     }
 
     if (options.tools && options.tools.length > 0) {
@@ -376,7 +376,7 @@ export class GeminiDesktopAdapter {
           && existing.requestedModel !== options.model
         if (modelChanged) {
           this.logger?.warn(
-            `dsh-gemini model changed mid-turn (${existing.requestedModel} -> ${options.model}); switching Gemini turn`,
+            `deepgemini model changed mid-turn (${existing.requestedModel} -> ${options.model}); switching Gemini turn`,
           )
         }
         const stepInterruptReason = classifyStepInterruptingInput(
@@ -479,7 +479,7 @@ export class GeminiDesktopAdapter {
         if (built.imageRefs.length > MAX_GEMINI_IMAGES_PER_TURN) {
           const offloadImages = built.imageRefs.length - MAX_GEMINI_IMAGES_PER_TURN
           yield finishError(
-            `Gemini Desktop supports at most ${MAX_GEMINI_IMAGES_PER_TURN} images per turn (got ${built.imageRefs.length})`,
+            `DeepGemini supports at most ${MAX_GEMINI_IMAGES_PER_TURN} images per turn (got ${built.imageRefs.length})`,
             'IMAGE_OFFLOAD_REQUIRED',
             { offloadImages },
           )
@@ -643,7 +643,7 @@ export class GeminiDesktopAdapter {
         }
         if (item === 'idle-timeout') {
           finishedReason = 'idle-timeout'
-          errorMessage = `Gemini Desktop stream timed out waiting for response (idle > ${Math.round(this.streamIdleTimeoutMs / 1000)}s)`
+          errorMessage = `DeepGemini stream timed out waiting for response (idle > ${Math.round(this.streamIdleTimeoutMs / 1000)}s)`
           break
         }
         if (item.kind === 'turn-teardown') {
@@ -761,7 +761,7 @@ export class GeminiDesktopAdapter {
           }
           if (turn.checkApprovalTimeout(Boolean(ev.card || ev.waitingInput))) {
             finishedReason = 'error'
-            errorMessage = 'Gemini 工具授权未完成，请在 DSH Gemini 面板修复本地连接'
+            errorMessage = 'Gemini 工具授权未完成，请在 DeepGemini 面板修复本地连接'
             break
           }
           const cardSignal = ev.card && options.signal
@@ -867,7 +867,7 @@ export class GeminiDesktopAdapter {
         isEmptyResponse = true
         completedNormally = false
         finishedReason = 'error'
-        errorMessage = 'Gemini Desktop returned an empty response'
+        errorMessage = 'DeepGemini returned an empty response'
       }
     } finally {
       if (finishedReason !== 'tool-calls') {
@@ -947,7 +947,7 @@ export class GeminiDesktopAdapter {
     for (const chunk of closeOpenBlocks()) yield chunk
 
     if (isEmptyResponse) {
-      yield finishError('Gemini Desktop returned an empty response', 'EMPTY_RESPONSE')
+      yield finishError('DeepGemini returned an empty response', 'EMPTY_RESPONSE')
       return
     }
 

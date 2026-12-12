@@ -4,10 +4,12 @@
 // 2. `@deepseek-ai/dsh-app-boot` `isNativeConfigSchema()` + `createConfigProjector()` (`cordis_inspect` Config)
 //    via the pure-data `Symbol.for('schemastery')` AST graph.
 
+import { defaultConnectorName } from './installation.js'
+
 export interface PluginConfig {
-  /** Optional path to the standalone `DSH Gemini.app` bundle for auto-start fallback. */
+  /** Optional path to the standalone `DeepGemini.app` bundle for auto-start fallback. */
   daemonAppPath?: string
-  /** Whether to automatically launch `DSH Gemini.app` / daemon when DSH starts. */
+  /** Whether to automatically launch `DeepGemini.app` / daemon when DSH starts. */
   autoStartDaemon?: boolean
   /** Provider route key exposed to DSH's model selector. */
   provider?: string
@@ -72,7 +74,7 @@ export function resolvePluginConfig(raw: PluginConfig = {}): ResolvedPluginConfi
     ...(raw.daemonAppPath !== undefined ? { daemonAppPath: raw.daemonAppPath } : {}),
     autoStartDaemon: raw.autoStartDaemon ?? true,
     provider: raw.provider ?? 'gemini-desktop',
-    mcpServerName: raw.mcpServerName ?? 'DshBridge',
+    mcpServerName: raw.mcpServerName ?? defaultConnectorName(),
     autoRegisterMcp: raw.autoRegisterMcp ?? true,
     cleanupChatOnArchive: raw.cleanupChatOnArchive ?? true,
   }
@@ -138,7 +140,7 @@ export function validatePluginConfig(input: unknown): StandardSchemaResult<Resol
 export const Config: NativeSchemaNode & {
   readonly '~standard': {
     readonly version: 1
-    readonly vendor: 'dsh-gemini'
+    readonly vendor: 'deepgemini'
     validate(value: unknown): StandardSchemaResult<ResolvedPluginConfig>
   }
 } = {
@@ -146,7 +148,7 @@ export const Config: NativeSchemaNode & {
     'object',
     {
       description: {
-        en: 'Zero-configuration Gemini Desktop task-mode LLM adapter and native MCP bridge.',
+        en: 'Zero-configuration DeepGemini task-mode LLM adapter and native MCP bridge.',
         zh: '零配置 Gemini 桌面版任务模式模型适配器与原生 MCP 桥接。',
       },
     },
@@ -154,7 +156,7 @@ export const Config: NativeSchemaNode & {
   ),
   '~standard': {
     version: 1,
-    vendor: 'dsh-gemini',
+    vendor: 'deepgemini',
     validate: validatePluginConfig,
   },
 }

@@ -26,7 +26,7 @@ use waterkit_automation::{
 
 /// Stable serial so macOS reuses the same logical display identity across daemon restarts.
 const VIRTUAL_DISPLAY_SERIAL: u32 = 0x4453_4801; // "DSH\x01"
-const VIRTUAL_DISPLAY_NAME: &str = "DSH Gemini Virtual";
+const VIRTUAL_DISPLAY_NAME: &str = "DeepGemini Virtual";
 const VIRTUAL_WIDTH: u32 = 1440;
 const VIRTUAL_HEIGHT: u32 = 900;
 

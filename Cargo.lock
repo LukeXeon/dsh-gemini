@@ -834,6 +834,76 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepgemini-compactor"
+version = "0.3.0"
+dependencies = [
+ "jieba-rs",
+ "petgraph",
+ "regex",
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "deepgemini-daemon"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "deepgemini-xpc",
+ "dirs",
+ "env_logger",
+ "libc",
+ "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-application-services",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-io-kit",
+ "parking_lot 0.13.0",
+ "plist",
+ "regex",
+ "serde",
+ "serde_json",
+ "strsim",
+ "tauri",
+ "tauri-build",
+ "tempfile",
+ "tokio",
+ "waterkit-automation",
+]
+
+[[package]]
+name = "deepgemini-xpc"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "log",
+ "rama-net-apple-xpc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "deepgemini-xpc-napi"
+version = "0.3.0"
+dependencies = [
+ "deepgemini-compactor",
+ "deepgemini-xpc",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "parking_lot 0.13.0",
+ "tokio",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -963,76 +1033,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "dsh-gemini-compactor"
-version = "0.1.0"
-dependencies = [
- "jieba-rs",
- "petgraph",
- "regex",
- "serde",
- "serde_json",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "dsh-gemini-daemon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "dirs",
- "dsh-gemini-xpc",
- "env_logger",
- "libc",
- "log",
- "objc2",
- "objc2-app-kit",
- "objc2-application-services",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-io-kit",
- "parking_lot 0.13.0",
- "plist",
- "regex",
- "serde",
- "serde_json",
- "strsim",
- "tauri",
- "tauri-build",
- "tempfile",
- "tokio",
- "waterkit-automation",
-]
-
-[[package]]
-name = "dsh-gemini-xpc"
-version = "0.1.0"
-dependencies = [
- "libc",
- "log",
- "rama-net-apple-xpc",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "dsh-gemini-xpc-napi"
-version = "0.1.0"
-dependencies = [
- "dsh-gemini-compactor",
- "dsh-gemini-xpc",
- "napi",
- "napi-build",
- "napi-derive",
- "parking_lot 0.13.0",
- "tokio",
 ]
 
 [[package]]

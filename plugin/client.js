@@ -1,22 +1,22 @@
 window.__ModuleLoader__.load({
-  id: '@dsh-gemini/plugin',
+  id: 'deepgemini',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
-    const ANCHOR_NAME = '--dsh-gemini-status'
+    const ANCHOR_NAME = '--deepgemini-status'
 
     const EN_DICT = {
-      'pill.title': 'Gemini quota & status',
-      'pill.offline': 'Gemini offline',
+      'pill.title': 'DeepGemini quota & status',
+      'pill.offline': 'DeepGemini offline',
       'pill.needsLogin': 'Sign in needed',
       'pill.needsAccessibility': 'Permission needed',
       'pill.exhausted': 'Quota exhausted',
-      'pill.ready': 'Gemini',
-      'pill.busy': 'Gemini busy',
+      'pill.ready': 'DeepGemini',
+      'pill.busy': 'DeepGemini busy',
       'pill.quota5h': '5h',
       'pill.quotaWeek': 'Wk',
-      'dialog.heading': 'Gemini',
+      'dialog.heading': 'DeepGemini',
       'dialog.expand': 'Expand full panel',
       'dialog.model': 'Model',
       'dialog.credits': 'Credits',
@@ -27,26 +27,26 @@ window.__ModuleLoader__.load({
       'dialog.noticeAccessibility': 'Accessibility permission is required to connect.',
       'dialog.noticeExhausted': 'Current usage quota has been reached.',
       'dialog.noticeError': 'Gemini desktop encountered an error.',
-      'modal.title': 'DSH Gemini',
+      'modal.title': 'DeepGemini',
       'modal.collapse': 'Collapse to summary',
       'modal.close': 'Close',
       'pool.fiveHour': '5-hour limit',
       'pool.weekly': 'Weekly limit',
-      'quotaToast.heading': 'Gemini Quota Reached',
+      'quotaToast.heading': 'DeepGemini Quota Reached',
       'quotaToast.dismiss': 'Dismiss',
     }
 
     const ZH_DICT = {
-      'pill.title': 'Gemini 额度与状态',
-      'pill.offline': 'Gemini 未连接',
+      'pill.title': 'DeepGemini 额度与状态',
+      'pill.offline': 'DeepGemini 未连接',
       'pill.needsLogin': '需要登录',
       'pill.needsAccessibility': '需要权限',
       'pill.exhausted': '额度已用尽',
-      'pill.ready': 'Gemini',
-      'pill.busy': 'Gemini 处理中',
+      'pill.ready': 'DeepGemini',
+      'pill.busy': 'DeepGemini 处理中',
       'pill.quota5h': '5h',
       'pill.quotaWeek': '周',
-      'dialog.heading': 'Gemini',
+      'dialog.heading': 'DeepGemini',
       'dialog.expand': '展开完整面板',
       'dialog.model': '当前模型',
       'dialog.credits': '剩余点数',
@@ -57,73 +57,73 @@ window.__ModuleLoader__.load({
       'dialog.noticeAccessibility': '需要授予辅助功能权限以继续使用。',
       'dialog.noticeExhausted': '当前额度已用尽。',
       'dialog.noticeError': 'Gemini 桌面端出现异常。',
-      'modal.title': 'DSH Gemini',
+      'modal.title': 'DeepGemini',
       'modal.collapse': '收起回概览',
       'modal.close': '关闭',
       'pool.fiveHour': '5 小时额度',
       'pool.weekly': '每周额度',
-      'quotaToast.heading': 'Gemini 额度已达上限',
+      'quotaToast.heading': 'DeepGemini 额度已达上限',
       'quotaToast.dismiss': '知道了',
     }
 
     const STYLES = [
-      `.dsh-gemini-dock-anchor{position:relative;display:inline-flex;flex:none;min-width:0;anchor-name:${ANCHOR_NAME};}`,
-      '.dsh-gemini-dock-pill{display:inline-flex;align-items:center;gap:6px;box-sizing:border-box;padding:1px 8px;border:none;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);font-weight:400;font-variant-numeric:tabular-nums;line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease;}',
-      '.dsh-gemini-dock-pill[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);}',
-      '@media (hover: hover){.dsh-gemini-dock-pill:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);}}',
-      '.dsh-gemini-dock-pill:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px;}',
-      '.dsh-gemini-dot{width:6px;height:6px;border-radius:50%;corner-shape:round;flex:none;}',
-      '.dsh-gemini-sep{color:var(--dsw-alias-separator-primary);}',
-      `.dsh-gemini-popover{position:fixed;z-index:1100;position-anchor:${ANCHOR_NAME};position-area:none;top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:calc(anchor(top) + 8px);left:anchor(left);right:12px;position-try-fallbacks:--dsh-gemini-window,--dsh-gemini-opposite,--dsh-gemini-wide-opposite,--dsh-gemini-tall,--dsh-gemini-viewport;align-self:end;justify-self:start;width:min(264px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100dvh - 12px - max(12px,var(--dsh-frame-overlay-top,12px)));height:fit-content;min-height:0;margin:0;overflow-x:hidden;overflow-y:auto;box-sizing:border-box;padding:12px;border:0;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2);}`,
-      '@position-try --dsh-gemini-window{position-area:none;top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:calc(anchor(top) + 8px);left:12px;right:12px;margin:0;align-self:safe end;justify-self:safe end;}',
-      '@position-try --dsh-gemini-opposite{top:calc(anchor(bottom) + 8px);bottom:12px;align-self:start;}',
-      '@position-try --dsh-gemini-wide-opposite{top:calc(anchor(bottom) + 8px);bottom:12px;left:12px;right:12px;align-self:start;justify-self:safe end;}',
-      '@position-try --dsh-gemini-tall{position-area:none;top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:12px;left:anchor(left);right:12px;margin:0;align-self:safe start;justify-self:start;}',
-      '@position-try --dsh-gemini-viewport{position-area:none;inset:max(12px,var(--dsh-frame-overlay-top,12px)) 12px 12px;margin:0;align-self:safe start;justify-self:safe end;}',
-      '.dsh-gemini-popover[data-fallback="true"]{position-anchor:auto;top:auto;right:auto;}',
-      '.dsh-gemini-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
-      '.dsh-gemini-pop-head-left{display:inline-flex;align-items:center;gap:6px;min-width:0;}',
-      '.dsh-gemini-pop-title{font-weight:500;color:var(--dsw-alias-label-primary);}',
-      '.dsh-gemini-pop-tier{font-size:11px;line-height:16px;font-weight:500;padding:1px 6px;border-radius:var(--dsw-radius-xs,4px);background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);}',
-      '.dsh-gemini-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:none;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;flex:none;transition:background-color .12s ease,color .12s ease;}',
-      '@media (hover: hover){.dsh-gemini-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);}}',
-      '.dsh-gemini-icon-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px;}',
-      '.dsh-gemini-modal-layer{position:fixed;inset:0;z-index:1150;}',
-      '.dsh-gemini-modal-layer[data-phase="collapsing"],.dsh-gemini-modal-layer[data-phase="closing"]{pointer-events:none;}',
-      '.dsh-gemini-modal-backdrop{position:fixed;inset:0;background:rgba(15,17,21,0.34);backdrop-filter:blur(4px);opacity:0;transition:opacity 240ms cubic-bezier(0.22,1,0.36,1);}',
-      '.dsh-gemini-modal-backdrop[data-phase="open"]{opacity:1;}',
-      '.dsh-gemini-modal-window{position:fixed;z-index:1;overflow:hidden;box-sizing:border-box;border-radius:var(--dsw-radius-xl,20px);background:var(--dsw-alias-bg-base,#fff);border:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,0.12));box-shadow:var(--dsw-elevation-prominent,0 20px 60px rgba(0,0,0,0.22));color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;will-change:left,top,width,height,border-radius;transition:left 260ms cubic-bezier(0.22,1,0.36,1),top 260ms cubic-bezier(0.22,1,0.36,1),width 260ms cubic-bezier(0.22,1,0.36,1),height 260ms cubic-bezier(0.22,1,0.36,1),border-radius 260ms cubic-bezier(0.22,1,0.36,1),background-color 220ms ease;}',
-      '.dsh-gemini-modal-window[data-phase="entering"]{transition:none;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);}',
-      '.dsh-gemini-modal-window[data-phase="collapsing"]{border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);}',
-      '.dsh-gemini-modal-window[data-phase="closing"]{transition:transform 180ms cubic-bezier(0.4,0,1,1),opacity 160ms ease;transform:scale(0.96);opacity:0;}',
-      '.dsh-gemini-modal-content{position:absolute;inset:0;display:flex;flex-direction:column;opacity:0;transition:opacity 150ms ease 60ms;}',
-      '.dsh-gemini-modal-window[data-phase="open"] .dsh-gemini-modal-content{opacity:1;}',
-      '.dsh-gemini-modal-window[data-phase="collapsing"] .dsh-gemini-modal-content{opacity:0;transition:opacity 95ms ease;}',
-      '.dsh-gemini-morph-summary{position:absolute;top:0;left:0;width:min(264px,calc(100vw - 24px));padding:12px;box-sizing:border-box;overflow:hidden;pointer-events:none;opacity:0;transition:opacity 90ms ease;}',
-      '.dsh-gemini-modal-window[data-phase="entering"] .dsh-gemini-morph-summary{opacity:1;transition:none;}',
-      '.dsh-gemini-modal-window[data-phase="collapsing"] .dsh-gemini-morph-summary{opacity:1;transition:opacity 145ms ease 85ms;}',
-      '.dsh-gemini-modal-bar{height:38px;flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 10px 0 14px;background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-layer-1));border-bottom:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,0.1));}',
-      '.dsh-gemini-modal-bar-left{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:12px;font-weight:500;color:var(--dsw-alias-label-primary);}',
-      '.dsh-gemini-modal-bar-actions{display:inline-flex;align-items:center;gap:4px;flex:none;}',
-      '.dsh-gemini-modal-body{position:relative;flex:1;min-height:0;background:var(--dsw-alias-bg-base,#fff);}',
-      '.dsh-gemini-modal-iframe{width:100%;height:100%;border:0;display:block;background:transparent;opacity:0;transition:opacity 160ms ease;}',
-      '.dsh-gemini-modal-iframe[data-loaded="true"]{opacity:1;}',
-      '.dsh-gemini-notice{margin-top:8px;padding:6px 8px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;}',
-      '.dsh-gemini-notice[data-tone="error"]{background:var(--dsw-alias-interactive-bg-hover-danger);color:var(--dsw-alias-state-error-primary);}',
-      '.dsh-gemini-section{margin-top:8px;padding-top:8px;border-top:0.5px solid var(--dsw-alias-border-l2);display:flex;flex-direction:column;gap:10px;}',
-      '.dsh-gemini-pool{display:flex;flex-direction:column;gap:4px;}',
-      '.dsh-gemini-pool-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-variant-numeric:tabular-nums;}',
-      '.dsh-gemini-pool-name{color:var(--dsw-alias-label-secondary);}',
-      '.dsh-gemini-pool-val{font-weight:500;color:var(--dsw-alias-label-primary);}',
-      '.dsh-gemini-bar-track{height:4px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-interactive-bg-hover);overflow:hidden;}',
-      '.dsh-gemini-bar-fill{height:100%;border-radius:999px;corner-shape:round;}',
-      '.dsh-gemini-pool-sub{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);}',
-      '.dsh-gemini-meta{margin:8px 0 0;padding:8px 0 0;border-top:0.5px solid var(--dsw-alias-border-l2);display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;}',
-      '.dsh-gemini-meta dt{color:var(--dsw-alias-label-tertiary);font-weight:400;}',
-      '.dsh-gemini-meta dd{margin:0;text-align:right;color:var(--dsw-alias-label-primary);font-weight:500;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-      '.dsh-gemini-quota-overlay{position:fixed;z-index:1200;top:max(16px,var(--dsh-frame-overlay-top,16px));right:16px;width:min(320px,calc(100vw - 32px));box-sizing:border-box;padding:14px 16px;border:0;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;}',
-      '.dsh-gemini-quota-close{border:none;border-radius:var(--dsw-radius-sm,8px);padding:2px 8px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:11px;line-height:18px;cursor:pointer;}',
-      '@media (hover: hover){.dsh-gemini-quota-close:hover{background:var(--dsw-alias-interactive-bg-active);}}',
+      `.deepgemini-dock-anchor{position:relative;display:inline-flex;flex:none;min-width:0;anchor-name:${ANCHOR_NAME};}`,
+      '.deepgemini-dock-pill{display:inline-flex;align-items:center;gap:6px;box-sizing:border-box;padding:1px 8px;border:none;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);font-weight:400;font-variant-numeric:tabular-nums;line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease;}',
+      '.deepgemini-dock-pill[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);}',
+      '@media (hover: hover){.deepgemini-dock-pill:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);}}',
+      '.deepgemini-dock-pill:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px;}',
+      '.deepgemini-dot{width:6px;height:6px;border-radius:50%;corner-shape:round;flex:none;}',
+      '.deepgemini-sep{color:var(--dsw-alias-separator-primary);}',
+      `.deepgemini-popover{position:fixed;z-index:1100;position-anchor:${ANCHOR_NAME};position-area:none;top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:calc(anchor(top) + 8px);left:anchor(left);right:12px;position-try-fallbacks:--deepgemini-window,--deepgemini-opposite,--deepgemini-wide-opposite,--deepgemini-tall,--deepgemini-viewport;align-self:end;justify-self:start;width:min(264px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100dvh - 12px - max(12px,var(--dsh-frame-overlay-top,12px)));height:fit-content;min-height:0;margin:0;overflow-x:hidden;overflow-y:auto;box-sizing:border-box;padding:12px;border:0;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2);}`,
+      '@position-try --deepgemini-window{position-area:none;top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:calc(anchor(top) + 8px);left:12px;right:12px;margin:0;align-self:safe end;justify-self:safe end;}',
+      '@position-try --deepgemini-opposite{top:calc(anchor(bottom) + 8px);bottom:12px;align-self:start;}',
+      '@position-try --deepgemini-wide-opposite{top:calc(anchor(bottom) + 8px);bottom:12px;left:12px;right:12px;align-self:start;justify-self:safe end;}',
+      '@position-try --deepgemini-tall{position-area:none;top:max(12px,var(--dsh-frame-overlay-top,12px));bottom:12px;left:anchor(left);right:12px;margin:0;align-self:safe start;justify-self:start;}',
+      '@position-try --deepgemini-viewport{position-area:none;inset:max(12px,var(--dsh-frame-overlay-top,12px)) 12px 12px;margin:0;align-self:safe start;justify-self:safe end;}',
+      '.deepgemini-popover[data-fallback="true"]{position-anchor:auto;top:auto;right:auto;}',
+      '.deepgemini-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
+      '.deepgemini-pop-head-left{display:inline-flex;align-items:center;gap:6px;min-width:0;}',
+      '.deepgemini-pop-title{font-weight:500;color:var(--dsw-alias-label-primary);}',
+      '.deepgemini-pop-tier{font-size:11px;line-height:16px;font-weight:500;padding:1px 6px;border-radius:var(--dsw-radius-xs,4px);background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);}',
+      '.deepgemini-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:none;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;flex:none;transition:background-color .12s ease,color .12s ease;}',
+      '@media (hover: hover){.deepgemini-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);}}',
+      '.deepgemini-icon-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px;}',
+      '.deepgemini-modal-layer{position:fixed;inset:0;z-index:1150;}',
+      '.deepgemini-modal-layer[data-phase="collapsing"],.deepgemini-modal-layer[data-phase="closing"]{pointer-events:none;}',
+      '.deepgemini-modal-backdrop{position:fixed;inset:0;background:rgba(15,17,21,0.34);backdrop-filter:blur(4px);opacity:0;transition:opacity 240ms cubic-bezier(0.22,1,0.36,1);}',
+      '.deepgemini-modal-backdrop[data-phase="open"]{opacity:1;}',
+      '.deepgemini-modal-window{position:fixed;z-index:1;overflow:hidden;box-sizing:border-box;border-radius:var(--dsw-radius-xl,20px);background:var(--dsw-alias-bg-base,#fff);border:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,0.12));box-shadow:var(--dsw-elevation-prominent,0 20px 60px rgba(0,0,0,0.22));color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px;will-change:left,top,width,height,border-radius;transition:left 260ms cubic-bezier(0.22,1,0.36,1),top 260ms cubic-bezier(0.22,1,0.36,1),width 260ms cubic-bezier(0.22,1,0.36,1),height 260ms cubic-bezier(0.22,1,0.36,1),border-radius 260ms cubic-bezier(0.22,1,0.36,1),background-color 220ms ease;}',
+      '.deepgemini-modal-window[data-phase="entering"]{transition:none;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);}',
+      '.deepgemini-modal-window[data-phase="collapsing"]{border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);}',
+      '.deepgemini-modal-window[data-phase="closing"]{transition:transform 180ms cubic-bezier(0.4,0,1,1),opacity 160ms ease;transform:scale(0.96);opacity:0;}',
+      '.deepgemini-modal-content{position:absolute;inset:0;display:flex;flex-direction:column;opacity:0;transition:opacity 150ms ease 60ms;}',
+      '.deepgemini-modal-window[data-phase="open"] .deepgemini-modal-content{opacity:1;}',
+      '.deepgemini-modal-window[data-phase="collapsing"] .deepgemini-modal-content{opacity:0;transition:opacity 95ms ease;}',
+      '.deepgemini-morph-summary{position:absolute;top:0;left:0;width:min(264px,calc(100vw - 24px));padding:12px;box-sizing:border-box;overflow:hidden;pointer-events:none;opacity:0;transition:opacity 90ms ease;}',
+      '.deepgemini-modal-window[data-phase="entering"] .deepgemini-morph-summary{opacity:1;transition:none;}',
+      '.deepgemini-modal-window[data-phase="collapsing"] .deepgemini-morph-summary{opacity:1;transition:opacity 145ms ease 85ms;}',
+      '.deepgemini-modal-bar{height:38px;flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 10px 0 14px;background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-layer-1));border-bottom:0.5px solid var(--dsw-alias-border-l2,rgba(0,0,0,0.1));}',
+      '.deepgemini-modal-bar-left{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:12px;font-weight:500;color:var(--dsw-alias-label-primary);}',
+      '.deepgemini-modal-bar-actions{display:inline-flex;align-items:center;gap:4px;flex:none;}',
+      '.deepgemini-modal-body{position:relative;flex:1;min-height:0;background:var(--dsw-alias-bg-base,#fff);}',
+      '.deepgemini-modal-iframe{width:100%;height:100%;border:0;display:block;background:transparent;opacity:0;transition:opacity 160ms ease;}',
+      '.deepgemini-modal-iframe[data-loaded="true"]{opacity:1;}',
+      '.deepgemini-notice{margin-top:8px;padding:6px 8px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;}',
+      '.deepgemini-notice[data-tone="error"]{background:var(--dsw-alias-interactive-bg-hover-danger);color:var(--dsw-alias-state-error-primary);}',
+      '.deepgemini-section{margin-top:8px;padding-top:8px;border-top:0.5px solid var(--dsw-alias-border-l2);display:flex;flex-direction:column;gap:10px;}',
+      '.deepgemini-pool{display:flex;flex-direction:column;gap:4px;}',
+      '.deepgemini-pool-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-variant-numeric:tabular-nums;}',
+      '.deepgemini-pool-name{color:var(--dsw-alias-label-secondary);}',
+      '.deepgemini-pool-val{font-weight:500;color:var(--dsw-alias-label-primary);}',
+      '.deepgemini-bar-track{height:4px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-interactive-bg-hover);overflow:hidden;}',
+      '.deepgemini-bar-fill{height:100%;border-radius:999px;corner-shape:round;}',
+      '.deepgemini-pool-sub{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);}',
+      '.deepgemini-meta{margin:8px 0 0;padding:8px 0 0;border-top:0.5px solid var(--dsw-alias-border-l2);display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;}',
+      '.deepgemini-meta dt{color:var(--dsw-alias-label-tertiary);font-weight:400;}',
+      '.deepgemini-meta dd{margin:0;text-align:right;color:var(--dsw-alias-label-primary);font-weight:500;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.deepgemini-quota-overlay{position:fixed;z-index:1200;top:max(16px,var(--dsh-frame-overlay-top,16px));right:16px;width:min(320px,calc(100vw - 32px));box-sizing:border-box;padding:14px 16px;border:0;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;}',
+      '.deepgemini-quota-close{border:none;border-radius:var(--dsw-radius-sm,8px);padding:2px 8px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:11px;line-height:18px;cursor:pointer;}',
+      '@media (hover: hover){.deepgemini-quota-close:hover{background:var(--dsw-alias-interactive-bg-active);}}',
     ].join('\n')
 
     function resolveEndpoint(relPath) {
@@ -249,7 +249,7 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Shared live status store backed by `/dsh-gemini/status` (SSE via `Accept: text/event-stream`
+     * Shared live status store backed by `/deepgemini/status` (SSE via `Accept: text/event-stream`
      * with automatic 10s JSON fallback polling). Starts lazily on first active React subscriber
      * and tears down cleanly when subscribers unmount or the plugin disposes.
      */
@@ -280,7 +280,7 @@ window.__ModuleLoader__.load({
         const reqSeq = ++fetchSeq
         const startVersion = snapshotVersion
         try {
-          const res = await fetch(resolveEndpoint('dsh-gemini/status'), {
+          const res = await fetch(resolveEndpoint('deepgemini/status'), {
             credentials: 'same-origin',
             cache: 'no-store',
           })
@@ -313,7 +313,7 @@ window.__ModuleLoader__.load({
         if (disposed || eventSource || typeof EventSource === 'undefined') return
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
         try {
-          const es = new EventSource(resolveEndpoint('dsh-gemini/status'), { withCredentials: true })
+          const es = new EventSource(resolveEndpoint('deepgemini/status'), { withCredentials: true })
           eventSource = es
           es.onopen = () => {
             sseConnected = true
@@ -418,14 +418,14 @@ window.__ModuleLoader__.load({
 
         if (localeSvc && typeof localeSvc.register === 'function' && typeof localeSvc.bind === 'function') {
           ctx.effect(() => {
-            const offEn = localeSvc.register('dsh-gemini', 'en', EN_DICT)
-            const offZh = localeSvc.register('dsh-gemini', 'zh', ZH_DICT)
+            const offEn = localeSvc.register('deepgemini', 'en', EN_DICT)
+            const offZh = localeSvc.register('deepgemini', 'zh', ZH_DICT)
             return () => {
               if (typeof offZh === 'function') offZh()
               if (typeof offEn === 'function') offEn()
             }
           })
-          const bound = localeSvc.bind('dsh-gemini')
+          const bound = localeSvc.bind('deepgemini')
           translate = (key, vars) => formatTemplate(bound(key, vars), vars)
         }
 
@@ -440,28 +440,28 @@ window.__ModuleLoader__.load({
 
         function renderQuotaPools(pools) {
           if (!Array.isArray(pools) || pools.length === 0) {
-            return h('div', { className: 'dsh-gemini-pool-sub' }, translate('dialog.quotaEmpty'))
+            return h('div', { className: 'deepgemini-pool-sub' }, translate('dialog.quotaEmpty'))
           }
           return pools.map((pool, idx) => {
             const rem = typeof pool.percentRemaining === 'number' ? pool.percentRemaining : 0
             return h(
               'div',
-              { key: `${pool.kind || idx}`, className: 'dsh-gemini-pool' },
+              { key: `${pool.kind || idx}`, className: 'deepgemini-pool' },
               h(
                 'div',
-                { className: 'dsh-gemini-pool-head' },
-                h('span', { className: 'dsh-gemini-pool-name' }, poolLabel(pool, translate)),
-                h('span', { className: 'dsh-gemini-pool-val' }, `${rem}%`),
+                { className: 'deepgemini-pool-head' },
+                h('span', { className: 'deepgemini-pool-name' }, poolLabel(pool, translate)),
+                h('span', { className: 'deepgemini-pool-val' }, `${rem}%`),
               ),
               h(
                 'div',
-                { className: 'dsh-gemini-bar-track' },
+                { className: 'deepgemini-bar-track' },
                 h('div', {
-                  className: 'dsh-gemini-bar-fill',
+                  className: 'deepgemini-bar-fill',
                   style: { width: `${Math.max(0, Math.min(100, rem))}%`, background: barColor(rem) },
                 }),
               ),
-              pool.resetText ? h('div', { className: 'dsh-gemini-pool-sub' }, pool.resetText) : null,
+              pool.resetText ? h('div', { className: 'deepgemini-pool-sub' }, pool.resetText) : null,
             )
           })
         }
@@ -537,7 +537,7 @@ window.__ModuleLoader__.load({
             const win = iframeRef.current && iframeRef.current.contentWindow
             if (!win || typeof window === 'undefined' || !window.location) return
             try {
-              win.postMessage({ type: 'dsh-gemini:theme', theme: themeName }, window.location.origin)
+              win.postMessage({ type: 'deepgemini:theme', theme: themeName }, window.location.origin)
             } catch {}
           }
 
@@ -562,7 +562,7 @@ window.__ModuleLoader__.load({
             originRectRef.current = originRect
             setMorphRect(originRect)
             setIframeLoaded(false)
-            setIframeSrc(resolveEndpoint(`dsh-gemini/ui/?embed=1&theme=${encodeURIComponent(resolvedTheme)}`))
+            setIframeSrc(resolveEndpoint(`deepgemini/ui/?embed=1&theme=${encodeURIComponent(resolvedTheme)}`))
             setModalPhase('entering')
             setViewMode('expanded')
             if (typeof requestAnimationFrame === 'function') {
@@ -635,7 +635,7 @@ window.__ModuleLoader__.load({
             }
             const onMessage = (ev) => {
               if (typeof window === 'undefined' || ev.origin !== window.location.origin) return
-              if (ev.data && ev.data.type === 'dsh-gemini:close') {
+              if (ev.data && ev.data.type === 'deepgemini:close') {
                 finishModal('closed')
               }
             }
@@ -736,34 +736,34 @@ window.__ModuleLoader__.load({
           }
 
           const pillChildren = [
-            h('span', { key: 'dot', className: 'dsh-gemini-dot', style: { background: stateDotColor(status) } }),
+            h('span', { key: 'dot', className: 'deepgemini-dot', style: { background: stateDotColor(status) } }),
           ]
           summaryParts.forEach((part, idx) => {
             if (idx > 0) {
-              pillChildren.push(h('span', { key: `sep-${idx}`, className: 'dsh-gemini-sep', 'aria-hidden': 'true' }, '·'))
+              pillChildren.push(h('span', { key: `sep-${idx}`, className: 'deepgemini-sep', 'aria-hidden': 'true' }, '·'))
             }
             pillChildren.push(h('span', { key: `part-${idx}` }, part))
           })
 
           const renderPopoverContent = (interactive) => [
-            h('div', { key: 'head', className: 'dsh-gemini-pop-head' },
-              h('div', { className: 'dsh-gemini-pop-head-left' },
-                h('span', { className: 'dsh-gemini-pop-title' }, translate('dialog.heading')),
-                status.accountTier ? h('span', { className: 'dsh-gemini-pop-tier' }, status.accountTier) : null,
+            h('div', { key: 'head', className: 'deepgemini-pop-head' },
+              h('div', { className: 'deepgemini-pop-head-left' },
+                h('span', { className: 'deepgemini-pop-title' }, translate('dialog.heading')),
+                status.accountTier ? h('span', { className: 'deepgemini-pop-tier' }, status.accountTier) : null,
               ),
               h('button', {
                 type: 'button',
-                className: 'dsh-gemini-icon-btn',
-                'data-dsh-gemini-expand': interactive ? 'true' : undefined,
+                className: 'deepgemini-icon-btn',
+                'data-deepgemini-expand': interactive ? 'true' : undefined,
                 tabIndex: interactive ? undefined : -1,
                 title: translate('dialog.expand'),
                 'aria-label': translate('dialog.expand'),
                 onClick: interactive ? startExpand : undefined,
               }, renderSvgIcon('expand')),
             ),
-            notice ? h('div', { key: 'notice', className: 'dsh-gemini-notice', 'data-tone': notice.tone }, notice.text) : null,
-            h('div', { key: 'sec', className: 'dsh-gemini-section' }, renderQuotaPools(pools)),
-            hasMeta ? h('dl', { key: 'meta', className: 'dsh-gemini-meta' },
+            notice ? h('div', { key: 'notice', className: 'deepgemini-notice', 'data-tone': notice.tone }, notice.text) : null,
+            h('div', { key: 'sec', className: 'deepgemini-section' }, renderQuotaPools(pools)),
+            hasMeta ? h('dl', { key: 'meta', className: 'deepgemini-meta' },
               status.currentModel ? h('dt', { key: 'model-dt' }, translate('dialog.model')) : null,
               status.currentModel ? h('dd', { key: 'model-dd', title: status.currentModel }, status.currentModel) : null,
               hasTodayTokens ? h('dt', { key: 'today-dt' }, translate('dialog.todayUsage')) : null,
@@ -779,7 +779,7 @@ window.__ModuleLoader__.load({
               ref: popRef,
               role: 'dialog',
               'aria-label': translate('dialog.heading'),
-              className: 'dsh-gemini-popover',
+              className: 'deepgemini-popover',
               'data-fallback': useFallback ? 'true' : undefined,
               style: useFallback ? { left: `${fallbackCoords.left}px`, bottom: `${fallbackCoords.bottom}px` } : undefined,
             },
@@ -795,12 +795,12 @@ window.__ModuleLoader__.load({
           }
 
           const modalNode = expanded ? h('div', {
-            className: 'dsh-gemini-modal-layer',
-            'data-dsh-gemini-modal': 'true',
+            className: 'deepgemini-modal-layer',
+            'data-deepgemini-modal': 'true',
             'data-phase': modalPhase,
           },
             h('div', {
-              className: 'dsh-gemini-modal-backdrop',
+              className: 'deepgemini-modal-backdrop',
               'data-phase': modalPhase,
               onMouseDown: (ev) => {
                 if (ev.target === ev.currentTarget) finishModal('closed')
@@ -810,43 +810,43 @@ window.__ModuleLoader__.load({
               role: 'dialog',
               'aria-modal': 'true',
               'aria-label': translate('modal.title'),
-              className: 'dsh-gemini-modal-window',
+              className: 'deepgemini-modal-window',
               'data-phase': modalPhase,
               style: modalWindowStyle,
             },
-              h('div', { className: 'dsh-gemini-morph-summary', 'aria-hidden': 'true' }, ...renderPopoverContent(false)),
-              h('div', { className: 'dsh-gemini-modal-content' },
-                h('div', { className: 'dsh-gemini-modal-bar' },
-                  h('div', { className: 'dsh-gemini-modal-bar-left' },
-                    h('span', { className: 'dsh-gemini-dot', style: { background: stateDotColor(status) } }),
+              h('div', { className: 'deepgemini-morph-summary', 'aria-hidden': 'true' }, ...renderPopoverContent(false)),
+              h('div', { className: 'deepgemini-modal-content' },
+                h('div', { className: 'deepgemini-modal-bar' },
+                  h('div', { className: 'deepgemini-modal-bar-left' },
+                    h('span', { className: 'deepgemini-dot', style: { background: stateDotColor(status) } }),
                     h('span', null, translate('modal.title')),
-                    status.accountTier ? h('span', { className: 'dsh-gemini-pop-tier' }, status.accountTier) : null,
+                    status.accountTier ? h('span', { className: 'deepgemini-pop-tier' }, status.accountTier) : null,
                   ),
-                  h('div', { className: 'dsh-gemini-modal-bar-actions' },
+                  h('div', { className: 'deepgemini-modal-bar-actions' },
                     h('button', {
                       type: 'button',
-                      className: 'dsh-gemini-icon-btn',
-                      'data-dsh-gemini-collapse': 'true',
+                      className: 'deepgemini-icon-btn',
+                      'data-deepgemini-collapse': 'true',
                       title: translate('modal.collapse'),
                       'aria-label': translate('modal.collapse'),
                       onClick: () => finishModal('popover'),
                     }, renderSvgIcon('collapse')),
                     h('button', {
                       type: 'button',
-                      className: 'dsh-gemini-icon-btn',
-                      'data-dsh-gemini-close': 'true',
+                      className: 'deepgemini-icon-btn',
+                      'data-deepgemini-close': 'true',
                       title: translate('modal.close'),
                       'aria-label': translate('modal.close'),
                       onClick: () => finishModal('closed'),
                     }, renderSvgIcon('close')),
                   ),
                 ),
-                h('div', { className: 'dsh-gemini-modal-body' },
+                h('div', { className: 'deepgemini-modal-body' },
                   h('iframe', {
                     ref: iframeRef,
                     src: iframeSrc,
                     title: translate('modal.title'),
-                    className: 'dsh-gemini-modal-iframe',
+                    className: 'deepgemini-modal-iframe',
                     'data-loaded': iframeLoaded ? 'true' : 'false',
                     onLoad: () => {
                       setIframeLoaded(true)
@@ -862,14 +862,14 @@ window.__ModuleLoader__.load({
 
           return h(
             'span',
-            { className: 'dsh-gemini-dock-anchor', 'data-composer-stat': 'dsh-gemini-status' },
+            { className: 'deepgemini-dock-anchor', 'data-composer-stat': 'deepgemini-status' },
             h('style', null, STYLES),
             h(
               'button',
               {
                 ref: btnRef,
                 type: 'button',
-                className: 'dsh-gemini-dock-pill',
+                className: 'deepgemini-dock-pill',
                 'aria-haspopup': 'dialog',
                 'aria-expanded': open || expanded,
                 title: translate('pill.title'),
@@ -912,35 +912,35 @@ window.__ModuleLoader__.load({
             'div',
             {
               role: 'alert',
-              className: 'dsh-gemini-quota-overlay',
-              'data-dsh-gemini-quota-notice': 'true',
+              className: 'deepgemini-quota-overlay',
+              'data-deepgemini-quota-notice': 'true',
             },
             h('style', null, STYLES),
             h(
               'div',
-              { className: 'dsh-gemini-pop-head' },
-              h('span', { className: 'dsh-gemini-pop-title' }, translate('quotaToast.heading')),
+              { className: 'deepgemini-pop-head' },
+              h('span', { className: 'deepgemini-pop-title' }, translate('quotaToast.heading')),
               h(
                 'div',
                 { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
                 status && status.accountTier
-                  ? h('span', { className: 'dsh-gemini-pop-tier' }, status.accountTier)
+                  ? h('span', { className: 'deepgemini-pop-tier' }, status.accountTier)
                   : null,
                 h(
                   'button',
-                  { type: 'button', className: 'dsh-gemini-quota-close', onClick: dismiss },
+                  { type: 'button', className: 'deepgemini-quota-close', onClick: dismiss },
                   translate('quotaToast.dismiss'),
                 ),
               ),
             ),
-            h('div', { className: 'dsh-gemini-notice', 'data-tone': 'error' }, detailText),
+            h('div', { className: 'deepgemini-notice', 'data-tone': 'error' }, detailText),
             pools.length > 0
-              ? h('div', { className: 'dsh-gemini-section' }, renderQuotaPools(pools))
+              ? h('div', { className: 'deepgemini-section' }, renderQuotaPools(pools))
               : null,
             status && status.creditsText
               ? h(
                   'dl',
-                  { className: 'dsh-gemini-meta' },
+                  { className: 'deepgemini-meta' },
                   h('dt', null, translate('dialog.credits')),
                   h('dd', { title: status.creditsText }, status.creditsText),
                 )
@@ -950,7 +950,7 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('conversation.composer.dock', () =>
           ctx.slots.register(
-            { name: 'conversation.composer.dock', id: 'dsh-gemini-status', order: 10 },
+            { name: 'conversation.composer.dock', id: 'deepgemini-status', order: 10 },
             GeminiComposerPill,
           ),
         )
@@ -959,7 +959,7 @@ window.__ModuleLoader__.load({
           ctx.slots.register(
             {
               name: 'shell.quota-notice',
-              id: 'dsh-gemini-quota-notice',
+              id: 'deepgemini-quota-notice',
               order: 20,
               select(owner) {
                 return statusStore.isGeminiQuotaClaimable(owner) ? owner : null

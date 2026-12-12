@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../dist/index.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
+import { DeepGeminiAdapter, TurnBridgeRegistry } from '../dist/adapter.js'
 import {
   appendNewInput,
   classifyMidTurnInterruptingUserMessage,
@@ -22,7 +22,7 @@ import { createMcpCaptureXpcTransport } from './helpers.mjs'
 
 function createMockDaemon(overrides = {}) {
   return {
-    xpcServiceName: 'io.dsh.gemini-daemon.xpc.test',
+    xpcServiceName: 'io.deepgemini.daemon.xpc.test',
     listModels: async () => ({ models: ['Carbon'], currentModel: 'Carbon' }),
     listChats: async () => [],
     stopTurn: async () => ({ stopped: true, submitted: false }),
@@ -36,7 +36,7 @@ function createMockDaemon(overrides = {}) {
 
 test('P0-1: providerRetryPolicy returns a complete DSH ResolvedNormalRetryPolicy', () => {
   const daemon = createMockDaemon()
-  const adapter = new GeminiDesktopAdapter(daemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
   const policy = adapter.providerRetryPolicy('gemini-desktop')
 
   assert.equal(policy.mode, 'normal')
@@ -74,7 +74,7 @@ test('P0-2 & P1-2: unknown purpose runs in an ephemeral isolated chat and auto-d
     },
   })
 
-  const adapter = new GeminiDesktopAdapter(
+  const adapter = new DeepGeminiAdapter(
     daemon,
     new TurnBridgeRegistry(),
     () => undefined,
@@ -263,13 +263,13 @@ test('P0-3: MCP tools/list projects only active turn options.tools while a turn 
 })
 
 test('P0-4: model catalog persists to disk and hydrates immediately on cold start when daemon is offline', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-gemini-models-'))
+  const dir = mkdtempSync(join(tmpdir(), 'deepgemini-models-'))
   const catalogPath = join(dir, 'models.json')
   try {
     const onlineDaemon = createMockDaemon({
       listModels: async () => ({ models: ['Gemini 3 Pro', 'Gemini 3 Flash'], currentModel: 'Gemini 3 Pro' }),
     })
-    const adapter1 = new GeminiDesktopAdapter(
+    const adapter1 = new DeepGeminiAdapter(
       onlineDaemon,
       new TurnBridgeRegistry(),
       () => undefined,
@@ -285,7 +285,7 @@ test('P0-4: model catalog persists to disk and hydrates immediately on cold star
     const offlineDaemon = createMockDaemon({
       listModels: async () => { throw new Error('daemon offline') },
     })
-    const adapter2 = new GeminiDesktopAdapter(
+    const adapter2 = new DeepGeminiAdapter(
       offlineDaemon,
       new TurnBridgeRegistry(),
       () => undefined,
@@ -300,7 +300,7 @@ test('P0-4: model catalog persists to disk and hydrates immediately on cold star
 
     // Corrupted JSON degrades safely to ['default']
     writeFileSync(catalogPath, '{not-json')
-    const adapter3 = new GeminiDesktopAdapter(
+    const adapter3 = new DeepGeminiAdapter(
       offlineDaemon,
       new TurnBridgeRegistry(),
       () => undefined,
@@ -347,7 +347,7 @@ test('P0-5: mid-turn model switch disposes parked turn and dispatches next step 
   })
 
   const warnings = []
-  const adapter = new GeminiDesktopAdapter(
+  const adapter = new DeepGeminiAdapter(
     daemon,
     registry,
     () => undefined,
@@ -392,7 +392,7 @@ test('P0-5: mid-turn model switch disposes parked turn and dispatches next step 
 
 test('P1-1: imageRequestPricing computes 768px tile tokens consistently with tokenizer and handles offloaded images', () => {
   const daemon = createMockDaemon()
-  const adapter = new GeminiDesktopAdapter(daemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
+  const adapter = new DeepGeminiAdapter(daemon, new TurnBridgeRegistry(), () => undefined, 'dsh')
   const pricing = adapter.imageRequestPricing('gemini-desktop', 'Carbon')
   assert.ok(pricing)
 
@@ -429,8 +429,8 @@ test('P1-4: syncNativeTitleToSession deduplicates repeated calls and does not ov
     },
   }
 
-  await syncNativeTitleToSession(session, titleService, 'Clean Native Title', 'dsh-gemini', 'gemini-desktop', 'Carbon', () => false)
-  await syncNativeTitleToSession(session, titleService, 'Clean Native Title', 'dsh-gemini', 'gemini-desktop', 'Carbon', () => false)
+  await syncNativeTitleToSession(session, titleService, 'Clean Native Title', 'deepgemini', 'gemini-desktop', 'Carbon', () => false)
+  await syncNativeTitleToSession(session, titleService, 'Clean Native Title', 'deepgemini', 'gemini-desktop', 'Carbon', () => false)
 
   assert.equal(refreshCount, 1)
   assert.equal(appended.length, 1)
@@ -446,7 +446,7 @@ test('P1-4: syncNativeTitleToSession deduplicates repeated calls and does not ov
     get: () => ({ title: 'Existing Provider Title', source: { kind: 'provider' } }),
     refresh: async () => undefined,
   }
-  await syncNativeTitleToSession(session2, titleService2, 'Different Native Title', 'dsh-gemini', 'gemini-desktop', 'Carbon', () => false)
+  await syncNativeTitleToSession(session2, titleService2, 'Different Native Title', 'deepgemini', 'gemini-desktop', 'Carbon', () => false)
   assert.equal(appended.length, 1)
 })
 
@@ -465,7 +465,7 @@ test('P2-3: idle watchdog times out a stalled stream, stops the daemon turn, and
     },
   })
 
-  const adapter = new GeminiDesktopAdapter(
+  const adapter = new DeepGeminiAdapter(
     daemon,
     new TurnBridgeRegistry(),
     () => undefined,

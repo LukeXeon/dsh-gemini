@@ -47,7 +47,7 @@ const MODELS_IDLE_GRACE: Duration = Duration::from_secs(10);
 const MODELS_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 /// Grace period during cold launch/restart while Gemini's SwiftUI window has mounted its frame
 /// (`AXStandardWindow`) without a Sign-In button, before treating a missing composer `AXTextArea`
-/// as `DriverPhase::NeedsLogin` (preventing false foreground popups of the DSH Gemini panel).
+/// as `DriverPhase::NeedsLogin` (preventing false foreground popups of the DeepGemini panel).
 const COMPOSER_HYDRATION_GRACE: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

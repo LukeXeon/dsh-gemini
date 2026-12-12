@@ -29,6 +29,7 @@ export interface StructuredPromptParts {
   sid: string
   nonce: string
   mcpServerName: string
+  teamMode?: boolean
   systemBlock?: string
   historyBlock?: string
   toolResultsBlock?: string
@@ -92,6 +93,10 @@ export function formatStructuredPrompt(parts: StructuredPromptParts): string {
     'For this turn use only the connected ' + parts.mcpServerName + ' app for local commands, files, questions and agents.',
     'Use its named tools directly. Copy the latest header sid and turn into _dsh_sid and _dsh_turn on EVERY call.',
     'Do not substitute Shell, Computer or other local connectors. Public web search may use Gemini search.',
+    ...(parts.teamMode ? [
+      'Agent Team: use the connected app’s subagent and send_message tools. Each worker uses its own turn header.',
+      'Check team_task_list for state and team_task_get for full details and the latest revision. If a response is missing, verify the board or list_agents before retrying or reporting failure. Never repeat a successful mutation.',
+    ] : []),
     'Follow the final user message. Wrap the complete final Markdown answer in a single ~~~~dsh-md fence ending in ~~~~.',
     '</dsh-tools>',
   ].join('\n'))

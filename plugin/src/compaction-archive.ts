@@ -52,7 +52,7 @@ function formatMessageBlocks(msg: RequestMessage): string {
 }
 
 /**
- * Writes a plain-text Markdown archive of pre-compaction messages into `/tmp/dsh-gemini-compaction/<sid>/`
+ * Writes a plain-text Markdown archive of pre-compaction messages into `/tmp/deepgemini-compaction/<sid>/`
  * so the model can `grep` or `read` exact historical details after compaction without needing zstd decoding
  * or access to `~/.dsh`. Retains only the most recent archives per session.
  */
@@ -80,7 +80,7 @@ export function archiveCompactionTranscript(
   if (messageCount === 0) return undefined
 
   const now = options.now ?? Date.now()
-  const baseDir = options.baseDir ?? join(tmpdir(), 'dsh-gemini-compaction')
+  const baseDir = options.baseDir ?? join(tmpdir(), 'deepgemini-compaction')
   const sessionDir = join(baseDir, sanitizeSessionDirName(sessionId))
   const filename = `compact-${now}-${messageCount}.md`
   const filePath = join(sessionDir, filename)

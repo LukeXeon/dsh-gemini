@@ -1,7 +1,7 @@
 [package]
-name = "dsh-gemini-xpc"
-version = "0.1.0"
-description = "Native macOS XPC transport for DSH Gemini daemon and Node.js N-API plugin"
+name = "deepgemini-xpc"
+version.workspace = true
+description = "Native macOS XPC transport for DeepGemini daemon and Node.js N-API plugin"
 edition.workspace = true
 rust-version.workspace = true
 

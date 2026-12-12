@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DSH Gemini",
-  "version": "0.1.0",
-  "identifier": "io.dsh.gemini-daemon",
+  "productName": "DeepGemini",
+  "version": "0.3.0",
+  "identifier": "io.deepgemini.daemon",
   "build": {
     "frontendDist": "web/dist"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "DSH Gemini",
+        "title": "DeepGemini",
         "width": 920,
         "height": 680,
         "minWidth": 760,

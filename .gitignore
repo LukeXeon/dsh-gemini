@@ -6,3 +6,7 @@ crates/daemon/web/dist/
 *.log
 .DS_Store
 .idea/
+plugin/native/deepgemini-daemon
+.pnpm-store/
+artifacts/
+*.tgz

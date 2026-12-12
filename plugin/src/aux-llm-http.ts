@@ -21,9 +21,9 @@ export const DEFAULT_KILO_BASE_URL = 'https://ai-gateway.kilo.ai/api/v1'
 export const DEFAULT_POLLINATIONS_URL = 'https://text.pollinations.ai/openai'
 
 export const KILO_HEADERS: Readonly<Record<string, string>> = {
-  'user-agent': 'dsh-gemini',
+  'user-agent': 'deepgemini',
   'http-referer': 'https://kilo.ai/',
-  'x-title': 'DSH Gemini',
+  'x-title': 'DeepGemini',
 }
 
 export const DEFAULT_KILO_FREE_MODELS: readonly string[] = [

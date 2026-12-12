@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { DaemonClient } from '../dist/daemon-client.js'
-import { GeminiDesktopAdapter, TurnBridgeRegistry, computeMarkdownDelta, pickSafeAllowCardButton } from '../dist/adapter.js'
+import { DeepGeminiAdapter, TurnBridgeRegistry, computeMarkdownDelta, pickSafeAllowCardButton } from '../dist/adapter.js'
 import { createHttpBackedXpcTransport } from './helpers.mjs'
 
-test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists replayState, and mirrors Gemini.app native sidebar titles', async () => {
+test('DeepGeminiAdapter streams reasoning+text, materializes images, persists replayState, and mirrors Gemini.app native sidebar titles', async () => {
   const requests = []
   const capturedImages = []
   const deleted = []
@@ -80,7 +80,7 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
       },
     }
     const activeEntered = []
-    const adapter = new GeminiDesktopAdapter(
+    const adapter = new DeepGeminiAdapter(
       client,
       {
         enter(sid) {
@@ -176,7 +176,7 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     assert.match(requests[1].text, /<dsh-user-message>\n第二轮新指令\n<\/dsh-user-message>$/)
 
     // 4. `session-title` mirrors Gemini.app's native sidebar title for `chat_1` and NEVER creates
-    // or deletes temporary Gemini Desktop chats.
+    // or deletes temporary DeepGemini chats.
     const auxTitleChunks = []
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',
@@ -200,12 +200,12 @@ test('GeminiDesktopAdapter streams reasoning+text, materializes images, persists
     })) {
       // drain
     }
-    assert.equal(requests.length, 2, 'Auxiliary requests must never create Gemini Desktop chats')
-    assert.deepEqual(deleted, [], 'Auxiliary requests must never delete Gemini Desktop chats')
+    assert.equal(requests.length, 2, 'Auxiliary requests must never create DeepGemini chats')
+    assert.deepEqual(deleted, [], 'Auxiliary requests must never delete DeepGemini chats')
     assert.deepEqual(activeEntered, ['sess_1', 'sess_1'])
 
     // 5. Unbound / offline session falls back cleanly to local word-boundary title extractor
-    const offlineAdapter = new GeminiDesktopAdapter(
+    const offlineAdapter = new DeepGeminiAdapter(
       client,
       {},
       () => undefined,
@@ -294,7 +294,7 @@ test('Adapter handles CRLF SSE, closed reasoning guard, and clean abort/error te
 
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
-    const adapter = new GeminiDesktopAdapter(client, { enter: () => () => {} }, () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, { enter: () => () => {} }, () => undefined, 'dsh')
 
     // 1. CRLF + reasoning close guard + EOF flush
     const chunks = []
@@ -369,7 +369,7 @@ test('Step-Yielding Bridge surfaces MCP tool calls as native DSH tool-call block
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const bridge = new TurnBridgeRegistry()
-    const adapter = new GeminiDesktopAdapter(client, bridge, () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, bridge, () => undefined, 'dsh')
 
     // Step 1: start DSH stream
     const step1Chunks = []
@@ -493,7 +493,7 @@ test('Mid-turn agent messages reach Gemini through the tool result, and a turn c
       entered++
       return () => { left++ }
     }
-    const adapter = new GeminiDesktopAdapter(client, bridge, () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, bridge, () => undefined, 'dsh')
     const turnAbort = new AbortController()
     const base = { provider: 'gemini-desktop', model: 'Gemini 3.1 Pro', sessionId: 'sess_lead', signal: turnAbort.signal }
     const drain = async (opts) => {
@@ -594,7 +594,7 @@ test('TurnBridge resolves unmatched parallel tool calls, respects abort in 35ms 
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const registry = new TurnBridgeRegistry()
-    const adapter = new GeminiDesktopAdapter(client, registry, () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, registry, () => undefined, 'dsh')
 
     // 1. Partial tool result delivery resolves unmatched call with error instead of hanging.
     const step1Chunks = []
@@ -844,7 +844,7 @@ test('Adapter calibrates 1M contextWindow without model badges, emits IMAGE_OFFL
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
     const externalReviews = []
-    const adapter = new GeminiDesktopAdapter(
+    const adapter = new DeepGeminiAdapter(
       client,
       new TurnBridgeRegistry(),
       () => undefined,
@@ -957,7 +957,7 @@ test('authoritative done markdown atomically replaces streamed plain text via bl
 
   try {
     const client = new DaemonClient(createHttpBackedXpcTransport(`http://127.0.0.1:${port}`))
-    const adapter = new GeminiDesktopAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
+    const adapter = new DeepGeminiAdapter(client, new TurnBridgeRegistry(), () => undefined, 'dsh')
     const chunks = []
     for await (const ch of adapter.stream({
       provider: 'gemini-desktop',

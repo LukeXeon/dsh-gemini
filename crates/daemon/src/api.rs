@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dsh_gemini_xpc::{PeerDisconnectHook, XpcRequest, XpcRequestHandler, XpcStreamSender};
+use deepgemini_xpc::{PeerDisconnectHook, XpcRequest, XpcRequestHandler, XpcStreamSender};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;

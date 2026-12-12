@@ -1,7 +1,7 @@
 [package]
-name = "dsh-gemini-xpc-napi"
-version = "0.1.0"
-description = "Node.js N-API bindings for DSH Gemini macOS XPC client"
+name = "deepgemini-xpc-napi"
+version.workspace = true
+description = "Node.js N-API bindings for DeepGemini macOS XPC client"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -9,8 +9,8 @@ rust-version.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-dsh-gemini-compactor = { path = "../compactor" }
-dsh-gemini-xpc = { path = "../xpc" }
+deepgemini-compactor = { path = "../compactor" }
+deepgemini-xpc = { path = "../xpc" }
 napi = { version = "3", default-features = false, features = ["dyn-symbols", "napi8", "async", "tokio_rt"] }
 napi-derive = "3"
 parking_lot = "0.13"
