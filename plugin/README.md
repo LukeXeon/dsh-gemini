@@ -1,34 +1,102 @@
-# DeepGemini (`deepgemini`)
+# DeepGemini 插件源码导览
 
-在 **DeepSeek Harness（DSH）** 中接入 **macOS Gemini 桌面版任务模式（Task Mode）** 的插件。插件在本地运行 MCP 桥接服务并与 `DeepGemini.app` 守护进程通信，使 Gemini 能够通过原生 MCP 调用 DSH 的本地工具（经过 DSH 审批、沙箱、Diff 与 Session Log v4），并在输入框底部展示实时配额状态胶囊。
+[主 README](../README.md) 介绍[安装](../README.md#安装)、[双循环](../README.md#双循环)和[实机验收](../README.md#开发与验收)。这里按一次调用在源码里经过的顺序解释实现。
 
-## 运行要求
+## 组合包如何生成
 
-- **仅支持 macOS（`darwin`）**，macOS 14+。
-- 已安装并登录支持任务模式的 **Gemini.app**（隐藏时停放至虚拟显示器后台运行）。
-- 从[仓库根目录的安装说明](../README.md#安装)安装组合包。首次启用时会安装随包分发的 `DeepGemini.app`，需要在 **系统设置 › 隐私与安全性 › 辅助功能** 中完成授权。
-- 此目录包含插件源代码和开发脚本。DSH 的组合包入口位于仓库根目录。
+DSH 从[根目录清单](../package.json)读取 `dsh.bundle` 和 `dsh.client`。组合包的 [Cordis 配置层](../cordis.patch.yml) 按包名 `deepgemini` 注册插件。当前目录的 [package.json](package.json) 只把开发命令转发给根目录。
 
-## 核心能力
+```mermaid
+flowchart LR
+    T["TypeScript"] --> P["dist/index.js"]
+    W["React 控制面板"] --> U["dist/web-ui"]
+    W --> H["deepgemini-daemon"]
+    R["relay.mjs"] -->|编译时嵌入| H
+    N["Rust N-API"] --> X["deepgemini-xpc.node"]
+    P --> K["deepgemini<br/>DSH 组合包"]
+    U --> K
+    H --> K
+    X --> K
+    C["client.js、清单、图标<br/>与应用安装脚本"] --> K
+    classDef pkg fill:#dcf5ef,stroke:#218571,color:#105849
+    class K pkg
+```
 
-- **原生模型提供方**：在模型选择器中注册 `DeepGemini`（默认路由 `gemini-desktop`），复用 Gemini.app 侧栏对话、思考与回答流式输出及多模态图片输入。
-- **DSH 原生工具桥接**：在本地 `127.0.0.1:0`（OS 动态分配端口）提供随机 Bearer Token 认证的 MCP 桥接服务，并通过 XPC 将动态地址与令牌协商给 `DeepGemini.app` 写入配置，向 Gemini 暴露默认 Agent Preset、活跃 Agent 与全局 `ctx.tools` 工具集，并随 `tools/change` 动态广播更新。
-- **会话生命周期同步**：随 DSH 会话停止、归档、取消归档自动停止或回收对应的 Gemini 侧栏对话；会话标题直接镜像 Gemini 侧栏生成的原生标题。
-- **配额状态胶囊与提示**：提供 `/deepgemini/status` 状态接口，通过 `conversation.composer.dock` 插槽在输入框底部实时显示 5 小时 / 周额度与运行状态，并通过 `shell.quota-notice` 插槽展示额度用尽提示。
+[build.mjs](scripts/build.mjs) 先编译插件，再由 [sync-web-ui.mjs](scripts/sync-web-ui.mjs) 构建并复制控制面板，最后由 [build-native.mjs](scripts/build-native.mjs) 构建两个原生文件。原生文件先写到临时路径再重命名，避免覆盖正在使用的文件内容。
 
-## 凭据与本地文件
+- **DSH Web** 加载 [client.js](client.js)，通过需要登录的 `/deepgemini/status` 读取状态和订阅 SSE。`/deepgemini/ui` 和 `/deepgemini/api/invoke` 由 [web-ui.ts](src/web-ui.ts) 提供。
+- **菜单栏应用** 使用同一套 [React 控制面板](../crates/daemon/web/src)。[daemon-launcher.ts](src/daemon-launcher.ts) 先探测 XPC。默认配置下，服务离线且缺少 LaunchAgent 清单时才调用 [build-app.sh](../scripts/build-app.sh) 的 `--from-package` 路径安装应用。
+- **升级** 时发现已有在线守护进程会直接复用。热加载 JS 插件和替换正在运行的原生程序是两个动作。修改 [relay.mjs](relay.mjs) 后需要重建并重载守护进程。签名、数据目录和 XPC 标识的选择见 [identity.sh](../scripts/identity.sh) 和 [installation.ts](src/installation.ts)。
 
-本插件与 `DeepGemini.app` 通过 macOS 原生 XPC（`io.deepgemini.daemon.xpc`）通信，由内核按同 UID 鉴权，本地 MCP 转接器使用以下运行文件。
+## 轮次状态机
 
-- `plugin/relay.mjs` 编译时嵌入 `DeepGemini.app`，注册时释放到本地，复用 DSH 的 Node.js。新建连接器时启用完整文件访问。此权限作用于转接进程，DSH 继续按项目审批工具调用。
-- `~/.cache/deepgemini/` 目录权限为 0700，内含 Node 链接、独立 stdio 转接器和权限为 0600 的 `endpoint.json`。守护进程原子更新地址和凭据。
-- `~/.deepgemini/connector-id` 记录已确认的 Gemini 本地连接器。首次启动由守护进程通过辅助功能关联应用。工具卡只自动处理本连接器的已知工具，实际执行仍遵循 DSH 会话权限。
-- Gemini 可以缓存关联时的工具目录。修改插件后，若工具缺失，请检查 Gemini 本地连接器与 DSH 面板中的工具列表。
+[DeepGeminiAdapter.stream](src/adapter.ts) 处理一次 DSH 模型步骤。[ActiveTurnController](src/turn-bridge.ts) 持有跨步骤存活的 Gemini 事件流和待返回的工具调用。一次原生轮次可以经过多次等待和恢复。
 
-## 已知限制
+```mermaid
+stateDiagram-v2
+    state "等待会话锁和执行槽" as Queued
+    state "提交并观察 Gemini" as Active
+    state "保留事件流，等工具结果" as Parked
+    state "停止并结清待处理请求" as Stopping
+    state "保存进度并释放资源" as Done
+    [*] --> Queued
+    Queued --> Active: 取得执行槽
+    Queued --> [*]: 排队时取消
+    Active --> Parked: 返回 tool-calls
+    Parked --> Active: 按 ID 返回 MCP 结果
+    Active --> Stopping: 取消、切换模型或错误
+    Parked --> Stopping: 新指令、策略变化或取消
+    Active --> Done: 收到最终回复
+    Stopping --> [*]
+    Done --> [*]
+```
 
-- **上下文压缩区分忙闲路径（三级自动回退）**：Gemini 桌面版在云端管理上下文，不支持原地截断。会话空闲或溢出恢复触发压缩（`purpose: 'compaction'`）时，插件会在原 Gemini 对话内请求生成结构化检查点摘要并重锚；若压缩触发于某轮对话进行中（会话互斥锁被占用）或尚未绑定侧栏对话，为避免死锁会优先走零配置多级免费模型级联（宿主免费插件 → OpenCode v2 → Kilo AI → Pollinations），全部免费上游不可用时自动降级到本地抽取式压缩引擎（ConPACT 约束保护 + `Intl.Segmenter` + `minisearch` BM25+ + `graphology` 加权 PageRank + 次模预算选句），之后继续复用原对话。
-- **中途切换模型会立即中断当前步**：会话内切换模型或提供方（`model/selection`）时会立即中止当前正在流式或等待工具的 Gemini turn，使新模型立即生效并避免与切换触发的压缩争锁。
-- **Token 用量估算**：客户端不暴露服务端计费 Token，插件使用 `ai-tokenizer` 在本地估算每轮输入、缓存复用、推理与输出 Token。
-- **MCP 单次调用超时**：受 Gemini 云端约 20 秒的 MCP 调用超时限制，桥接层会将 `wait_agent`、阻塞式 `job_output` 与可转后台的前台 `bash` 等待时间控制在 15 秒以内。
-- **依赖界面结构**：守护进程依赖 Gemini.app 的 Accessibility 树定位控件，客户端大版本改版后可能需要同步更新守护进程。
+### 跟踪一次工具调用
+
+1. [adapter-prompt.ts](src/adapter-prompt.ts) 和 [prompt-history.ts](src/prompt-history.ts) 生成 `<dsh-turn>` 头及本轮消息。`_dsh_sid` 指向会话，`_dsh_turn` 是该次提交的随机标识。原生守护进程另用数字 `turnId` 定位停止、按卡和观察操作。
+2. [mcp-bridge.ts](src/mcp-bridge.ts) 解析请求并取出路由字段。[index.ts](src/index.ts) 要求本地工具调用提供两个标识，检查成员的工具范围，再让 `TurnBridgeRegistry` 查找对应的活动轮次。工具目录的合并与每轮可用范围见 [mcp-tool-catalog.ts](src/mcp-tool-catalog.ts)。
+3. `enqueueToolCall` 为调用生成独立 ID。适配器可以把临近到达的多个调用一起交给 DSH，随后进入 `parkUntilNextStep`。只有 DSH 接手执行后，下一步才会携带结果。
+4. `deliverToolResults` 通过 `toolCallId` 或 `source.callId` 找到等待中的请求。[team-receipts.ts](src/team-receipts.ts) 只精简能识别的单段 JSON 成功回执，错误、多段内容和 `team_task_get` 原样保留。然后再附加符合条件的后台通知。
+5. 同一轮次恢复时继续消费事件流。若用户改令或策略变化需要重新提交，先停止旧轮次，结清未返回的 MCP 请求，再从消息历史构造新的增量请求。
+
+### 三个不同的等待条件
+
+| 场景 | 当前行为 | 源码 |
+| --- | --- | --- |
+| 插件刚启用 | 普通会话提交前最多等约 45 秒，核对 `registered` 和本实例的 `configuredUrl`。只轮询健康状态 | [daemon-client.ts](src/daemon-client.ts) |
+| Gemini 等待确认 | 同一张卡持续等待约 30 秒会报错。新卡重新计时，进入工具步骤时清空计时和已按卡片集合 | [adapter-cards.ts](src/adapter-cards.ts) · [turn-bridge.ts](src/turn-bridge.ts) |
+| 工具需要长时间等待 | `wait_agent` 的等待参数限制为 10–15 秒。阻塞式 `job_output` 和能转后台的前台 `bash` 最长等待 15 秒 | [mcp-bridge.ts](src/mcp-bridge.ts) · [job-watchdog.ts](src/job-watchdog.ts) |
+
+## 会话恢复
+
+`session_sync.json` 和 DSH 消息中的 `replayState` 共同提供恢复线索。插件按会话选取可用记录，避免子代理继承父代理的 Gemini 对话。DSH 压缩历史后，原来的消息下标可能已经变化。
+
+```mermaid
+flowchart TB
+    S["读取会话的同步记录"]
+    S -->|已有对话绑定| C["检查已同步位置"]
+    S -->|没有可用绑定| N["新对话，重建上下文"]
+    C -->|位置有效| I["提取增量，复用原对话"]
+    C -->|历史折叠或下标越界| H["按锚点或摘要重新定位"]
+    H --> I
+    I -->|缺失且未投递、无输出| N
+    N --> F["保存对话 ID 和同步位置"]
+    I -->|已投递| F
+    classDef sync fill:#dcf5ef,stroke:#218571,color:#105849
+    class I,F sync
+```
+
+- [session-sync.ts](src/session-sync.ts) 负责选择恢复记录、排除已删除的对话，并在历史折叠后重新定位。[turn-replay.ts](src/turn-replay.ts) 负责写回同步位置和锚点。
+- 只有复用对话明确缺失、尚未确认投递、未输出任何块且用户未取消时，适配器才尝试改用新对话。XPC 流断开本身不足以证明消息从未提交。
+- [index.ts](src/index.ts) 中，`session-stop` 会停止关联任务。`session-archived` 默认在停止完成后尝试删除对应的 Gemini 侧栏对话。`session-unarchiving` 会取消尚可撤销的清理并等待它结束，无法恢复已经删除的远端对话。
+
+## 按症状定位代码
+
+| 现象 | 从这里开始检查 |
+| --- | --- |
+| 侧栏开错对话，或多成员切换慢 | [原生调度](../crates/daemon/src/gemini/worker/runtime.rs) · [侧栏定位](../crates/daemon/src/gemini/driver/sidebar.rs) |
+| 连接器重复出现，或绑定的是另一实例 | [MCP 注册与断连](../crates/daemon/src/api.rs) · [转接器发布与只读核验](../crates/daemon/src/gemini/setup.rs) · [关联界面](../crates/daemon/src/gemini/driver/connector.rs) |
+| 授权卡无法识别，或同名工具连续等待 | [AX 解析](../crates/daemon/src/gemini/ui/transcript.rs) · [卡片匹配](src/adapter-classifiers.ts) · [原生按卡](../crates/daemon/src/gemini/driver/actions.rs) |
+| DSH 能列出模型，却没有回复流 | [XPC 客户端](src/daemon-client.ts) · [N-API 绑定](../crates/napi/src/lib.rs) · [原生传输](../crates/xpc/src/lib.rs) |
+| 压缩时需要确认数据流向 | [压缩分支](src/auxiliary-local.ts) · [辅助模型选择](src/aux-llm.ts) · [请求内容](src/aux-llm-http.ts) · [本地归档](src/compaction-archive.ts) |
+| 修改后需要复现竞态 | [首次安装与重载](test/installation.test.mjs) · [团队并发](test/agent-team.test.mjs) · [双循环](test/dual-loop.test.mjs) · [实机验收](../scripts/test-agent-team.mjs) |
