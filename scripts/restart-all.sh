@@ -55,8 +55,6 @@ find_dsh_web_pids() {
   done
 }
 
-CURRENT_UID="$(id -u)"
-OLD_DAEMON_PIDS="$(pgrep -u "$CURRENT_UID" -x "deepgemini-daemon" || true)"
 OLD_DSH_PIDS="$(find_dsh_web_pids)"
 
 # Detect the working directory of the running `dsh web` process so `pnpm dsh web` restarts cleanly.
@@ -70,7 +68,7 @@ DSH_CWD="${DSH_CWD:-$ROOT}"
 DELAY_SECS="${DSH_RESTART_DELAY_SECS:-2}"
 
 perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $ARGV[0] or open STDOUT, ">/dev/null"; open STDERR, ">&STDOUT"; shift @ARGV; exec @ARGV' -- "$RESTART_LOG" bash -c '
-  OLD_DAEMON_PIDS="$1"
+  RELOAD_AGENT="$1"
   OLD_DSH_PIDS="$2"
   APP_PATH="$3"
   ENSURE_BUNDLE="$4"
@@ -81,7 +79,6 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   LABEL="$9"
   PLIST_PATH="${10}"
   APP_BIN="${APP_PATH}/Contents/MacOS/deepgemini-daemon"
-  CURRENT_UID="$(id -u)"
 
   is_dsh_web_cmdline() {
     local cmdline="$1"
@@ -99,61 +96,42 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   }
 
   is_target_pid() {
-    local pid="$1" comm cmdline
-    comm="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
-    if [[ "${comm##*/}" == "deepgemini-daemon" ]]; then
-      return 0
-    fi
+    local pid="$1" cmdline
     cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
     is_dsh_web_cmdline "$cmdline"
   }
 
   echo "[deepgemini-restart] $(date "+%Y-%m-%d %H:%M:%S") scheduled relay sleeping ${DELAY_SECS}s..."
   sleep "$DELAY_SECS"
-  echo "[deepgemini-restart] stopping old daemon ($OLD_DAEMON_PIDS) and dsh web ($OLD_DSH_PIDS)..."
-  launchctl bootout "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || true
-  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS; do
+  echo "[deepgemini-restart] stopping previous dsh web ($OLD_DSH_PIDS)..."
+  for pid in $OLD_DSH_PIDS; do
     if is_target_pid "$pid"; then
       kill "$pid" 2>/dev/null || true
     fi
   done
   for _ in $(seq 1 35); do
     alive=0
-    for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS; do
+    for pid in $OLD_DSH_PIDS; do
       if kill -0 "$pid" 2>/dev/null && is_target_pid "$pid"; then
         alive=1
         break
       fi
     done
-    d_up="$(pgrep -u "$CURRENT_UID" -x "deepgemini-daemon" || true)"
     w_up="$(find_web_pids)"
-    if [[ "$alive" -eq 0 && -z "$d_up" && -z "$w_up" ]]; then
+    if [[ "$alive" -eq 0 && -z "$w_up" ]]; then
       break
     fi
     sleep 0.3
   done
-  for pid in $OLD_DAEMON_PIDS $OLD_DSH_PIDS $(pgrep -u "$CURRENT_UID" -x "deepgemini-daemon" || true) $(find_web_pids); do
+  for pid in $OLD_DSH_PIDS $(find_web_pids); do
     if kill -0 "$pid" 2>/dev/null && is_target_pid "$pid"; then
       kill -9 "$pid" 2>/dev/null || true
     fi
   done
   sleep 0.3
 
-  echo "[deepgemini-restart] bootstrapping LaunchAgent ${LABEL} (${PLIST_PATH})..."
-  launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null || true
-  launchctl kickstart -k "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || open -g -j -a "$APP_PATH" --args --background
-  daemon_ready=0
-  for _ in $(seq 1 40); do
-    if "$APP_BIN" ctl health >/dev/null 2>&1; then
-      echo "[deepgemini-restart] XPC daemon health check passed."
-      daemon_ready=1
-      break
-    fi
-    sleep 0.3
-  done
-  if [[ "$daemon_ready" -eq 0 ]]; then
-    echo "[deepgemini-restart] WARNING: XPC daemon health check did not pass within 12s; continuing dsh web startup."
-  fi
+  /bin/bash "$RELOAD_AGENT" "$GUI_DOMAIN" "$LABEL" "$PLIST_PATH" "$APP_BIN" ||
+    echo "[deepgemini-restart] native reload failed, continuing dsh web startup"
 
   if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
     # shellcheck disable=SC1091
@@ -175,6 +153,6 @@ perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $A
   "$ENSURE_BUNDLE" "${DSH[@]}" || echo "[deepgemini-restart] linking the plugin bundle failed; dsh web starts without it"
   echo "[deepgemini-restart] starting dsh web in $DSH_CWD -> $DSH_LOG"
   exec "${DSH[@]}" web --no-open </dev/null >"$DSH_LOG" 2>&1
-' _ "$OLD_DAEMON_PIDS" "$OLD_DSH_PIDS" "$APP_PATH" "$ROOT/scripts/ensure-bundle.sh" "$DSH_LOG" "$DSH_CWD" "$DELAY_SECS" "$GUI_DOMAIN" "$LABEL" "$PLIST_PATH" &
+' _ "$ROOT/scripts/reload-agent.sh" "$OLD_DSH_PIDS" "$APP_PATH" "$ROOT/scripts/ensure-bundle.sh" "$DSH_LOG" "$DSH_CWD" "$DELAY_SECS" "$GUI_DOMAIN" "$LABEL" "$PLIST_PATH" &
 
 echo "已安排在 ${DELAY_SECS} 秒后接力重启 DeepGemini.app (LaunchAgent XPC) 与 DSH Web UI（cwd: ${DSH_CWD}，接力日志：${RESTART_LOG}，服务日志：${DSH_LOG}），刷新浏览器即可接续当前会话。"

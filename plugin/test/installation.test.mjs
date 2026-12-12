@@ -61,6 +61,41 @@ function tempHome(t) {
   return home
 }
 
+test('Native reload waits for launchd to release the old label, then probes XPC without forcing a second restart', t => {
+  const home = tempHome(t)
+  const script = fileURLToPath(new URL('../../scripts/reload-agent.sh', import.meta.url))
+  const stub = (name, body) => {
+    const path = join(home, name)
+    writeFileSync(path, '#!/bin/bash\n' + body + '\n', { mode: 0o700 })
+    return path
+  }
+  stub('sleep', 'exit 0')
+  stub('launchctl', `
+echo "$*" >> "$HOME/calls"
+case "$1" in
+  print|bootout) exit 0 ;;
+  bootstrap)
+    [[ -e "$HOME/fail" ]] && exit 1
+    [[ -e "$HOME/exited" ]] && exit 0
+    touch "$HOME/exited"
+    exit 1 ;;
+  kickstart) [[ "$2" != "-k" ]] ;;
+esac`)
+  const plist = join(home, 'test.plist')
+  writeFileSync(plist, '')
+  const bin = stub('daemon', 'echo "$*" >> "$HOME/calls"')
+  const run = () => execFileSync('/bin/bash', [script, 'gui/123', 'test', plist, bin], {
+    env: { HOME: home, PATH: home + ':/usr/bin:/bin' }, stdio: 'pipe',
+  })
+  assert.match(run().toString(), /XPC ready/)
+  assert.deepEqual(readFileSync(join(home, 'calls'), 'utf8').trim().split('\n'), [
+    'print gui/123/test', 'bootout gui/123/test', 'bootstrap gui/123 ' + plist,
+    'bootstrap gui/123 ' + plist, 'kickstart gui/123/test', 'ctl health',
+  ])
+  writeFileSync(join(home, 'fail'), '')
+  assert.throws(run, /Could not register/)
+})
+
 test('Fresh and upgraded profiles agree on XPC identity across shell, TypeScript and the native binding', t => {
   const home = tempHome(t)
   const agents = join(home, 'Library', 'LaunchAgents')

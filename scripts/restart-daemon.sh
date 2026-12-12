@@ -9,52 +9,11 @@ GUI_DOMAIN="gui/$(id -u)"
 
 "$ROOT/scripts/build-app.sh"
 
-CURRENT_UID="$(id -u)"
-OLD_PIDS="$(pgrep -u "$CURRENT_UID" -x "deepgemini-daemon" || true)"
-
-perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; exec @ARGV' -- bash -c '
+LOG="$HOME/Library/Logs/DeepGemini-reload.log"
+mkdir -p "$(dirname "$LOG")"
+perl -MPOSIX -e 'POSIX::setsid(); open STDIN, "</dev/null"; open STDOUT, ">", $ARGV[0] or open STDOUT, ">/dev/null"; open STDERR, ">&STDOUT"; shift @ARGV; exec @ARGV' -- "$LOG" bash -c '
   sleep 2
-  GUI_DOMAIN="$1"
-  LABEL="$2"
-  PLIST_PATH="$3"
-  OLD_PIDS="$4"
-  APP_PATH="$5"
+  exec /bin/bash "$@"
+' _ "$ROOT/scripts/reload-agent.sh" "$GUI_DOMAIN" "$LABEL" "$PLIST_PATH" "$APP_BIN" &
 
-  is_daemon_pid() {
-    local comm
-    comm="$(ps -p "$1" -o comm= 2>/dev/null || true)"
-    [[ "${comm##*/}" == "deepgemini-daemon" ]]
-  }
-
-  launchctl bootout "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || true
-  if [[ -n "$OLD_PIDS" ]]; then
-    for pid in $OLD_PIDS; do
-      if is_daemon_pid "$pid"; then
-        kill "$pid" 2>/dev/null || true
-      fi
-    done
-    for _ in $(seq 1 30); do
-      alive=0
-      for pid in $OLD_PIDS; do
-        if kill -0 "$pid" 2>/dev/null && is_daemon_pid "$pid"; then
-          alive=1
-          break
-        fi
-      done
-      if [[ "$alive" -eq 0 ]]; then
-        break
-      fi
-      sleep 0.3
-    done
-    for pid in $OLD_PIDS; do
-      if kill -0 "$pid" 2>/dev/null && is_daemon_pid "$pid"; then
-        kill -9 "$pid" 2>/dev/null || true
-      fi
-    done
-  fi
-
-  launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null || true
-  launchctl kickstart -k "${GUI_DOMAIN}/${LABEL}" 2>/dev/null || open -g -j -a "$APP_PATH" --args --background
-' _ "$GUI_DOMAIN" "$LABEL" "$PLIST_PATH" "$OLD_PIDS" "$APP_PATH" &
-
-echo "已安排在 2 秒后通过 LaunchAgent 热重启 DeepGemini.app（旧 PID: ${OLD_PIDS:-无}），DSH 会话不会中断。"
+echo "已安排在 2 秒后通过 LaunchAgent 热重启 DeepGemini.app，DSH Web 保持运行。接力日志见 $LOG"
