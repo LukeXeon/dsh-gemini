@@ -392,6 +392,29 @@ impl AppState {
         Ok(removed_turns)
     }
 
+    pub async fn set_window_visibility(&self, show: bool) {
+        {
+            let mut st = self.status.lock();
+            st.show_window = show;
+            st.hidden = st.running && st.keep_hidden && !show;
+        }
+        self.gemini.show_window_wait(show).await;
+        {
+            let mut st = self.status.lock();
+            st.show_window = show;
+            st.hidden = st.running && st.keep_hidden && !show;
+        }
+    }
+
+    pub fn set_window_visibility_async(&self, show: bool) {
+        {
+            let mut st = self.status.lock();
+            st.show_window = show;
+            st.hidden = st.running && st.keep_hidden && !show;
+        }
+        self.gemini.show_window(show);
+    }
+
     pub async fn delete_chat_by_id(&self, chat_id: &str) -> Result<(), String> {
         let removed_turns: Vec<i64> = {
             let mut map = self.active_turns.lock();

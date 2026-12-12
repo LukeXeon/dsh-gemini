@@ -231,7 +231,7 @@ fn get_dashboard(state: State<'_, ManagedState>) -> serde_json::Value {
 
 #[tauri::command]
 async fn set_window(state: State<'_, ManagedState>, show: bool) -> Result<(), String> {
-    state.app_state.gemini.show_window_wait(show).await;
+    state.app_state.set_window_visibility(show).await;
     Ok(())
 }
 
@@ -541,8 +541,8 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show_panel" => show_control_panel(app),
-                    "show_gemini" => tray_state.gemini.show_window(true),
-                    "hide_gemini" => tray_state.gemini.show_window(false),
+                    "show_gemini" => tray_state.set_window_visibility_async(true),
+                    "hide_gemini" => tray_state.set_window_visibility_async(false),
                     "restart_gemini" => tray_state.gemini.restart(),
                     "quit" => app.exit(0),
                     _ => {}

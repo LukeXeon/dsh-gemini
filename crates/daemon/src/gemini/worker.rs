@@ -375,6 +375,7 @@ pub struct Worker {
     restart_needed: bool,
     keep_hidden: bool,
     vdisp: VirtualDisplayHandle,
+    window_ctrl: Arc<WindowControl>,
     hide_guard: Arc<AtomicBool>,
     saved_window_pos: Arc<Mutex<Option<(f64, f64)>>>,
     observer: Option<ax::AppObserver>,
@@ -481,9 +482,56 @@ pub(super) fn card_to_snapshot(
     }
 }
 
+pub(super) struct WindowControl {
+    pub(super) keep_hidden: bool,
+    pub(super) vdisp: VirtualDisplayHandle,
+    pub(super) desired_show: AtomicBool,
+    pub(super) hide_guard: Arc<AtomicBool>,
+    pub(super) saved_window_pos: Arc<Mutex<Option<(f64, f64)>>>,
+    pub(super) op_lock: Mutex<()>,
+}
+
+impl WindowControl {
+    pub(super) fn apply_visibility(&self, show: bool) {
+        self.desired_show.store(show, Ordering::Release);
+        if show {
+            // Disarm background guard immediately so AppObserver / FocusPreserver stop pulling
+            // Gemini back onto the virtual display while we bring it forward.
+            self.hide_guard.store(false, Ordering::Release);
+            app::set_background_guard_active(false);
+        }
+        let _op = self.op_lock.lock();
+        let target_show = self.desired_show.load(Ordering::Acquire);
+        if target_show {
+            self.hide_guard.store(false, Ordering::Release);
+            app::set_background_guard_active(false);
+            if app::is_running() {
+                app::show_and_activate_main_window(Some(&self.vdisp), &self.saved_window_pos);
+            }
+        } else if self.keep_hidden {
+            // Keep hide_guard disarmed while moving windows to the virtual display so our own
+            // AXWindowMoved / AXWindowResized notifications never trigger AppObserver lock contention.
+            self.hide_guard.store(false, Ordering::Release);
+            app::set_background_guard_active(false);
+            if app::is_running() {
+                if self.vdisp.is_active() {
+                    app::park_on_virtual_display(&self.vdisp, &self.saved_window_pos);
+                } else {
+                    app::park_and_hide(&self.saved_window_pos);
+                }
+            }
+            if !self.desired_show.load(Ordering::Acquire) {
+                self.hide_guard.store(true, Ordering::Release);
+                app::set_background_guard_active(true);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GeminiHandle {
     tx: mpsc::Sender<Cmd>,
+    window_ctrl: Option<Arc<WindowControl>>,
 }
 
 pub(super) fn closed<T>() -> Result<T, String> {
@@ -494,13 +542,20 @@ impl GeminiHandle {
     #[cfg(test)]
     pub fn detached_for_test() -> GeminiHandle {
         let (tx, _rx) = mpsc::channel();
-        GeminiHandle { tx }
+        GeminiHandle {
+            tx,
+            window_ctrl: None,
+        }
     }
 
     #[cfg(test)]
     pub fn with_receiver_for_test() -> (GeminiHandle, mpsc::Receiver<Cmd>) {
         let (tx, rx) = mpsc::channel();
-        (GeminiHandle { tx }, rx)
+        let handle = GeminiHandle {
+            tx,
+            window_ctrl: None,
+        };
+        (handle, rx)
     }
 
     pub fn spawn(
@@ -510,13 +565,27 @@ impl GeminiHandle {
     ) -> (GeminiHandle, tmpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::channel();
         let (etx, erx) = tmpsc::unbounded_channel();
+        let cache = load_runtime_cache();
+        let saved_window_pos = Arc::new(Mutex::new(cache.saved_window_pos));
+        let hide_guard = Arc::new(AtomicBool::new(keep_hidden));
+        let window_ctrl = Arc::new(WindowControl {
+            keep_hidden,
+            vdisp: vdisp.clone(),
+            desired_show: AtomicBool::new(false),
+            hide_guard: hide_guard.clone(),
+            saved_window_pos: saved_window_pos.clone(),
+            op_lock: Mutex::new(()),
+        });
+        let worker_ctrl = window_ctrl.clone();
+        let worker_saved_pos = saved_window_pos.clone();
+        let worker_hide_guard = hide_guard.clone();
+        let worker_vdisp = vdisp.clone();
         std::thread::Builder::new()
             .name("gemini-driver".into())
             .spawn(move || {
-                let cache = load_runtime_cache();
                 let status = GeminiStatus {
                     keep_hidden,
-                    virtual_display: vdisp.is_active(),
+                    virtual_display: worker_vdisp.is_active(),
                     models: cache.models.clone(),
                     current_model: cache.current_model.clone(),
                     models_synced_at_ms: cache.models_synced_at_ms,
@@ -526,11 +595,7 @@ impl GeminiHandle {
                     scheduler: AxSchedulerStatus::default(),
                     ..Default::default()
                 };
-                let saved_window_pos = Arc::new(Mutex::new(None));
-                if let Some(pos) = cache.saved_window_pos {
-                    *saved_window_pos.lock() = Some(pos);
-                }
-                app::set_background_park_context(vdisp.clone(), saved_window_pos.clone());
+                app::set_background_park_context(worker_vdisp.clone(), worker_saved_pos.clone());
                 app::set_background_guard_active(keep_hidden);
                 let now = Instant::now();
                 let w = Worker {
@@ -542,9 +607,10 @@ impl GeminiHandle {
                     ready: false,
                     restart_needed,
                     keep_hidden,
-                    vdisp,
-                    hide_guard: Arc::new(AtomicBool::new(keep_hidden)),
-                    saved_window_pos,
+                    vdisp: worker_vdisp,
+                    window_ctrl: worker_ctrl,
+                    hide_guard: worker_hide_guard,
+                    saved_window_pos: worker_saved_pos,
                     observer: None,
                     prompted_trust: false,
                     models_loaded: false,
@@ -573,7 +639,13 @@ impl GeminiHandle {
                 w.run();
             })
             .expect("spawn driver thread");
-        (GeminiHandle { tx }, erx)
+        (
+            GeminiHandle {
+                tx,
+                window_ctrl: Some(window_ctrl),
+            },
+            erx,
+        )
     }
 
     fn send(&self, c: Cmd) -> bool {
@@ -645,10 +717,32 @@ impl GeminiHandle {
     }
 
     pub fn show_window(&self, show: bool) {
+        if let Some(ctrl) = self.window_ctrl.clone() {
+            ctrl.desired_show.store(show, Ordering::Release);
+            if show {
+                ctrl.hide_guard.store(false, Ordering::Release);
+                app::set_background_guard_active(false);
+            }
+            let _ = std::thread::Builder::new()
+                .name("gemini-window-toggle".into())
+                .spawn(move || {
+                    objc2::rc::autoreleasepool(|_| ctrl.apply_visibility(show));
+                });
+            self.send(Cmd::ShowWindow { show, reply: None });
+            return;
+        }
         self.send(Cmd::ShowWindow { show, reply: None });
     }
 
     pub async fn show_window_wait(&self, show: bool) {
+        if let Some(ctrl) = self.window_ctrl.clone() {
+            let _ = tokio::task::spawn_blocking(move || {
+                objc2::rc::autoreleasepool(|_| ctrl.apply_visibility(show));
+            })
+            .await;
+            self.send(Cmd::ShowWindow { show, reply: None });
+            return;
+        }
         let (reply, rx) = oneshot::channel();
         if self.send(Cmd::ShowWindow {
             show,

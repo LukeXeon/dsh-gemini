@@ -267,19 +267,16 @@ impl Worker {
                 let _ = reply.send(r);
             }
             Cmd::ShowWindow { show, reply } => {
-                self.status.show_window = show;
+                let target_show = if reply.is_some() {
+                    self.window_ctrl.apply_visibility(show);
+                    show
+                } else {
+                    self.is_window_shown()
+                };
+                self.status.show_window = target_show;
                 self.sync_hide_guard();
-                if app::is_running() {
-                    if show {
-                        self.d.close_settings_window();
-                        app::restore_to_primary_display(Some(&self.vdisp), &self.saved_window_pos);
-                        app::unhide_and_activate();
-                    } else {
-                        self.park_and_hide_if_needed();
-                        if self.watches.is_empty() {
-                            self.idle_since = Some(Instant::now());
-                        }
-                    }
+                if !target_show && self.watches.is_empty() {
+                    self.idle_since = Some(Instant::now());
                 }
                 self.emit_status();
                 if let Some(tx) = reply {

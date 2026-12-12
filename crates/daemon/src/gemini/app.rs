@@ -160,6 +160,19 @@ pub fn is_auxiliary_window_node(n: &super::ax::Node) -> bool {
         || idl.contains("minichat")
 }
 
+fn is_settings_window_node(n: &super::ax::Node) -> bool {
+    let t = n.title.trim();
+    let tl = t.to_ascii_lowercase();
+    let idl = n.id.to_ascii_lowercase();
+    tl == "settings"
+        || tl == "usage limits"
+        || matches!(
+            t,
+            "设置" | "設定" | "用量限额" | "用量限制" | "Gemini 设置" | "Gemini 設定"
+        )
+        || idl.contains("settings")
+}
+
 pub fn is_canonical_omnichat_title(title: &str) -> bool {
     let t = title.trim();
     t == "Gemini" || t.starts_with("Gemini - ") || t.starts_with("Gemini — ")
@@ -177,22 +190,22 @@ pub(super) fn looks_like_settings_tree(win: &El) -> bool {
         .is_some()
 }
 
-pub fn primary_window_for_app(app: &El) -> Option<El> {
+fn primary_window_from_list(wins: &[El]) -> Option<El> {
     let mut prefix_fallback = None;
     let mut untitled_candidates = Vec::new();
-    for w in app.windows() {
+    for w in wins {
         let n = w.node();
         if n.subrole != "AXStandardWindow" || is_auxiliary_window_node(&n) {
             continue;
         }
         if is_canonical_omnichat_title(&n.title) {
-            return Some(w);
+            return Some(w.clone());
         }
         if prefix_fallback.is_none() && n.title.trim().starts_with("Gemini") {
-            prefix_fallback = Some(w);
+            prefix_fallback = Some(w.clone());
             continue;
         }
-        untitled_candidates.push(w);
+        untitled_candidates.push(w.clone());
     }
     if prefix_fallback.is_some() {
         return prefix_fallback;
@@ -200,6 +213,11 @@ pub fn primary_window_for_app(app: &El) -> Option<El> {
     untitled_candidates
         .into_iter()
         .find(|w| !looks_like_settings_tree(w))
+}
+
+pub fn primary_window_for_app(app: &El) -> Option<El> {
+    let wins = app.windows();
+    primary_window_from_list(&wins)
 }
 
 pub(super) fn primary_window(pid: i32) -> Option<El> {
@@ -257,10 +275,11 @@ pub fn park_on_virtual_display(
     let corner = offscreen_corner();
 
     let place_windows = || -> bool {
-        let main_w = primary_window_for_app(&app_el);
+        let wins = app_el.windows();
+        let main_w = primary_window_from_list(&wins);
         // Keep every auxiliary standard/floating window (e.g. SettingsWindow on any tab,
         // MinichatWindow, Onboarding/Login windows) parked on the virtual display too.
-        for aux in app_el.windows() {
+        for aux in wins {
             if main_w.as_ref() == Some(&aux) {
                 continue;
             }
@@ -332,10 +351,10 @@ pub fn park_on_virtual_display(
         placed = place_windows() || placed;
         focus.restore_settled(Duration::from_millis(60));
     } else if was_frontmost {
-        focus.restore_settled(Duration::from_millis(60));
         if super::skylight::frontmost_pid() == Some(p) {
             let _ = force_restore_focus(None);
         }
+        focus.restore_settled(Duration::from_millis(60));
     }
     placed
 }
@@ -470,6 +489,132 @@ pub fn restore_to_primary_display(
     }
     let _ = w.set_bool("AXMain", true);
     let _ = w.perform("AXRaise");
+}
+
+/// Fast single-pass path to show Gemini's main window on the primary physical display and activate
+/// it. Enumerates `app_el.windows()` once to close any parked `SettingsWindow`, locate the main
+/// window, restore its position, unhide/unminimize/raise it, and promote it via SkyLight.
+pub fn show_and_activate_main_window(
+    vdisp: Option<&VirtualDisplayHandle>,
+    saved_pos: &Mutex<Option<(f64, f64)>>,
+) -> bool {
+    let Some(p) = pid() else { return false };
+    let app_el = El::app(p);
+    if app_el.bool_attr("AXHidden") == Some(true) {
+        let _ = app_el.set_bool("AXHidden", false);
+        if app_el.bool_attr("AXHidden") != Some(false) {
+            if let Some(a) = running_app() {
+                a.unhide();
+            }
+        }
+    }
+
+    let inspect_windows = || -> (Option<El>, Vec<El>) {
+        let wins = app_el.windows();
+        let mut main_w = None;
+        let mut prefix_fallback = None;
+        let mut standard_fallback = None;
+        let mut settings_wins = Vec::new();
+
+        for w in wins {
+            let n = w.node();
+            if n.subrole != "AXStandardWindow" {
+                continue;
+            }
+            if is_settings_window_node(&n) {
+                settings_wins.push(w);
+                continue;
+            }
+            if is_auxiliary_window_node(&n) {
+                if standard_fallback.is_none() {
+                    standard_fallback = Some(w);
+                }
+                continue;
+            }
+            if main_w.is_none() && is_canonical_omnichat_title(&n.title) {
+                main_w = Some(w);
+            } else if prefix_fallback.is_none() && n.title.trim().starts_with("Gemini") {
+                prefix_fallback = Some(w);
+            } else if standard_fallback.is_none() {
+                standard_fallback = Some(w);
+            }
+        }
+        let chosen = main_w.or(prefix_fallback).or(standard_fallback);
+        (chosen, settings_wins)
+    };
+
+    let (mut win_opt, settings_wins) = inspect_windows();
+    for sw in settings_wins {
+        if let Some(close_btn) = sw.el_attr("AXCloseButton") {
+            let _ = close_btn.press();
+        }
+    }
+
+    if win_opt.is_none() && reopen_main_window().is_ok() {
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            let (w, _) = inspect_windows();
+            if w.is_some() {
+                win_opt = w;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let mut wid = None;
+    if let Some(w) = win_opt {
+        if w.bool_attr("AXMinimized") == Some(true) {
+            let _ = w.set_bool("AXMinimized", false);
+        }
+        let corner = offscreen_corner();
+        let vbounds = vdisp.and_then(|v| v.bounds());
+        let virtual_id = vdisp.and_then(|v| v.display_id());
+        let cur = w.point_attr("AXPosition");
+        let is_parked = |pt: (f64, f64)| {
+            is_near_corner(pt, corner)
+                || vbounds
+                    .map(|b| b.contains_point(pt.0, pt.1))
+                    .unwrap_or(false)
+        };
+        let target = saved_pos
+            .lock()
+            .take()
+            .filter(|pos| !is_parked(*pos) && is_on_active_physical_display(*pos, virtual_id));
+        if let Some((x, y)) = target {
+            let _ = w.set_point("AXPosition", x, y);
+        } else if cur
+            .map(|pt| is_parked(pt) || !is_on_active_physical_display(pt, virtual_id))
+            .unwrap_or(true)
+        {
+            let main = CGDisplayBounds(CGMainDisplayID());
+            let fx = (main.origin.x + 120.0).round();
+            let fy = (main.origin.y + 80.0).round();
+            let _ = w.set_point("AXPosition", fx, fy);
+        }
+        let _ = w.set_bool("AXMain", true);
+        let _ = w.perform("AXRaise");
+        wid = w.window_id();
+    }
+
+    if wid.is_none() {
+        wid = super::skylight::process_layer0_windows(p)
+            .into_iter()
+            .filter(|w| w.w >= 200.0 && w.h >= 200.0)
+            .max_by(|a, b| {
+                (a.w * a.h)
+                    .partial_cmp(&(b.w * b.h))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|w| w.wid);
+    }
+
+    if super::skylight::activate_window_or_process(p, wid) {
+        return true;
+    }
+    running_app()
+        .map(|a| a.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows))
+        .unwrap_or(false)
 }
 
 /// Move Gemini's main window to the bottom-right 1px corner (remembering its prior position)
@@ -617,39 +762,6 @@ pub fn hide() -> bool {
         }
         None => false,
     }
-}
-
-pub fn unhide_and_activate() -> bool {
-    let Some(p) = pid() else { return false };
-    let app_el = El::app(p);
-    let _ = app_el.set_bool("AXHidden", false);
-    if let Some(a) = running_app() {
-        a.unhide();
-    }
-    if let Some(w) = primary_window_for_app(&app_el) {
-        if w.bool_attr("AXMinimized") == Some(true) {
-            let _ = w.set_bool("AXMinimized", false);
-        }
-        let _ = w.set_bool("AXMain", true);
-        let _ = w.perform("AXRaise");
-    }
-    let wid = super::skylight::process_layer0_windows(p)
-        .into_iter()
-        .filter(|w| w.w >= 200.0 && w.h >= 200.0)
-        .max_by(|a, b| {
-            (a.w * a.h)
-                .partial_cmp(&(b.w * b.h))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|w| w.wid);
-    // macOS 14+ Cooperative Activation ignores AppKit's `activateWithOptions` from background
-    // Accessory daemons; promote via SkyLight first, then fall back to AppKit.
-    if super::skylight::activate_window_or_process(p, wid) {
-        return true;
-    }
-    running_app()
-        .map(|a| a.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows))
-        .unwrap_or(false)
 }
 
 /// Launch Gemini in the background without activating it (`open -g -j`).

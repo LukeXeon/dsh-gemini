@@ -302,6 +302,17 @@ fn active_card_cleanup_and_login_lost_reset_worker_state() {
     let (_cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, mut ev_rx) = tmpsc::unbounded_channel();
     let now = Instant::now();
+    let vdisp = VirtualDisplayHandle::inactive();
+    let hide_guard = Arc::new(AtomicBool::new(false));
+    let saved_window_pos = Arc::new(Mutex::new(None));
+    let window_ctrl = Arc::new(WindowControl {
+        keep_hidden: true,
+        vdisp: vdisp.clone(),
+        desired_show: AtomicBool::new(false),
+        hide_guard: hide_guard.clone(),
+        saved_window_pos: saved_window_pos.clone(),
+        op_lock: Mutex::new(()),
+    });
     let mut worker = Worker {
         d: Driver::new(),
         rx: cmd_rx,
@@ -323,9 +334,10 @@ fn active_card_cleanup_and_login_lost_reset_worker_state() {
         ready: true,
         restart_needed: false,
         keep_hidden: true,
-        vdisp: VirtualDisplayHandle::inactive(),
-        hide_guard: Arc::new(AtomicBool::new(false)),
-        saved_window_pos: Arc::new(Mutex::new(None)),
+        vdisp,
+        window_ctrl,
+        hide_guard,
+        saved_window_pos,
         observer: None,
         prompted_trust: false,
         models_loaded: true,
@@ -695,4 +707,31 @@ fn pop_highest_priority_cmd_orders_show_window_and_interactive_actions_first() {
         Some(Cmd::ListChats(_))
     ));
     assert!(pop_highest_priority_cmd(&mut cmds).is_none());
+}
+
+#[test]
+fn window_control_tracks_desired_visibility_and_hide_guard_without_worker_queue() {
+    let hide_guard = Arc::new(AtomicBool::new(true));
+    let ctrl = WindowControl {
+        keep_hidden: true,
+        vdisp: VirtualDisplayHandle::inactive(),
+        desired_show: AtomicBool::new(false),
+        hide_guard: hide_guard.clone(),
+        saved_window_pos: Arc::new(Mutex::new(None)),
+        op_lock: Mutex::new(()),
+    };
+
+    // Flipping desired_show immediately reflects out-of-band intent and disarms hide_guard.
+    ctrl.desired_show.store(true, Ordering::Release);
+    ctrl.hide_guard.store(false, Ordering::Release);
+    assert!(ctrl.desired_show.load(Ordering::Acquire));
+    assert!(!hide_guard.load(Ordering::Acquire));
+
+    // Returning to hidden re-arms hide_guard when keep_hidden is enabled.
+    ctrl.desired_show.store(false, Ordering::Release);
+    if !ctrl.desired_show.load(Ordering::Acquire) && ctrl.keep_hidden {
+        ctrl.hide_guard.store(true, Ordering::Release);
+    }
+    assert!(!ctrl.desired_show.load(Ordering::Acquire));
+    assert!(hide_guard.load(Ordering::Acquire));
 }

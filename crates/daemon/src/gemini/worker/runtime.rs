@@ -1,8 +1,12 @@
 use super::*;
 
 impl Worker {
+    pub(super) fn is_window_shown(&self) -> bool {
+        self.window_ctrl.desired_show.load(Ordering::Acquire)
+    }
+
     pub(super) fn should_hide(&self) -> bool {
-        self.keep_hidden && !self.status.show_window
+        self.keep_hidden && !self.is_window_shown()
     }
 
     pub(super) fn finish_slice(&mut self, label: impl Into<String>) {
@@ -96,7 +100,9 @@ impl Worker {
         let hide = self.should_hide();
         self.hide_guard.store(hide, Ordering::Release);
         app::set_background_guard_active(hide);
-        if !hide {
+        // Keep AppObserver attached for Gemini's PID lifetime when `keep_hidden` is enabled;
+        // toggling show/hide only flips `hide_guard` atomically with zero thread/AX IPC churn.
+        if !self.keep_hidden {
             self.observer = None;
             return;
         }
@@ -163,15 +169,20 @@ impl Worker {
     }
 
     pub(super) fn park_and_hide_if_needed(&mut self) {
+        {
+            let _op = self.window_ctrl.op_lock.lock();
+            if !self.should_hide() {
+                self.hide_guard.store(false, Ordering::Release);
+                app::set_background_guard_active(false);
+                return;
+            }
+            if self.vdisp.is_active() {
+                app::park_on_virtual_display(&self.vdisp, &self.saved_window_pos);
+            } else {
+                app::park_and_hide(&self.saved_window_pos);
+            }
+        }
         self.sync_hide_guard();
-        if !self.should_hide() {
-            return;
-        }
-        if self.vdisp.is_active() {
-            app::park_on_virtual_display(&self.vdisp, &self.saved_window_pos);
-        } else {
-            app::park_and_hide(&self.saved_window_pos);
-        }
     }
 
     pub(super) fn is_currently_hidden(&self) -> bool {
@@ -235,6 +246,7 @@ impl Worker {
     pub(super) fn emit_status(&mut self) {
         self.status.running = app::is_running();
         self.status.virtual_display = self.vdisp.is_active();
+        self.status.show_window = self.is_window_shown();
         self.status.hidden = self.status.running && self.is_currently_hidden();
         self.sync_scheduler_status();
         let _ = self.tx.send(Event::Status(Box::new(self.status.clone())));

@@ -719,7 +719,7 @@ impl Worker {
     }
 
     pub(super) fn is_quota_slice_due(&self) -> bool {
-        if self.status.show_window {
+        if self.is_window_shown() {
             return false;
         }
         let backoff_ok = self
@@ -775,7 +775,7 @@ impl Worker {
         if self.step_cleanup_slice() {
             return;
         }
-        if self.status.show_window || !self.watches.is_empty() {
+        if self.is_window_shown() || !self.watches.is_empty() {
             return;
         }
         if let Ok(p) = self.d.pane() {
